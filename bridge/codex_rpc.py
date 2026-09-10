@@ -22,6 +22,9 @@ def codex_env() -> dict:
     return env
 
 
+CODEX_BIN = os.environ.get("CODEX_BIN", "/usr/local/bin/codex")  # launchd 下 PATH 无 /usr/local/bin，必须绝对路径
+
+
 class CodexRpc:
     """单长驻进程：codex app-server。call() 按 id 对答；通知派发给回调。"""
 
@@ -38,7 +41,7 @@ class CodexRpc:
             return
         err = open("/tmp/codex-appserver-stderr.log", "ab")  # 排障期留 stderr
         self.proc = await asyncio.create_subprocess_exec(
-            "codex", "app-server",
+            CODEX_BIN, "app-server",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=err, env=codex_env())
         asyncio.create_task(self._reader())
