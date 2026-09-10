@@ -1,0 +1,113 @@
+"""codex app-server 通知 → kimi transcript.ops 翻译。
+
+帧 id：agentMessage item → itemId；commandExecution → "tool:<itemId>"。
+codex 原生 token 级 delta → append op（比 claude 后端体验好）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class CodexTranslator:
+    """每 thread 一个。handle(method, params) → (ops, meta_events, turn_done)"""
+
+    turn_open: bool = False
+    frames: dict = field(default_factory=dict)
+    order: list = field(default_factory=list)
+    busy_changed: list = field(default_factory=list)  # 副作用：busy 状态变化队列
+
+    def _touch(self, f: dict) -> None:
+        fid = f["frameId"]
+        if fid not in self.frames:
+            self.frames[fid] = f
+            self.order.append(fid)
+            self.order = self.order[-50:]
+            for stale in [k for k in self.frames if k not in self.order]:
+                del self.frames[stale]
+
+    def handle(self, method: str, p: dict) -> tuple[list, list, bool]:
+        ops: list = []
+        metas: list = []
+        turn_done = False
+
+        if method == "turn/started":
+            self.turn_open = True
+            self.busy_changed.append(True)
+            ops.append({"op": "turn.upsert", "turn": {"state": "running"}})
+
+        elif method == "item/started":
+            item = p.get("item") or {}
+            it = item.get("type")
+            if it == "agentMessage":
+                f = {"frameId": item["id"], "kind": "text", "role": "assistant", "text": ""}
+                self._touch(f)
+                ops.append({"op": "frame.upsert", "turnId": "current", "frame": f})
+            elif it == "commandExecution":
+                f = {"frameId": f"tool:{item['id']}", "kind": "tool", "role": "assistant",
+                     "name": "Bash", "state": "running",
+                     "display": {"summary": "$ " + str(item.get("command", ""))[:200]}}
+                self._touch(f)
+                ops.append({"op": "frame.upsert", "turnId": "current", "frame": f})
+
+        elif method == "item/agentMessage/delta":
+            fid = p.get("itemId", "")
+            delta = p.get("delta", "")
+            f = self.frames.get(fid)
+            if f and delta:
+                off = len(f["text"])
+                f["text"] += delta
+                ops.append({"op": "append", "target": {"type": "frame", "frameId": fid},
+                            "offset": off, "text": delta})
+
+        elif method == "item/completed":
+            item = p.get("item") or {}
+            it = item.get("type")
+            if it == "agentMessage":
+                fid = item.get("id", "")
+                f = self.frames.get(fid)
+                if f:
+                    f["text"] = item.get("text", f["text"])
+                    ops.append({"op": "frame.upsert", "turnId": "current", "frame": f})
+            elif it == "commandExecution":
+                fid = f"tool:{item.get('id','')}"
+                f = self.frames.get(fid)
+                if f:
+                    f["state"] = "done"
+                    out = str(item.get("aggregatedOutput", "") or "")[:60].replace("\n", " ")
+                    if out:
+                        f["display"]["summary"] = f["display"]["summary"] + " → " + out
+                    ops.append({"op": "frame.upsert", "turnId": "current", "frame": f})
+
+        elif method == "turn/completed":
+            turn = p.get("turn") or {}
+            status = turn.get("status", "")
+            state = {"completed": "completed", "failed": "failed",
+                     "cancelled": "cancelled", "interrupted": "cancelled"}.get(status, "failed")
+            err = (turn.get("error") or {}).get("message") if state == "failed" else None
+            self.turn_open = False
+            turn_done = True
+            self.busy_changed.append(False)
+            ops.append({"op": "turn.upsert", "turn": {"state": state, "error": err}})
+            metas.append({"phase": {"kind": "ended", "stream": ""}})
+
+        elif method == "error":
+            # 顶层错误通知（如模型调用失败 willRetry=false）：终结当前 turn
+            errmsg = ((p.get("error") or {}).get("message")) or "unknown error"
+            if self.turn_open:
+                self.turn_open = False
+                self.busy_changed.append(False)
+                ops.append({"op": "turn.upsert",
+                            "turn": {"state": "failed", "error": errmsg[:120]}})
+                metas.append({"phase": {"kind": "ended", "stream": ""}})
+                turn_done = True
+
+        elif method == "thread/tokenUsage/updated":
+            total = ((p.get("tokenUsage") or {}).get("total") or {})
+            if total.get("totalTokens"):
+                metas.append({"usage": {"total_tokens": total["totalTokens"]}})
+
+        return ops, metas, turn_done
+
+    def snapshot_frames(self) -> list:
+        return [self.frames[fid] for fid in self.order if fid in self.frames]

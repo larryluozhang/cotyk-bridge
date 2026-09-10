@@ -1,0 +1,105 @@
+"""healthz / models / workspaces / meta 端点。"""
+from __future__ import annotations
+
+import json
+from collections import Counter
+from pathlib import Path
+from urllib.parse import urlparse
+
+from fastapi import APIRouter, Request
+
+from . import backend, jsonl_store
+from .config import CLAUDE_SETTINGS, envelope
+
+router = APIRouter(prefix="/api/v1")
+
+
+@router.get("/healthz")
+def healthz():
+    return {"ok": True}
+
+
+@router.get("/meta")
+def meta():
+    return envelope({"server": "claude-bridge", "version": "0.1.0"})
+
+
+def _settings_env() -> dict:
+    try:
+        return json.loads(Path(CLAUDE_SETTINGS).read_text()).get("env") or {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+@router.get("/models")
+async def list_models():
+    """从 settings.json env 还原模型列表（codex 时走 model/list）。"""
+    if backend.is_codex():
+        return envelope({"items": await backend.list_models()})
+    env = _settings_env()
+    base = urlparse(env.get("ANTHROPIC_BASE_URL", "")).hostname or "anthropic"
+    provider = base.split(".")[1] if base.count(".") >= 2 else base  # api.kimi.com → kimi
+    limit = jsonl_store.context_limit()
+    seen: dict[str, dict] = {}
+
+    def add(model: str, display: str = ""):
+        if model and model not in seen:
+            seen[model] = {
+                "provider": provider,
+                "model": model,
+                "display_name": display or model,
+                "max_context_size": limit,
+            }
+
+    add(env.get("ANTHROPIC_MODEL", ""), "默认")
+    for k in ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+              "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
+              "CLAUDE_CODE_SUBAGENT_MODEL"):
+        add(env.get(k, ""))
+    return envelope({"items": list(seen.values())})
+
+
+@router.get("/workspaces")
+async def list_workspaces():
+    """从会话 jsonl 聚合 distinct cwd（codex 时走 thread/list）。"""
+    if backend.is_codex():
+        return envelope({"items": await backend.list_workspaces()})
+    counter: Counter[str] = Counter()
+    for s in jsonl_store.list_sessions():
+        if s["cwd"]:
+            counter[s["cwd"]] += 1
+    items = [
+        {
+            "id": jsonl_store.workspace_id_of(cwd),
+            "name": Path(cwd).name or cwd,
+            "root": cwd,
+            "session_count": n,
+        }
+        for cwd, n in counter.most_common()
+    ]
+    return envelope({"items": items})
+
+
+@router.post("/files")
+async def upload_file(request: Request):
+    """multipart 上传 → file_id。"""
+    from . import filecache
+    form = await request.form()
+    f = form.get("file")
+    if f is None:
+        return envelope({}, code=40000, msg="missing file")
+    data = await f.read()
+    fid = filecache.save(data, getattr(f, "content_type", "") or "application/octet-stream")
+    return envelope({"id": fid})
+
+
+@router.get("/files/{file_id}")
+def fetch_file(file_id: str):
+    """原始二进制下载（app 直读 bytes，不走信封）。"""
+    from fastapi.responses import Response
+    from . import filecache
+    try:
+        data, mime = filecache.load(file_id)
+    except FileNotFoundError:
+        return Response(status_code=404)
+    return Response(content=data, media_type=mime)
