@@ -19,11 +19,16 @@ from . import session_meta
 from .jsonl_store import find_session_file
 from .translate import Translator, summarize_input
 
-CLAUDE_BIN = os.environ.get(
-    "CLAUDE_BIN",
-    str(Path.home() / ".vscode/extensions/anthropic.claude-code-2.1.195-darwin-x64"
-      / "resources/native-binary/claude"),
-)
+def _default_claude_bin() -> str:
+    """VSCode 扩展内嵌 CLI，按版本目录取最新（扩展自动升级路径会变）。"""
+    import glob
+    cands = sorted(glob.glob(str(
+        Path.home() / ".vscode/extensions/anthropic.claude-code-*"
+        / "resources/native-binary/claude")))
+    return cands[-1] if cands else "claude"
+
+
+CLAUDE_BIN = os.environ.get("CLAUDE_BIN", _default_claude_bin())
 
 PERMISSION_MODE_MAP = {"manual": "default", "auto": "acceptEdits", "yolo": "bypassPermissions"}
 
