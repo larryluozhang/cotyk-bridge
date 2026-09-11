@@ -59,19 +59,29 @@ class CodexSession:
         await rpc.start()
         text = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
         if not self._resumed:
-            try:  # 已存在 thread：先 resume 加载上下文；新建 thread 已由 thread/start 建好
+            try:
                 await rpc.call("thread/resume", {
                     "threadId": self.thread_id,
                     "approvalPolicy": APPROVAL_POLICY.get(permission_mode, "on-request"),
                     "sandboxPolicy": {"type": "dangerFullAccess"}})
-            except RuntimeError:
-                pass
+            except RuntimeError as e:
+                # "already has an active writer" = 已加载，直接用；其他错误也先尝试 turn
+                if "active writer" not in str(e):
+                    pass
             self._resumed = True
         params: dict = {"threadId": self.thread_id,
                         "input": [{"type": "text", "text": text}]}
         if model:
             params["model"] = model.split("/")[-1]
-        await rpc.call("turn/start", params)
+        try:
+            await rpc.call("turn/start", params)
+        except RuntimeError as e:
+            if "thread not found" in str(e):
+                # app-server 重启后内存里没了：resume 从 rollout 文件恢复再试一次
+                await rpc.call("thread/resume", {"threadId": self.thread_id})
+                await rpc.call("turn/start", params)
+            else:
+                raise
         self.active = {"content": content,
                        "created_at": datetime.now(timezone.utc).isoformat()}
         self.busy = True

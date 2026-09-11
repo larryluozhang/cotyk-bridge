@@ -10,7 +10,10 @@ from fastapi import APIRouter, Query
 from . import backend, jsonl_store, session_meta
 from .config import envelope
 
-registry = backend.registry()
+# 注意：必须在进程启动后解析（launchd kickstart 后 BRIDGE_BACKEND 才确定），
+# 不能在 import 期固化 registry 引用
+def _registry():
+    return backend.registry()
 
 router = APIRouter(prefix="/api/v1")
 
@@ -39,7 +42,7 @@ async def list_sessions(
                 "title": meta["title"] or s["title"],
                 "last_prompt": s["last_prompt"],
                 "updated_at": s["updated_at"],
-                "busy": registry.busy(s["id"]),
+                "busy": _registry().busy(s["id"]),
                 "workspace_id": s["workspace_id"],
             }
         )
@@ -137,7 +140,7 @@ async def send_prompt(session_id: str, body: dict):
                     continue
     if not content:
         return envelope({"status": "error"}, code=40000, msg="empty content")
-    sess = registry.get(session_id)
+    sess = _registry().get(session_id)
     status = await sess.send(
         content=content,
         model=body.get("model") or "",
@@ -153,10 +156,10 @@ async def undo_session(session_id: str, body: dict):
     if backend.is_codex():
         ok, msg = await backend.undo(session_id, count)
         return envelope({"msg": msg}, code=0 if ok else 40911, msg="" if ok else msg)
-    sess = registry.sessions.get(session_id)
+    sess = _registry().sessions.get(session_id)
     if sess:
         await sess.stop()  # 必须先停进程再动 jsonl
-        registry.sessions.pop(session_id, None)
+        _registry().sessions.pop(session_id, None)
     ok, msg = jsonl_store.truncate_undo(session_id, count)
     return envelope({"msg": msg}, code=0 if ok else 40911,
                     msg="" if ok else msg)
@@ -169,12 +172,12 @@ async def fork_session(session_id: str):
         return envelope({"id": new_id, "new_session_id": new_id},
                         code=0 if new_id else 40404,
                         msg="" if new_id else "fork 失败")
-    sess = registry.sessions.get(session_id)
+    sess = _registry().sessions.get(session_id)
     if sess and sess.busy:
         return envelope({}, code=40912, msg="会话忙碌中，稍后再分叉")
     if sess:
         await sess.stop()
-        registry.sessions.pop(session_id, None)
+        _registry().sessions.pop(session_id, None)
     new_id = jsonl_store.fork_session(session_id)
     if not new_id:
         return envelope({}, code=40404, msg="会话不存在")
@@ -215,7 +218,7 @@ def archive_session(session_id: str):
 def list_prompts(session_id: str, status: str = Query("")):
     if status != "queued":
         return envelope({"queued": [], "active": None})
-    sess = registry.sessions.get(session_id)
+    sess = _registry().sessions.get(session_id)
     return envelope(sess.queue_state() if sess else {"queued": [], "active": None})
 
 
