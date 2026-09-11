@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import tomllib
 import uuid
@@ -301,13 +302,36 @@ async def session_usage(thread_id: str) -> tuple[int, int]:
 
 
 async def list_models() -> list[dict]:
-    await rpc.start()
-    res = await rpc.call("model/list", {})
+    """列 freellmapi 池子的真实可用模型（而非 codex 内置 GPT 注册表）。
+
+    codex 的 model/list 返回的是官方注册表，跟本机 freellmapi 后端无关；
+    turn/start 传池子里的 id 才会被正确路由。
+    """
+    import urllib.request
+    from .codex_rpc import codex_env
     limit = _context_limit()
-    return [{"provider": "codex", "model": m.get("model") or m.get("id", ""),
-             "display_name": m.get("displayName") or m.get("model", ""),
-             "max_context_size": limit}
-            for m in res.get("data", []) if not m.get("hidden")]
+
+    def _fetch() -> list[dict]:
+        key = codex_env().get("FREELLMAPI_API_KEY", "")
+        req = urllib.request.Request(
+            "http://100.111.255.71:3001/v1/models",
+            headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read())
+        return [{"provider": "freellmapi", "model": m["id"],
+                 "display_name": m["id"], "max_context_size": limit}
+                for m in data.get("data", [])]
+
+    try:
+        return await asyncio.to_thread(_fetch)
+    except Exception:
+        # 池子拉取失败：回退 codex 注册表
+        await rpc.start()
+        res = await rpc.call("model/list", {})
+        return [{"provider": "codex", "model": m.get("model") or m.get("id", ""),
+                 "display_name": m.get("displayName") or m.get("model", ""),
+                 "max_context_size": limit}
+                for m in res.get("data", []) if not m.get("hidden")]
 
 
 async def list_workspaces() -> list[dict]:
