@@ -9,7 +9,12 @@ from typing import Any, Awaitable, Callable
 
 
 def codex_env() -> dict:
-    """codex 需要 FREELLMAPI_API_KEY；从 ~/.zshrc 提取（用户的 codex 配置依赖它）。"""
+    """codex 需要 FREELLMAPI_API_KEY；从 ~/.zshrc 提取（用户的 codex 配置依赖它）。
+
+    另：codex(rust/reqwest) 会读 macOS 系统代理（ClashX 127.0.0.1:7890），
+    而 ClashX 不会路由 Tailscale 段（100.64.0.0/10）→ 502 Bad Gateway。
+    必须用 NO_PROXY 把 Tailscale 段摘出代理（2026-09-11 实测）。
+    """
     env = dict(os.environ)
     if "FREELLMAPI_API_KEY" not in env:
         try:
@@ -19,6 +24,9 @@ def codex_env() -> dict:
                     env[m.group(1)] = m.group(2).strip().strip('"').strip("'")
         except OSError:
             pass
+    no_proxy = "100.64.0.0/10, 192.168.0.0/16, 127.0.0.1, localhost"
+    env["NO_PROXY"] = no_proxy
+    env["no_proxy"] = no_proxy
     return env
 
 
