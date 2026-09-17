@@ -30,7 +30,7 @@ def _default_claude_bin() -> str:
 
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", _default_claude_bin())
 
-PERMISSION_MODE_MAP = {"manual": "default", "auto": "acceptEdits", "yolo": "bypassPermissions"}
+PERMISSION_MODE_MAP = {"manual": "default", "yolo": "acceptEdits", "auto": "bypassPermissions"}
 
 APPROVAL_TIMEOUT = 600  # 审批/问答 pending 超时自动 deny（防进程悬挂）
 

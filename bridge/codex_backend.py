@@ -20,7 +20,7 @@ from .ws import hub
 
 rpc = CodexRpc()
 
-APPROVAL_POLICY = {"manual": "on-request", "auto": "on-failure", "yolo": "never"}
+APPROVAL_POLICY = {"manual": "on-request", "yolo": "on-failure", "auto": "never"}
 
 
 def _context_limit() -> int:
