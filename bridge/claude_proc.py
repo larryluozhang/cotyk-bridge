@@ -30,7 +30,33 @@ def _default_claude_bin() -> str:
 
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", _default_claude_bin())
 
-PERMISSION_MODE_MAP = {"manual": "default", "yolo": "acceptEdits", "auto": "bypassPermissions"}
+PERMISSION_MODE_MAP = {"manual": "default", "auto": "bypassPermissions"}
+
+# yolo 的映射随 CLI 版本：>= 2.1.111 有原生 auto 模式（分类器审核常规操作，语义与 kimi 的
+# Ask When Needed 对齐）；更老版本回退 acceptEdits（只自动接受文件编辑）
+_CLAUDE_HAS_AUTO: bool | None = None
+
+
+def claude_has_auto_mode() -> bool:
+    """惰性探测一次 CLI 版本并缓存（-v 输出形如 2.1.195 (Claude Code)）。"""
+    global _CLAUDE_HAS_AUTO
+    if _CLAUDE_HAS_AUTO is None:
+        import re
+        import subprocess
+        try:
+            out = subprocess.run([CLAUDE_BIN, "-v"], capture_output=True,
+                                 text=True, timeout=10).stdout
+            m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+            _CLAUDE_HAS_AUTO = bool(m) and tuple(map(int, m.groups())) >= (2, 1, 111)
+        except Exception:
+            _CLAUDE_HAS_AUTO = False
+    return _CLAUDE_HAS_AUTO
+
+
+def map_permission_mode(permission_mode: str) -> str:
+    if permission_mode == "yolo":
+        return "auto" if claude_has_auto_mode() else "acceptEdits"
+    return PERMISSION_MODE_MAP.get(permission_mode, "default")
 
 APPROVAL_TIMEOUT = 600  # 审批/问答 pending 超时自动 deny（防进程悬挂）
 
@@ -50,12 +76,19 @@ class ClaudeSession:
         # M3：审批/问答 pending。approval_id/question_id → {fut, ...展示字段}
         self.pending_approvals: dict[str, dict] = {}
         self.pending_questions: dict[str, dict] = {}
+        # 存活进程 spawn 时的配置（model, permission_mode, plan_mode），用于配置变更时重建
+        self._proc_config: tuple | None = None
 
     # ---------- 进程生命周期 ----------
     async def ensure_proc(self, model: str = "", permission_mode: str = "manual",
                           plan_mode: bool = False) -> None:
+        cfg = (model, permission_mode, plan_mode)
         if self.proc and self.proc.returncode is None:
-            return
+            if self._proc_config == cfg:
+                return
+            # 模式/模型切换对存活进程不生效（--permission-mode 只在 spawn 时传入）：
+            # 停掉重建，有 jsonl 历史走 --resume 接续
+            await self.stop()
         meta = session_meta.get(self.session_id)
         cwd = meta["cwd"] or str(Path.home())
         args = [CLAUDE_BIN, "-p",
@@ -66,7 +99,7 @@ class ClaudeSession:
             args += ["--resume", self.session_id]
         else:
             args += ["--session-id", self.session_id]  # 钉住 id：bridge 会话 = jsonl 文件名
-        mode = "plan" if plan_mode else PERMISSION_MODE_MAP.get(permission_mode, "default")
+        mode = "plan" if plan_mode else map_permission_mode(permission_mode)
         args += ["--permission-mode", mode,
                  "--permission-prompt-tool", "stdio"]  # canUseTool 走 control 协议
         if model:
@@ -76,6 +109,7 @@ class ClaudeSession:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
+        self._proc_config = cfg
         self._reader_task = asyncio.create_task(self._reader())
 
     async def stop(self) -> None:
