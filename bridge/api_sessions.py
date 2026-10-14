@@ -44,6 +44,7 @@ async def list_sessions(
                 "updated_at": s["updated_at"],
                 "busy": _registry().busy(s["id"]),
                 "workspace_id": s["workspace_id"],
+                "pending_interaction": _registry().pending_interaction(s["id"]),
             }
         )
     # bridge 侧新建但尚无 jsonl 的会话（M2 才有内容）
@@ -62,6 +63,7 @@ async def list_sessions(
                     ).isoformat(),
                     "busy": False,
                     "workspace_id": m["workspace_id"],
+                    "pending_interaction": _registry().pending_interaction(sid),
                 }
             )
     items = items[:page_size]

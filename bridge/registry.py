@@ -26,6 +26,18 @@ class Registry:
         s = self.sessions.get(session_id)
         return bool(s and s.busy)
 
+    def pending_interaction(self, session_id: str) -> str:
+        """有待审批 → "approval"，有待回答 → "question"（审批优先），否则 "none"。
+        claude/codex 会话对象都带 pending_approvals/pending_questions 字典。"""
+        s = self.sessions.get(session_id)
+        if not s:
+            return "none"
+        if getattr(s, "pending_approvals", None):
+            return "approval"
+        if getattr(s, "pending_questions", None):
+            return "question"
+        return "none"
+
     def start_reaper(self) -> None:
         if not self._reaper:
             self._reaper = asyncio.create_task(self._reap_loop())

@@ -252,6 +252,7 @@ async def list_sessions(page_size: int = 50) -> list[dict]:
             "updated_at": t.get("updatedAt") or t.get("createdAt") or "",
             "busy": registry.busy(t["id"]),
             "workspace_id": session_meta.get(t["id"])["workspace_id"],
+            "pending_interaction": registry.pending_interaction(t["id"]),
         })
     return items
 
