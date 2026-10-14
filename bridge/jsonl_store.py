@@ -53,6 +53,34 @@ def find_session_file(session_id: str) -> Path | None:
     return None
 
 
+def session_cwd(session_id: str) -> str:
+    """从会话 jsonl 记录里读真实 cwd（meta 缺失时兜底）。
+
+    不能用目录 slug 反解（路径里的 - 会解错，如 kaili-imggen-jobs）；
+    jsonl 的 user/assistant 记录自带 cwd 字段，直接读最可靠。
+    """
+    p = find_session_file(session_id)
+    if not p:
+        return ""
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for _ in range(30):  # 头 30 行内必有带 cwd 的记录
+                line = f.readline()
+                if not line:
+                    break
+                if '"cwd"' not in line:
+                    continue
+                try:
+                    cwd = json.loads(line).get("cwd") or ""
+                except json.JSONDecodeError:
+                    continue
+                if cwd:
+                    return cwd
+    except OSError:
+        pass
+    return ""
+
+
 def scan_session(path: Path) -> dict | None:
     """扫单个 jsonl 提取列表页字段：title/last_prompt/cwd/updated_at。"""
     try:

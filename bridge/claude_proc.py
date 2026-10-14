@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import session_meta
-from .jsonl_store import find_session_file
+from .jsonl_store import find_session_file, session_cwd
 from .translate import Translator, summarize_input
 
 def _default_claude_bin() -> str:
@@ -90,7 +90,11 @@ class ClaudeSession:
             # 停掉重建，有 jsonl 历史走 --resume 接续
             await self.stop()
         meta = session_meta.get(self.session_id)
-        cwd = meta["cwd"] or str(Path.home())
+        # meta cwd 缺失（磁盘扫描建档的老会话）时从 jsonl 记录补全并持久化；
+        # 空 cwd 兜底家目录会让 CLI 的 --resume 在项目目录找不到会话，消息静默丢失
+        cwd = meta["cwd"] or session_cwd(self.session_id) or str(Path.home())
+        if not meta["cwd"] and cwd != str(Path.home()):
+            session_meta.update(self.session_id, cwd=cwd)
         args = [CLAUDE_BIN, "-p",
                 "--output-format", "stream-json",
                 "--input-format", "stream-json",
@@ -107,10 +111,21 @@ class ClaudeSession:
         self.proc = await asyncio.create_subprocess_exec(
             *args, cwd=cwd,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,  # 接管子落日志（原 DEVNULL，异常静默无从排查）
         )
         self._proc_config = cfg
         self._reader_task = asyncio.create_task(self._reader())
+        self._stderr_task = asyncio.create_task(self._stderr_drain())
+
+    async def _stderr_drain(self) -> None:
+        """CLI stderr 逐行落 bridge 日志（resume 失败等错误在这里可见）。"""
+        assert self.proc and self.proc.stderr
+        try:
+            async for line in self.proc.stderr:
+                print(f"[claude-stderr {self.session_id[:8]}]",
+                      line.decode(errors="replace").rstrip(), flush=True)
+        except Exception:
+            pass
 
     async def stop(self) -> None:
         if self.proc and self.proc.returncode is None:
@@ -178,6 +193,12 @@ class ClaudeSession:
             if self.busy:
                 self.busy = False
                 self.active = None
+                # turn 进行中进程就退了（resume 失败/异常崩溃等）：
+                # 给 app 明确失败帧，不再静默丢消息
+                await self.hub.broadcast_ops(self.session_id, [
+                    {"op": "turn.upsert",
+                     "turn": {"state": "failed",
+                              "error": "Claude 进程异常退出，本轮消息未送达（详见 bridge 日志）"}}])
                 await self.hub.work_changed(self.session_id, False)
 
     async def _turn_done(self) -> None:
