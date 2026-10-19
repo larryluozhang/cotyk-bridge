@@ -152,6 +152,22 @@ async def send_prompt(session_id: str, body: dict):
     return envelope({"status": status})
 
 
+@router.post("/sessions/{session_id}/prompts:steer")
+async def steer_prompts(session_id: str, body: dict):
+    prompt_ids = body.get("prompt_ids")
+    if (not isinstance(prompt_ids, list) or not prompt_ids
+            or not all(isinstance(pid, str) and pid for pid in prompt_ids)):
+        return envelope(code=40001,
+                        msg="prompt_ids must be a non-empty array of strings")
+    sess = _registry().sessions.get(session_id)
+    if not sess:
+        return envelope(code=40001, msg="no active turn to steer")
+    steered, msg = await sess.steer(prompt_ids)
+    if msg:
+        return envelope(code=40001, msg=msg)
+    return envelope({"steered": True, "prompt_ids": steered})
+
+
 @router.post("/sessions/{session_id}:undo")
 async def undo_session(session_id: str, body: dict):
     count = int((body or {}).get("count", 1))

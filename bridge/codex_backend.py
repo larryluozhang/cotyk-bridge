@@ -37,23 +37,27 @@ class CodexSession:
         self.translator = CodexTranslator()
         self.queue: list[dict] = []
         self.active: dict | None = None
+        self.active_turn_id: str | None = None
         self.busy = False
         self.last_touch = time.time()
         self.pending_approvals: dict[str, dict] = {}
         self.pending_questions: dict[str, dict] = {}
         self.context_tokens = 0
         self._resumed = False
+        self._lock = asyncio.Lock()
 
     async def send(self, content: list[dict], model: str, plan_mode: bool,
                    permission_mode: str) -> str:
         self.last_touch = time.time()
-        if self.busy:
-            self.queue.append({"content": content,
-                               "created_at": datetime.now(timezone.utc).isoformat(),
-                               "model": model, "permission_mode": permission_mode})
-            return "queued"
-        await self._start_turn(content, model, permission_mode)
-        return "running"
+        async with self._lock:
+            if self.busy:
+                self.queue.append({"prompt_id": uuid.uuid4().hex,
+                                   "content": content,
+                                   "created_at": datetime.now(timezone.utc).isoformat(),
+                                   "model": model, "permission_mode": permission_mode})
+                return "queued"
+            await self._start_turn(content, model, permission_mode)
+            return "running"
 
     async def _start_turn(self, content: list[dict], model: str, permission_mode: str) -> None:
         await rpc.start()
@@ -74,32 +78,69 @@ class CodexSession:
         if model:
             params["model"] = model.split("/")[-1]
         try:
-            await rpc.call("turn/start", params)
+            result = await rpc.call("turn/start", params)
         except RuntimeError as e:
             if "thread not found" in str(e):
                 # app-server 重启后内存里没了：resume 从 rollout 文件恢复再试一次
                 await rpc.call("thread/resume", {"threadId": self.thread_id})
-                await rpc.call("turn/start", params)
+                result = await rpc.call("turn/start", params)
             else:
                 raise
+        turn = (result or {}).get("turn") or {}
+        self.active_turn_id = turn.get("id") or None
         self.active = {"content": content,
                        "created_at": datetime.now(timezone.utc).isoformat()}
         self.busy = True
         await hub.work_changed(self.thread_id, True)
 
     async def _turn_done(self) -> None:
-        self.active = None
-        if self.queue:
-            nxt = self.queue.pop(0)
-            await self._start_turn(nxt["content"], nxt.get("model", ""),
-                                   nxt.get("permission_mode", "manual"))
-        else:
-            self.busy = False
-            await hub.work_changed(self.thread_id, False)
+        async with self._lock:
+            self.active = None
+            self.active_turn_id = None
+            if self.queue:
+                nxt = self.queue.pop(0)
+                await self._start_turn(nxt["content"], nxt.get("model", ""),
+                                       nxt.get("permission_mode", "manual"))
+            else:
+                self.busy = False
+                await hub.work_changed(self.thread_id, False)
+
+    async def steer(self, prompt_ids: list[str]) -> tuple[list[str], str]:
+        """Steer in request order; failed or unprocessed prompts remain queued."""
+        async with self._lock:
+            if not self.busy or self.active is None:
+                return [], "no active turn to steer"
+            if not self.active_turn_id:
+                return [], "active Codex turn has no turn id; prompts remain queued"
+            by_id = {q["prompt_id"]: q for q in self.queue}
+            requested_ids = list(dict.fromkeys(prompt_ids))
+            missing = [pid for pid in requested_ids if pid not in by_id]
+            if missing:
+                return [], "queued prompt(s) not found: " + ", ".join(missing)
+            steered = []
+            for pid in requested_ids:
+                prompt = by_id[pid]
+                text = "\n".join(b.get("text", "") for b in prompt["content"]
+                                 if b.get("type") == "text")
+                try:
+                    await rpc.call("turn/steer", {
+                        "threadId": self.thread_id,
+                        "expectedTurnId": self.active_turn_id,
+                        "input": [{"type": "text", "text": text}],
+                        "clientUserMessageId": pid})
+                except (RuntimeError, AssertionError, BrokenPipeError,
+                        ConnectionResetError, asyncio.TimeoutError) as e:
+                    msg = f"codex turn/steer failed; unsteered prompts remain queued: {e}"
+                    if steered:
+                        msg += "; already steered: " + ", ".join(steered)
+                    return steered, msg
+                self.queue.remove(prompt)
+                steered.append(pid)
+            return steered, ""
 
     def queue_state(self) -> dict:
-        return {"queued": [{"content": q["content"], "created_at": q["created_at"]}
-                           for q in self.queue],
+        return {"queued": [{"prompt_id": q["prompt_id"], "content": q["content"],
+                            "created_at": q["created_at"]} for q in self.queue],
                 "active": self.active}
 
     # ---- 审批/问答（ServerRequest 处理） ----
@@ -171,6 +212,7 @@ class CodexSession:
             pass
         self.busy = False
         self.active = None
+        self.active_turn_id = None
         self.queue.clear()
         await hub.broadcast_ops(self.thread_id,
                                 [{"op": "turn.upsert", "turn": {"state": "cancelled"}}])

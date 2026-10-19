@@ -67,7 +67,7 @@ class ClaudeSession:
         self.hub = hub                      # WsHub：广播 ops/meta/work_changed
         self.proc: asyncio.subprocess.Process | None = None
         self.translator = Translator()
-        self.queue: list[dict] = []         # [{content, created_at}]
+        self.queue: list[dict] = []         # [{prompt_id, content, created_at, ...}]
         self.active: dict | None = None
         self.busy = False
         self.last_touch = time.time()
@@ -142,20 +142,46 @@ class ClaudeSession:
         """返回 running / queued。"""
         self.last_touch = time.time()
         async with self._lock:
-                if self.busy:
-                    self.queue.append({"content": content,
-                                       "created_at": datetime.now(timezone.utc).isoformat(),
-                                       "model": model, "plan_mode": plan_mode,
-                                       "permission_mode": permission_mode})
-                    return "queued"
-                await self.ensure_proc(model, permission_mode, plan_mode)
-                await self._inject({"type": "user",
-                                    "message": {"role": "user", "content": content}})
-                self.active = {"content": content,
-                               "created_at": datetime.now(timezone.utc).isoformat()}
-                self.busy = True
-                await self.hub.work_changed(self.session_id, True)
-                return "running"
+            if self.busy:
+                self.queue.append({"prompt_id": uuid.uuid4().hex,
+                                   "content": content,
+                                   "created_at": datetime.now(timezone.utc).isoformat(),
+                                   "model": model, "plan_mode": plan_mode,
+                                   "permission_mode": permission_mode})
+                return "queued"
+            await self.ensure_proc(model, permission_mode, plan_mode)
+            await self._inject({"type": "user",
+                                "message": {"role": "user", "content": content}})
+            self.active = {"content": content,
+                           "created_at": datetime.now(timezone.utc).isoformat()}
+            self.busy = True
+            await self.hub.work_changed(self.session_id, True)
+            return "running"
+
+    async def steer(self, prompt_ids: list[str]) -> tuple[list[str], str]:
+        async with self._lock:
+            if (not self.busy or self.active is None or not self.proc
+                    or self.proc.returncode is not None):
+                return [], "no active turn to steer"
+            by_id = {q["prompt_id"]: q for q in self.queue}
+            requested_ids = list(dict.fromkeys(prompt_ids))
+            missing = [pid for pid in requested_ids if pid not in by_id]
+            if missing:
+                return [], "queued prompt(s) not found: " + ", ".join(missing)
+            steered = []
+            for pid in requested_ids:
+                prompt = by_id[pid]
+                try:
+                    await self._inject({"type": "user", "message": {
+                        "role": "user", "content": prompt["content"]}})
+                except (BrokenPipeError, ConnectionResetError) as e:
+                    msg = f"failed to inject prompt into active turn: {e}"
+                    if steered:
+                        msg += "; already steered: " + ", ".join(steered)
+                    return steered, msg
+                self.queue.remove(prompt)
+                steered.append(pid)
+            return steered, ""
 
     async def _inject(self, obj: dict) -> None:
         assert self.proc and self.proc.stdin
@@ -202,22 +228,23 @@ class ClaudeSession:
                 await self.hub.work_changed(self.session_id, False)
 
     async def _turn_done(self) -> None:
-        self.active = None
-        if self.queue:
-            nxt = self.queue.pop(0)
-            await self.ensure_proc(nxt.get("model", ""),
-                                   nxt.get("permission_mode", "manual"),
-                                   nxt.get("plan_mode", False))
-            await self._inject({"type": "user",
-                                "message": {"role": "user", "content": nxt["content"]}})
-            self.active = nxt
-        else:
-            self.busy = False
-            await self.hub.work_changed(self.session_id, False)
+        async with self._lock:
+            self.active = None
+            if self.queue:
+                nxt = self.queue.pop(0)
+                await self.ensure_proc(nxt.get("model", ""),
+                                       nxt.get("permission_mode", "manual"),
+                                       nxt.get("plan_mode", False))
+                await self._inject({"type": "user",
+                                    "message": {"role": "user", "content": nxt["content"]}})
+                self.active = nxt
+            else:
+                self.busy = False
+                await self.hub.work_changed(self.session_id, False)
 
     def queue_state(self) -> dict:
-        return {"queued": [{"content": q["content"], "created_at": q["created_at"]}
-                           for q in self.queue],
+        return {"queued": [{"prompt_id": q["prompt_id"], "content": q["content"],
+                            "created_at": q["created_at"]} for q in self.queue],
                 "active": self.active}
 
     # ---------- M3：审批 / 问答 / abort ----------
