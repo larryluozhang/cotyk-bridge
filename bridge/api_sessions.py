@@ -231,7 +231,8 @@ async def create_session(body: dict):
             session_meta.update(
                 tid, ws_id=m["ws_id"], worktree_path=m["worktree_path"],
                 worktree_branch=m["worktree_branch"], worktree_base=m["worktree_base"],
-                worktree_state=m["worktree_state"], host_id=m["host_id"])
+                worktree_state=m["worktree_state"], host_id=m["host_id"],
+                dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "")
             (session_meta.SESSIONS_META_DIR / f"{tmp_sid}.json").unlink(missing_ok=True)
             return envelope(res)
         return envelope(await backend.create_session(
@@ -250,7 +251,8 @@ async def create_session(body: dict):
             (session_meta.SESSIONS_META_DIR / f"{sid}.json").unlink(missing_ok=True)
             return envelope({}, code=40001, msg=str(e))
     session_meta.update(
-        sid, workspace_id=workspace_id, cwd=cwd, created_at=time.time()
+        sid, workspace_id=workspace_id, cwd=cwd, created_at=time.time(),
+        dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
     )
     return envelope(
         {

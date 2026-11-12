@@ -34,6 +34,9 @@ _DEFAULTS = {
     "parent_ws_id": "",
     "host_id": "",
     "owner_agent_id": "",
+    # E2.2 调度器派单归属：client 生成的幂等键，调度器重启后按它找回会话
+    # （关闭"bridge 已建会话但 ledger 未记录"窗口的对账依据）
+    "dispatch_id": "",
 }
 
 
