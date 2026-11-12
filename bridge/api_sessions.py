@@ -1,6 +1,8 @@
-"""sessions / messages / profile / prompts 端点（M2：对话）。"""
+"""sessions / messages / profile / prompts / search 端点（M2：对话）。"""
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 import uuid
 from datetime import datetime, timezone
@@ -18,23 +20,156 @@ def _registry():
 router = APIRouter(prefix="/api/v1")
 
 
+# ---------- 搜索（kimi 原生 /search 的 bridge 实现：标题 + 转录内容子串匹配） ----------
+
+def _snippet(text: str, query: str, radius: int = 60) -> str:
+    i = text.lower().find(query.lower())
+    if i < 0:
+        return ""
+    start = max(0, i - radius)
+    end = min(len(text), i + len(query) + radius)
+    return ("…" if start > 0 else "") + text[start:end].replace("\n", " ") + ("…" if end < len(text) else "")
+
+
+def _search_claude(query: str, page_size: int) -> list[dict]:
+    q = query.lower()
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def emit(s: dict, snippet: str):
+        if s["id"] in seen or len(out) >= page_size:
+            return
+        seen.add(s["id"])
+        meta = session_meta.get(s["id"])
+        out.append({
+            "session_id": s["id"],
+            "session_title": meta["title"] or s["title"] or s["last_prompt"][:50] or "（未命名会话）",
+            "workspace_id": s["workspace_id"],
+            "snippet": snippet,
+            "updated_at": s["updated_at"],
+        })
+
+    sessions = jsonl_store.list_sessions()  # 扫描缓存加持，未变更文件零开销
+    # 1) 标题/last_prompt 命中优先
+    for s in sessions:
+        text = " ".join([s["title"], s["last_prompt"]])
+        sn = _snippet(text, query)
+        if sn:
+            emit(s, sn)
+    # 2) 内容搜索：按最新在前逐文件扫原始行（JSON 转义不影响中文子串匹配），
+    #    每条会话取首个命中，凑满 page_size 即止
+    for s in sessions:
+        if len(out) >= page_size or s["id"] in seen:
+            continue
+        path = jsonl_store.find_session_file(s["id"])
+        if not path:
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if q not in line.lower():
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    msg = d.get("message") or {}
+                    parts = [b.get("text", "") for b in (msg.get("content") or [])
+                             if isinstance(b, dict) and b.get("type") == "text"]
+                    text = "\n".join(p for p in parts if p)
+                    sn = _snippet(text, query)
+                    if sn:
+                        emit(s, sn)
+                    break  # 每条会话一个命中即可
+        except OSError:
+            continue
+    return out
+
+
+async def _search_codex(query: str, page_size: int) -> list[dict]:
+    """codex 侧无本地转录可 grep：先标题/preview 匹配；命中不足再对候选读消息补内容匹配。"""
+    res = await backend.list_sessions(page_size=200)
+    q = query.lower()
+    out = []
+    candidates = []
+    for t in res:
+        text = " ".join([t.get("title") or "", t.get("last_prompt") or ""])
+        sn = _snippet(text, query)
+        if sn:
+            out.append({
+                "session_id": t["id"],
+                "session_title": t.get("title") or t.get("last_prompt", "")[:50] or "（未命名会话）",
+                "workspace_id": t.get("workspace_id", ""),
+                "snippet": sn,
+                "updated_at": t.get("updated_at", ""),
+            })
+        else:
+            candidates.append(t)
+        if len(out) >= page_size:
+            break
+    for t in candidates:
+        if len(out) >= page_size:
+            break
+        try:
+            page = await backend.read_messages(t["id"], page_size=50)
+            for m in page[0]:
+                sn = _snippet(m.get("text", ""), query)
+                if sn:
+                    out.append({
+                        "session_id": t["id"],
+                        "session_title": t.get("title") or "（未命名会话）",
+                        "workspace_id": t.get("workspace_id", ""),
+                        "snippet": sn,
+                        "updated_at": t.get("updated_at", ""),
+                    })
+                    break
+        except Exception:
+            continue
+    return out[:page_size]
+
+
+@router.post("/search")
+async def search(body: dict):
+    """kimi 原生 /search 的 bridge 版：标题 + 内容子串搜索（app 依赖此端点跨主机搜索）。"""
+    query = (body.get("query") or "").strip()
+    page_size = min(int(body.get("page_size") or 20), 50)
+    if not query:
+        return envelope({"items": []})
+    if backend.is_codex():
+        items = await _search_codex(query, page_size)
+    else:
+        items = await asyncio.to_thread(_search_claude, query, page_size)
+    return envelope({"items": items, "total": len(items)})
+
+
 @router.get("/sessions")
 async def list_sessions(
     page_size: int = Query(50),
     include_archive: bool = Query(False),
     exclude_empty: bool = Query(False),
     archived_only: bool = Query(False),
+    deleted_only: bool = Query(False),
 ):
+    def _filter(archived: bool, deleted: bool) -> bool:
+        """会话是否应出现在当前查询结果里：
+        deleted_only → 只回 deleted；archived_only → archived 且未 deleted；
+        主列表 → 排除 archived 与 deleted（include_archive=true 时可带 archived）"""
+        if deleted_only:
+            return deleted
+        if deleted:
+            return False
+        if archived_only:
+            return archived
+        return include_archive or not archived
+
     if backend.is_codex():
-        items = await backend.list_sessions(page_size)
+        items = await backend.list_sessions(
+            page_size, include_archive, archived_only, deleted_only)
         return envelope({"items": items, "total": len(items)})
     items = []
     for s in jsonl_store.list_sessions():
         meta = session_meta.get(s["id"])
-        archived = meta["archived"]
-        if archived_only and not archived:
-            continue
-        if not include_archive and not archived_only and archived:
+        if not _filter(meta["archived"], meta["deleted"]):
             continue
         items.append(
             {
@@ -47,25 +182,28 @@ async def list_sessions(
                 "pending_interaction": _registry().pending_interaction(s["id"]),
             }
         )
-    # bridge 侧新建但尚无 jsonl 的会话（M2 才有内容）
+    # bridge 侧新建但尚无 jsonl 的会话（M2 才有内容）；按当前查询模式同样过滤 archived/deleted
     known = {s["id"] for s in items}
     for f in session_meta.SESSIONS_META_DIR.glob("*.json"):
         sid = f.stem
-        if sid not in known and not session_meta.get(sid)["archived"]:
-            m = session_meta.get(sid)
-            items.append(
-                {
-                    "id": sid,
-                    "title": m["title"],
-                    "last_prompt": "",
-                    "updated_at": datetime.fromtimestamp(
-                        m["created_at"] or time.time(), timezone.utc
-                    ).isoformat(),
-                    "busy": False,
-                    "workspace_id": m["workspace_id"],
-                    "pending_interaction": _registry().pending_interaction(sid),
-                }
-            )
+        if sid in known:
+            continue
+        m = session_meta.get(sid)
+        if not _filter(m["archived"], m["deleted"]):
+            continue
+        items.append(
+            {
+                "id": sid,
+                "title": m["title"],
+                "last_prompt": "",
+                "updated_at": datetime.fromtimestamp(
+                    m["created_at"] or time.time(), timezone.utc
+                ).isoformat(),
+                "busy": False,
+                "workspace_id": m["workspace_id"],
+                "pending_interaction": _registry().pending_interaction(sid),
+            }
+        )
     items = items[:page_size]
     return envelope({"items": items, "total": len(items)})
 
@@ -73,13 +211,44 @@ async def list_sessions(
 @router.post("/sessions")
 async def create_session(body: dict):
     cwd = ((body.get("metadata") or {}).get("cwd")) or ""
+    want_worktree = bool((body.get("metadata") or {}).get("worktree"))
+    if want_worktree and not cwd:
+        return envelope({}, code=40001, msg="worktree 模式必须提供 cwd")
     if backend.is_codex():
+        if want_worktree:
+            # codex 同样走 session_meta：先建 worktree，把 worktree 路径作为会话 cwd。
+            # 注意 codex 后端自建 tid（id 不是请求方的），worktree meta 需从临时 sid 迁到 tid
+            from . import worktree
+            tmp_sid = str(uuid.uuid4())
+            try:
+                info = await asyncio.to_thread(worktree.create, tmp_sid, cwd)
+            except worktree.WorktreeError as e:
+                return envelope({}, code=40001, msg=str(e))
+            res = await backend.create_session(
+                info["path"] or cwd, body.get("workspace_id") or "")
+            tid = res.get("id") or ""
+            m = session_meta.get(tmp_sid)
+            session_meta.update(
+                tid, ws_id=m["ws_id"], worktree_path=m["worktree_path"],
+                worktree_branch=m["worktree_branch"], worktree_base=m["worktree_base"],
+                worktree_state=m["worktree_state"], host_id=m["host_id"])
+            (session_meta.SESSIONS_META_DIR / f"{tmp_sid}.json").unlink(missing_ok=True)
+            return envelope(res)
         return envelope(await backend.create_session(
             cwd, body.get("workspace_id") or ""))
     workspace_id = body.get("workspace_id") or (
         jsonl_store.workspace_id_of(cwd) if cwd else ""
     )
     sid = str(uuid.uuid4())
+    if want_worktree:
+        from . import worktree
+        try:
+            await asyncio.to_thread(worktree.create, sid, cwd)
+        except worktree.WorktreeError as e:
+            # worktree.create 失败路径会在 meta 留 failed 态记录；会话本身未建成，
+            # 删掉 meta 防污染会话列表（审计现场在 ops.jsonl 里保留）
+            (session_meta.SESSIONS_META_DIR / f"{sid}.json").unlink(missing_ok=True)
+            return envelope({}, code=40001, msg=str(e))
     session_meta.update(
         sid, workspace_id=workspace_id, cwd=cwd, created_at=time.time()
     )
@@ -91,6 +260,39 @@ async def create_session(body: dict):
             "workspace_id": workspace_id,
         }
     )
+
+
+# ---------- E1 worktree ----------
+
+@router.get("/sessions/{session_id}/worktree")
+async def get_worktree(session_id: str, file: str = Query("")):
+    """inspect + workspace diff：state/branch/base/文件级统计/untracked/冲突/patch。
+
+    patch 超预算时 truncated=true 且 patch=null（不回半截 patch），用 file 参数逐文件取。
+    """
+    from . import worktree
+    try:
+        return envelope(await asyncio.to_thread(worktree.diff, session_id, file))
+    except worktree.WorktreeError as e:
+        return envelope({}, code=40404, msg=str(e))
+
+
+@router.post("/sessions/{session_id}/worktree:close")
+async def close_worktree(session_id: str, body: dict):
+    """安全销毁：busy 拒；默认拒绝销毁仍有未交付内容（改动/untracked/未汇流提交）的工作区。
+
+    push=true 先 push 再销毁；分支仅在已 push 后才删（分支是业务成果，不随销毁自动删）。
+    """
+    from . import worktree
+    if _registry().busy(session_id):
+        return envelope({}, code=40912, msg="会话忙碌中，停止任务后再销毁工作区")
+    try:
+        return envelope(await asyncio.to_thread(
+            worktree.close, session_id,
+            force=bool((body or {}).get("force", False)),
+            do_push=bool((body or {}).get("push", False))))
+    except worktree.WorktreeError as e:
+        return envelope({}, code=40911, msg=str(e))
 
 
 @router.get("/sessions/{session_id}")
@@ -225,10 +427,33 @@ async def compact_session(session_id: str):
 
 
 @router.post("/sessions/{session_id}:archive")
-def archive_session(session_id: str):
+async def archive_session(session_id: str):
     if backend.is_codex():
-        backend.archive(session_id)
+        await backend.archive(session_id)
+        return envelope({})
     session_meta.update(session_id, archived=True)
+    return envelope({})
+
+
+@router.post("/sessions/{session_id}:delete")
+def delete_session(session_id: str):
+    """bridge-only：软删除会话（session_meta.deleted 标志，幂等）；
+    jsonl/线程数据不动，可经 :restore 恢复。官方 kimi 服务端无此端点。"""
+    known = session_meta.exists(session_id)
+    if not known and not backend.is_codex():
+        known = bool(jsonl_store.find_session_file(session_id))
+    if not known:
+        return envelope({}, code=40404, msg="会话不存在")
+    session_meta.update(session_id, deleted=True)
+    return envelope({})
+
+
+@router.post("/sessions/{session_id}:restore")
+def restore_session(session_id: str):
+    """bridge-only：恢复会话（清除 deleted 与 archived 标志）"""
+    if not session_meta.exists(session_id):
+        return envelope({}, code=40404, msg="会话不存在")
+    session_meta.update(session_id, deleted=False, archived=False)
     return envelope({})
 
 

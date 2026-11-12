@@ -103,9 +103,15 @@ class CodexTranslator:
                 turn_done = True
 
         elif method == "thread/tokenUsage/updated":
-            total = ((p.get("tokenUsage") or {}).get("total") or {})
-            if total.get("totalTokens"):
-                metas.append({"usage": {"total_tokens": total["totalTokens"]}})
+            # tokenUsage.total 是全会话累计（每轮重发上下文，累计只增不减，1M 窗口的会话能涨到几 M）；
+            # app 显示的"上下文用量"必须用 last（当前轮实际上下文），否则永远显示爆表
+            tu = p.get("tokenUsage") or {}
+            last = tu.get("last") or {}
+            if last.get("totalTokens"):
+                metas.append({"usage": {"total_tokens": last["totalTokens"]}})
+            window = tu.get("modelContextWindow") or 0
+            if window:
+                metas.append({"context_window": window})
 
         return ops, metas, turn_done
 

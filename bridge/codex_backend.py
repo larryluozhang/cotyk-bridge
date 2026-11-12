@@ -22,6 +22,10 @@ rpc = CodexRpc()
 
 APPROVAL_POLICY = {"manual": "on-request", "yolo": "on-failure", "auto": "never"}
 
+# turn/start 的 approvalPolicy 枚举（实测 codex 0.167.0）无 on-failure：
+# turn 级只能强制表达 manual/auto；yolo 依赖线程级 resume 设置的 on-failure
+_TURN_APPROVAL_POLICY = {"manual": "on-request", "auto": "never"}
+
 
 def _context_limit() -> int:
     try:
@@ -43,7 +47,9 @@ class CodexSession:
         self.pending_approvals: dict[str, dict] = {}
         self.pending_questions: dict[str, dict] = {}
         self.context_tokens = 0
+        self.context_window = 0  # thread/tokenUsage/updated 上报的真实模型窗口（覆盖 config 的 1M 估写值）
         self._resumed = False
+        self._thread_policy = None  # resume 成功设置的线程级 approvalPolicy
         self._lock = asyncio.Lock()
 
     async def send(self, content: list[dict], model: str, plan_mode: bool,
@@ -62,19 +68,40 @@ class CodexSession:
     async def _start_turn(self, content: list[dict], model: str, permission_mode: str) -> None:
         await rpc.start()
         text = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
+        wanted = APPROVAL_POLICY.get(permission_mode, "on-request")
         if not self._resumed:
             try:
                 await rpc.call("thread/resume", {
                     "threadId": self.thread_id,
-                    "approvalPolicy": APPROVAL_POLICY.get(permission_mode, "on-request"),
+                    "approvalPolicy": wanted,
                     "sandboxPolicy": {"type": "dangerFullAccess"}})
-            except RuntimeError as e:
-                # "already has an active writer" = 已加载，直接用；其他错误也先尝试 turn
-                if "active writer" not in str(e):
-                    pass
+                self._thread_policy = wanted
+            except RuntimeError:
+                # "already has an active writer" = 线程已加载，resume 改策略被拒；
+                # 此时线程级策略不可变，只能靠 turn 级覆盖（见下）
+                pass
             self._resumed = True
+        elif wanted != getattr(self, "_thread_policy", None):
+            # 权限档中途切换：再试一次线程级更新（仅线程恰好未加载时可行）
+            try:
+                await rpc.call("thread/resume", {
+                    "threadId": self.thread_id,
+                    "approvalPolicy": wanted,
+                    "sandboxPolicy": {"type": "dangerFullAccess"}})
+                self._thread_policy = wanted
+            except RuntimeError:
+                pass
         params: dict = {"threadId": self.thread_id,
                         "input": [{"type": "text", "text": text}]}
+        # turn/start 的 approvalPolicy 枚举与线程级不同：无 on-failure。
+        # manual/auto 可 turn 级强制；yolo（on-failure）只能依赖线程级策略
+        # （resume 设上即生效，被 active writer 拒绝则退化为线程原策略）
+        turn_level = _TURN_APPROVAL_POLICY.get(permission_mode)
+        if turn_level:
+            params["approvalPolicy"] = turn_level
+        # turn 级显式带 sandboxPolicy：0.167.0 实测线程级 dangerFullAccess 不传导到
+        # turn（默认 read-only 沙盒，写文件 operation not permitted），turn 必须自带
+        params["sandboxPolicy"] = {"type": "dangerFullAccess"}
         if model:
             params["model"] = model.split("/")[-1]
         try:
@@ -237,6 +264,19 @@ class CodexRegistry:
         s = self.sessions.get(thread_id)
         return bool(s and s.busy)
 
+    def pending_interaction(self, thread_id: str) -> str:
+        """有待审批 → "approval"，有待回答 → "question"（审批优先），否则 "none"。
+        api_sessions 列表项统一调用；codex 会话对象的 pending_approvals/pending_questions
+        由 getattr 兜底，缺省即 none。"""
+        s = self.sessions.get(thread_id)
+        if not s:
+            return "none"
+        if getattr(s, "pending_approvals", None):
+            return "approval"
+        if getattr(s, "pending_questions", None):
+            return "question"
+        return "none"
+
 
 registry = CodexRegistry()
 hub.sessions = registry.sessions  # WS reset 快照读取用
@@ -254,6 +294,8 @@ async def _on_notification(method: str, params: dict) -> None:
     for m in metas:
         if "usage" in m:
             sess.context_tokens = m["usage"].get("total_tokens", 0)
+        if "context_window" in m:
+            sess.context_window = m["context_window"]
         await hub.broadcast_meta(tid, m)
     for b in sess.translator.busy_changed:
         await hub.work_changed(tid, b)
@@ -279,24 +321,71 @@ async def ensure_rpc() -> None:
     await rpc.start()
 
 
-async def list_sessions(page_size: int = 50) -> list[dict]:
+def _iso_or_epoch(v) -> str:
+    """codex thread/list 的 updatedAt/createdAt 是 Unix 秒（int 或数字字符串），
+    kimi 契约要求 ISO 字符串——app 端按 ISO 解析，直接透传会被排到最后且显示 1970。"""
+    if v is None:
+        return ""
+    if isinstance(v, (int, float)):
+        return datetime.fromtimestamp(float(v), timezone.utc).isoformat()
+    s = str(v)
+    if s.isdigit():
+        return datetime.fromtimestamp(float(s), timezone.utc).isoformat()
+    return s
+
+
+async def list_sessions(page_size: int = 50, include_archive: bool = False,
+                        archived_only: bool = False,
+                        deleted_only: bool = False) -> list[dict]:
+    """archived/deleted 是 bridge 侧 session_meta 标志，在本地过滤 thread/list 结果。
+    多拉一截（≥200）防止过滤后不足一页；deleted 只在 thread/list 可见的线程里找。"""
     await rpc.start()
-    res = await rpc.call("thread/list", {"limit": page_size})
+    res = await rpc.call("thread/list", {"limit": max(page_size, 200)})
     items = []
     for t in res.get("data", []):
         meta = session_meta.get(t["id"])
-        if meta["archived"]:
+        archived, deleted = meta["archived"], meta["deleted"]
+        if deleted_only:
+            if not deleted:
+                continue
+        elif deleted:
+            continue
+        elif archived_only:
+            if not archived:
+                continue
+        elif not include_archive and archived:
             continue
         items.append({
             "id": t["id"],
             "title": meta["title"] or (t.get("preview") or "")[:50],
             "last_prompt": t.get("preview") or "",
-            "updated_at": t.get("updatedAt") or t.get("createdAt") or "",
+            "updated_at": _iso_or_epoch(t.get("updatedAt") or t.get("createdAt")),
             "busy": registry.busy(t["id"]),
             "workspace_id": session_meta.get(t["id"])["workspace_id"],
             "pending_interaction": registry.pending_interaction(t["id"]),
         })
-    return items
+    if archived_only or deleted_only:
+        # thread/list 不回传已被 app-server 归档的线程：用 session_meta 标志补齐，
+        # 否则归档/删除后的 codex 会话在 archived_only/deleted_only 里永久不可见（无法恢复）
+        seen = {t["id"] for t in res.get("data", [])}
+        for f in session_meta.SESSIONS_META_DIR.glob("*.json"):
+            sid = f.stem
+            if sid in seen:
+                continue
+            m = session_meta.get(sid)
+            want = m["deleted"] if deleted_only else (m["archived"] and not m["deleted"])
+            if not want:
+                continue
+            items.append({
+                "id": sid,
+                "title": m["title"],
+                "last_prompt": "",
+                "updated_at": _iso_or_epoch(m["created_at"] or None),
+                "busy": False,
+                "workspace_id": m["workspace_id"],
+                "pending_interaction": registry.pending_interaction(sid),
+            })
+    return items[:page_size]
 
 
 async def create_session(cwd: str, workspace_id: str) -> dict:
@@ -351,40 +440,21 @@ async def read_messages(thread_id: str, page_size: int = 100,
 
 async def session_usage(thread_id: str) -> tuple[int, int]:
     sess = registry.sessions.get(thread_id)
-    return (sess.context_tokens if sess else 0), _context_limit()
+    # 真实窗口来自 codex 遥测（如 258400）；config 的 model_context_window=1M 与实际后端不符，仅兜底
+    limit = (sess.context_window if sess and sess.context_window else _context_limit())
+    return (sess.context_tokens if sess else 0), limit
 
 
 async def list_models() -> list[dict]:
-    """列 freellmapi 池子的真实可用模型（而非 codex 内置 GPT 注册表）。
+    """只暴露网关的 auto:codex 一个模型。
 
-    codex 的 model/list 返回的是官方注册表，跟本机 freellmapi 后端无关；
-    turn/start 传池子里的 id 才会被正确路由。
+    此前列 freellmapi 池子全量模型（/v1/models 几十个 id）+ 失败时回退 codex 官方注册表，
+    app 模型下拉被灌成多选列表；实际路由由 codex CLI（CC-Switch → freellmapi 池）自行决定，
+    桥只应提供唯一选项 auto:codex。
     """
-    import urllib.request
-    from .codex_rpc import codex_env
     limit = _context_limit()
-
-    def _fetch() -> list[dict]:
-        key = codex_env().get("FREELLMAPI_API_KEY", "")
-        req = urllib.request.Request(
-            "http://100.111.255.71:3001/v1/models",
-            headers={"Authorization": f"Bearer {key}"})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = json.loads(r.read())
-        return [{"provider": "freellmapi", "model": m["id"],
-                 "display_name": m["id"], "max_context_size": limit}
-                for m in data.get("data", [])]
-
-    try:
-        return await asyncio.to_thread(_fetch)
-    except Exception:
-        # 池子拉取失败：回退 codex 注册表
-        await rpc.start()
-        res = await rpc.call("model/list", {})
-        return [{"provider": "codex", "model": m.get("model") or m.get("id", ""),
-                 "display_name": m.get("displayName") or m.get("model", ""),
-                 "max_context_size": limit}
-                for m in res.get("data", []) if not m.get("hidden")]
+    return [{"provider": "freellmapi", "model": "auto:codex",
+             "display_name": "auto:codex", "max_context_size": limit}]
 
 
 async def list_workspaces() -> list[dict]:
@@ -424,7 +494,11 @@ async def compact(thread_id: str) -> None:
         pass
 
 
-def archive(thread_id: str) -> None:
+async def archive(thread_id: str) -> None:
     session_meta.update(thread_id, archived=True)
-    asyncio.get_event_loop().create_task(
-        rpc.call("thread/archive", {"threadId": thread_id})) if rpc.proc else None
+    # app-server 已启动时同步归档其线程视图；未启动/调用失败不阻断（bridge 元数据已是真相来源）
+    if rpc.proc:
+        try:
+            await rpc.call("thread/archive", {"threadId": thread_id})
+        except RuntimeError:
+            pass

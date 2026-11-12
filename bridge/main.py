@@ -26,6 +26,19 @@ _OPEN_PATHS = {"/api/v1/healthz"}
 @app.on_event("startup")
 async def _startup():
     registry.start_reaper()
+    # 后台预热会话扫描缓存：首次启动/大量变更后，首个 /sessions /workspaces 请求
+    # 不必等 16-31s 冷扫（app 侧 30s 超时直接报错）
+    import asyncio
+    from . import jsonl_store, worktree
+    asyncio.create_task(asyncio.to_thread(jsonl_store.list_sessions))
+    # E1：worktree 三方对账（meta × git × 文件系统），崩溃窗口恢复，报告进日志
+    def _recover():
+        report = worktree.recover()
+        if report:
+            import logging
+            logging.getLogger("uvicorn").warning(
+                "worktree recover: %s", "; ".join(report))
+    asyncio.create_task(asyncio.to_thread(_recover))
 
 
 @app.middleware("http")

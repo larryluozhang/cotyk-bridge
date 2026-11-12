@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
+    "websockets>=15",  # uvicorn WS 支持依赖它；缺失时 WS 握手 404、REST 正常（146 曾因此掉线横幅常显）
 ]
 
 [project.optional-dependencies]

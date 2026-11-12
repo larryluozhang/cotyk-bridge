@@ -6,6 +6,7 @@ bridge 侧状态全部放这里。
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -17,9 +18,22 @@ _DEFAULTS = {
     "plan_mode": False,
     "permission_mode": "manual",  # manual / auto / yolo
     "archived": False,
-    "workspace_id": "",
+    "deleted": False,  # 软删除标志（bridge-only；旧 JSON 文件无此键时 get() 缺省回填 false）
+    "workspace_id": "",  # app 侧工作区分组（jsonl 派生），勿与 ws_id 混淆
     "cwd": "",
     "created_at": 0.0,
+    # --- E1 worktree（设计冻结 2026-11-12，见 ROADMAP E1 / memos）---
+    # ws_id：worktree 工作区稳定身份，独立于 session_id（未来 Task Ledger 关联键）；
+    # task_id / parent_ws_id / owner_agent_id 为 ledger 预留，现留空。
+    "ws_id": "",
+    "worktree_path": "",
+    "worktree_branch": "",
+    "worktree_base": "",      # 创建时固化的 base SHA（不可变）
+    "worktree_state": "",     # creating/ready/failed/removing/removed/orphaned
+    "task_id": "",
+    "parent_ws_id": "",
+    "host_id": "",
+    "owner_agent_id": "",
 }
 
 
@@ -38,6 +52,12 @@ def get(session_id: str) -> dict:
     return dict(_DEFAULTS)
 
 
+def exists(session_id: str) -> bool:
+    """bridge 侧是否已有该会话的元数据文件（:delete/:restore 校验会话存在性用）"""
+    ensure_dirs()
+    return _path(session_id).exists()
+
+
 def update(session_id: str, **fields) -> dict:
     meta = get(session_id)
     for k, v in fields.items():
@@ -45,5 +65,8 @@ def update(session_id: str, **fields) -> dict:
             meta[k] = v
     if not meta["created_at"]:
         meta["created_at"] = time.time()
-    _path(session_id).write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    # 原子写（tmp + os.replace）：进程崩溃不留下半截 JSON（E1 恢复对账依赖完整 meta）
+    tmp = _path(session_id).with_suffix(".tmp")
+    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    os.replace(tmp, _path(session_id))
     return meta

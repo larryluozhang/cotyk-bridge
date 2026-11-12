@@ -13,12 +13,26 @@ SESSIONS_META_DIR = BRIDGE_DIR / "sessions"
 FILES_DIR = BRIDGE_DIR / "files"
 TOKEN_FILE = BRIDGE_DIR / "token"
 
+# E1 worktree：WORKTREE_DIR 各主机自配（146 → /mnt/存储/claude-bridge-worktrees）。
+# HUB_DIR：cwd 为 bare 仓时的 anchor 克隆；WORKSPACES_DIR：ops.jsonl 管理域
+#（不放 worktree 目录内——worktree 本身可能被销毁）；LOCKS_DIR：仓库级 fcntl 锁。
+WORKTREE_DIR = Path(os.environ.get("CLAUDE_BRIDGE_WORKTREE_DIR",
+                                   str(BRIDGE_DIR / "worktrees")))
+HUB_DIR = Path(os.environ.get("CLAUDE_BRIDGE_HUB_DIR",
+                              str(BRIDGE_DIR / "git-work")))
+WORKSPACES_DIR = Path(os.environ.get("CLAUDE_BRIDGE_WORKSPACES_DIR",
+                                     str(BRIDGE_DIR / "workspaces")))
+LOCKS_DIR = Path(os.environ.get("CLAUDE_BRIDGE_LOCKS_DIR",
+                                str(BRIDGE_DIR / "locks")))
+
 DEFAULT_PORT = int(os.environ.get("CLAUDE_BRIDGE_PORT", "9100"))
 
 
 def ensure_dirs() -> None:
     SESSIONS_META_DIR.mkdir(parents=True, exist_ok=True)
     FILES_DIR.mkdir(parents=True, exist_ok=True)
+    WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
+    LOCKS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def load_token() -> str:

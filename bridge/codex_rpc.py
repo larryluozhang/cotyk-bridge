@@ -51,7 +51,8 @@ class CodexRpc:
         self.proc = await asyncio.create_subprocess_exec(
             CODEX_BIN, "app-server",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=err, env=codex_env())
+            stderr=err, env=codex_env(),
+            limit=16 * 1024 * 1024)  # 同 claude_proc：防单行超 64KB 默认上限炸读循环
         asyncio.create_task(self._reader())
         await self.call("initialize", {"clientInfo": {"name": "codex-bridge", "version": "0.1"}})
 
@@ -98,4 +99,11 @@ class CodexRpc:
         except (asyncio.CancelledError, ConnectionResetError):
             pass
         finally:
+            leaked = self.proc
             self.proc = None
+            if leaked and leaked.returncode is None:
+                leaked.terminate()
+                try:
+                    await asyncio.wait_for(leaked.wait(), 5)
+                except asyncio.TimeoutError:
+                    leaked.kill()

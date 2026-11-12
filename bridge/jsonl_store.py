@@ -81,12 +81,56 @@ def session_cwd(session_id: str) -> str:
     return ""
 
 
+# 列表扫描缓存：path -> (mtime, size, result)。jsonl 只在有新消息时追加（mtime/size 必变），
+# 未变的文件直接复用上次扫描结果——全量扫 1GB 转录要 ~16-31s，app 侧 30s 超时直接报错。
+# 持久化到磁盘：bridge 重启后首请求不再冷扫（KeepAlive 重启/崩溃恢复都受益）。
+_SCAN_CACHE: dict[str, tuple[float, int, dict]] = {}
+_SCAN_CACHE_PATH = Path.home() / ".claude-bridge" / "scan_cache.json"
+
+
+def _load_scan_cache() -> None:
+    """启动时从磁盘恢复扫描缓存（损坏/缺失则空缓存起步）。"""
+    try:
+        raw = json.loads(_SCAN_CACHE_PATH.read_text(encoding="utf-8"))
+        for k, v in raw.items():
+            if isinstance(v, list) and len(v) == 3 and isinstance(v[2], dict):
+                _SCAN_CACHE[k] = (float(v[0]), int(v[1]), v[2])
+    except Exception:
+        pass
+
+
+def _save_scan_cache() -> None:
+    """list_sessions 完成后落盘（原子写）；文件仅百余条，开销可忽略。"""
+    try:
+        _SCAN_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        raw = {k: [v[0], v[1], v[2]] for k, v in _SCAN_CACHE.items()}
+        tmp = _SCAN_CACHE_PATH.with_name(_SCAN_CACHE_PATH.name + ".tmp")
+        tmp.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(_SCAN_CACHE_PATH)
+    except Exception:
+        pass
+
+
+_load_scan_cache()
+
+
 def scan_session(path: Path) -> dict | None:
-    """扫单个 jsonl 提取列表页字段：title/last_prompt/cwd/updated_at。"""
+    """扫单个 jsonl 提取列表页字段：title/last_prompt/cwd/updated_at（mtime/size 未变时走缓存）。"""
     try:
         st = path.stat()
     except OSError:
         return None
+    key = str(path)
+    hit = _SCAN_CACHE.get(key)
+    if hit is not None and hit[0] == st.st_mtime and hit[1] == st.st_size:
+        return hit[2]
+    result = _scan_session_uncached(path, st)
+    if result is not None:
+        _SCAN_CACHE[key] = (st.st_mtime, st.st_size, result)
+    return result
+
+
+def _scan_session_uncached(path: Path, st) -> dict | None:
     session_id = path.stem
     title = ""
     last_prompt = ""
@@ -114,8 +158,10 @@ def scan_session(path: Path) -> dict | None:
 
 
 def list_sessions() -> list[dict]:
-    """全部会话（不含 archived 过滤——由调用方结合 SessionMeta 处理）。"""
+    """全部会话（不含 archived 过滤——由调用方结合 SessionMeta 处理）。
+    顺带清理已删除文件的缓存项，完成后落盘持久化。"""
     out = []
+    seen = set()
     if not CLAUDE_PROJECTS.exists():
         return out
     for proj in CLAUDE_PROJECTS.iterdir():
@@ -124,9 +170,14 @@ def list_sessions() -> list[dict]:
         for f in proj.iterdir():
             if f.suffix != ".jsonl" or not f.is_file():
                 continue
+            seen.add(str(f))
             s = scan_session(f)
             if s:
                 out.append(s)
+    # 清理已删除/改名文件的缓存
+    for stale in [k for k in _SCAN_CACHE if k not in seen]:
+        _SCAN_CACHE.pop(stale, None)
+    _save_scan_cache()
     out.sort(key=lambda s: s["mtime"], reverse=True)
     return out
 

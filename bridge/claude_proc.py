@@ -90,10 +90,12 @@ class ClaudeSession:
             # 停掉重建，有 jsonl 历史走 --resume 接续
             await self.stop()
         meta = session_meta.get(self.session_id)
+        # E1 worktree：worktree 模式进程 cwd = worktree 路径（bridge 钉死，CLI 不可自选）；
         # meta cwd 缺失（磁盘扫描建档的老会话）时从 jsonl 记录补全并持久化；
         # 空 cwd 兜底家目录会让 CLI 的 --resume 在项目目录找不到会话，消息静默丢失
-        cwd = meta["cwd"] or session_cwd(self.session_id) or str(Path.home())
-        if not meta["cwd"] and cwd != str(Path.home()):
+        wt = meta["worktree_path"] if meta["worktree_state"] == "ready" else ""
+        cwd = wt or meta["cwd"] or session_cwd(self.session_id) or str(Path.home())
+        if not wt and not meta["cwd"] and cwd != str(Path.home()):
             session_meta.update(self.session_id, cwd=cwd)
         args = [CLAUDE_BIN, "-p",
                 "--output-format", "stream-json",
@@ -112,6 +114,8 @@ class ClaudeSession:
             *args, cwd=cwd,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,  # 接管子落日志（原 DEVNULL，异常静默无从排查）
+            limit=16 * 1024 * 1024,  # asyncio 流默认行上限 64KB：stream-json 单行（大工具输出）可远超，
+                                     # 超限 readline 抛 ValueError 炸掉 _reader 且进程泄漏（实测反复"自己停止工作"）
         )
         self._proc_config = cfg
         self._reader_task = asyncio.create_task(self._reader())
@@ -214,8 +218,17 @@ class ClaudeSession:
         except (asyncio.CancelledError, ConnectionResetError):
             pass
         finally:
-            # 进程退出：清 busy，队列作废（与 kimi 语义一致：易失）
+            # 读循环异常退出（单行超限 ValueError 等）时进程往往仍卡在写管道上：
+            # 必须终结旧进程再解除引用，否则每轮泄漏一个 claude 进程（实测 6 个同会话残留）
+            leaked = self.proc
             self.proc = None
+            if leaked and leaked.returncode is None:
+                leaked.terminate()
+                try:
+                    await asyncio.wait_for(leaked.wait(), 5)
+                except asyncio.TimeoutError:
+                    leaked.kill()
+            # 进程退出：清 busy，队列作废（与 kimi 语义一致：易失）
             if self.busy:
                 self.busy = False
                 self.active = None

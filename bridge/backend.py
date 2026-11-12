@@ -28,8 +28,9 @@ def registry():
 
 
 # ---- 以下为 codex-only 的 async 接口（api 层按 is_codex 分支调用） ----
-async def list_sessions(page_size: int = 50):
-    return await _b.list_sessions(page_size)
+async def list_sessions(page_size: int = 50, include_archive: bool = False,
+                        archived_only: bool = False, deleted_only: bool = False):
+    return await _b.list_sessions(page_size, include_archive, archived_only, deleted_only)
 
 async def create_session(cwd: str, workspace_id: str):
     return await _b.create_session(cwd, workspace_id)
@@ -55,8 +56,9 @@ async def fork(tid: str):
 async def compact(tid: str):
     return await _b.compact(tid)
 
-def archive(tid: str):
-    return _b.archive(tid)
+async def archive(tid: str):
+    if is_codex():
+        await _b.archive(tid)
 
 async def ensure_started():
     if is_codex():
