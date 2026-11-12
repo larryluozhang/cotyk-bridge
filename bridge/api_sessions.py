@@ -179,6 +179,7 @@ async def list_sessions(
                 "updated_at": s["updated_at"],
                 "busy": _registry().busy(s["id"]),
                 "workspace_id": s["workspace_id"],
+                "dispatch_id": session_meta.get(s["id"])["dispatch_id"],
                 "pending_interaction": _registry().pending_interaction(s["id"]),
             }
         )
@@ -201,6 +202,7 @@ async def list_sessions(
                 ).isoformat(),
                 "busy": False,
                 "workspace_id": m["workspace_id"],
+                "dispatch_id": m["dispatch_id"],
                 "pending_interaction": _registry().pending_interaction(sid),
             }
         )
