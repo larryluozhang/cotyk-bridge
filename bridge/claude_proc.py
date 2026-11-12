@@ -195,8 +195,12 @@ class ClaudeSession:
     # ---------- 读取与分发 ----------
     async def _reader(self) -> None:
         assert self.proc and self.proc.stdout
+        tap = os.environ.get("CLAUDE_BRIDGE_FRAME_TAP")  # 临时排障：每帧落盘
         try:
             async for line in self.proc.stdout:
+                if tap:
+                    with open(tap, "a") as f:
+                        f.write(line.decode(errors="replace") if isinstance(line, bytes) else line)
                 try:
                     ev = json.loads(line)
                 except json.JSONDecodeError:
