@@ -8,7 +8,8 @@ from pathlib import Path
 HOME = Path.home()
 CLAUDE_PROJECTS = HOME / ".claude" / "projects"
 CLAUDE_SETTINGS = HOME / ".claude" / "settings.json"
-BRIDGE_DIR = HOME / ".claude-bridge"
+BRIDGE_DIR = Path(os.environ.get("CLAUDE_BRIDGE_DIR",
+                                 str(HOME / ".claude-bridge")))
 SESSIONS_META_DIR = BRIDGE_DIR / "sessions"
 FILES_DIR = BRIDGE_DIR / "files"
 TOKEN_FILE = BRIDGE_DIR / "token"
