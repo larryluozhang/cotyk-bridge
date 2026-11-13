@@ -274,14 +274,26 @@ async def create_session(body: dict):
 # ---------- E1 worktree ----------
 
 @router.get("/sessions/{session_id}/worktree")
-async def get_worktree(session_id: str, file: str = Query("")):
+async def get_worktree(session_id: str, file: str = Query(""), files_only: bool = Query(False)):
     """inspect + workspace diff：state/branch/base/文件级统计/untracked/冲突/patch。
 
     patch 超预算时 truncated=true 且 patch=null（不回半截 patch），用 file 参数逐文件取。
+    files_only=true 只回 stat 不回 patch（省流量，手机端 L1 摘要用）。
     """
     from . import worktree
     try:
-        return envelope(await asyncio.to_thread(worktree.diff, session_id, file))
+        d = await asyncio.to_thread(worktree.diff, session_id, file)
+        if files_only:
+            d["patch"] = None
+        summary = {
+            "changed_files": [{"path": f["path"], "add": f["add"], "del": f["del"]}
+                              for f in d.get("files", [])],
+            "total_add": sum(f["add"] or 0 for f in d.get("files", [])),
+            "total_del": sum(f["del"] or 0 for f in d.get("files", [])),
+            "untracked_count": len(d.get("untracked", [])),
+        }
+        d["summary"] = summary
+        return envelope(d)
     except worktree.WorktreeError as e:
         return envelope({}, code=40404, msg=str(e))
 
