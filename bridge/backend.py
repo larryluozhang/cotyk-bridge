@@ -27,6 +27,7 @@ def provider_cls():
     """
     from .provider import claude as _pc  # noqa: F401  注册 'claude'
     from .provider import codex as _px  # noqa: F401  注册 'codex'
+    from .provider import kimi as _pk  # noqa: F401  注册 'kimi'
     from .provider.base import get
     return get(BACKEND)
 
@@ -42,6 +43,9 @@ def is_codex() -> bool:
 
 def registry():
     """返回有 get/busy/sessions 的注册表对象。"""
+    if BACKEND == "kimi":
+        from .kimi_backend import registry as kr
+        return kr
     if is_codex():
         return _b.registry
     from .registry import registry as r

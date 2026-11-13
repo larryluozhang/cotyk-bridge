@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections import Counter
 from pathlib import Path
 from urllib.parse import urlparse
@@ -51,11 +52,18 @@ async def list_models():
                 "max_context_size": limit,
             }
 
+    # 主模型置顶：CLAUDE_BRIDGE_MAIN_MODEL（launchd 环境变量，各主机自配；
+    # 如本机 wrapper 的 auto:cc-main）——env 里查不到 CLI 模型别名，不显式置顶的话
+    # 列表会被 SUBAGENT/SMALL_FAST 占据，新会话默认落到错误模型
+    main_model = os.environ.get("CLAUDE_BRIDGE_MAIN_MODEL", "")
+    if main_model:
+        add(main_model, "默认")
     add(env.get("ANTHROPIC_MODEL", ""), "默认")
     for k in ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
               "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL",
-              "CLAUDE_CODE_SUBAGENT_MODEL"):
+              "ANTHROPIC_SMALL_FAST_MODEL"):
         add(env.get(k, ""))
+    # CLAUDE_CODE_SUBAGENT_MODEL 有意排除：subagent 专用模型，不应作为主对话选项
     return envelope({"items": list(seen.values())})
 
 
