@@ -257,6 +257,9 @@ async def create_session(body: dict):
         sid, workspace_id=workspace_id, cwd=cwd, created_at=time.time(),
         dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
         owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
+        # 创建时带入权限档：app 侧后续任何发消息都沿用此档，
+        # 防止调度器放权会话被 app 的 manual 默认重建（每步确认事故）
+        permission_mode=(body.get("metadata") or {}).get("permission_mode") or "manual",
     )
     return envelope(
         {
