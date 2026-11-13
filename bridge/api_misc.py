@@ -64,8 +64,16 @@ async def list_workspaces():
     """从会话 jsonl 聚合 distinct cwd（codex 时走 thread/list）。"""
     if backend.is_codex():
         return envelope({"items": await backend.list_workspaces()})
+    from . import session_meta
+    from .config import WORKTREE_DIR
     counter: Counter[str] = Counter()
+    agent_n = 0
     for s in jsonl_store.list_sessions():
+        # 调度器派生的机器会话（owner_agent_id 标记）聚合到虚拟工作区，
+        # 不再按 worktree 路径散成一堆十六进制工作区
+        if session_meta.get(s["id"]).get("owner_agent_id"):
+            agent_n += 1
+            continue
         if s["cwd"]:
             counter[s["cwd"]] += 1
     items = [
@@ -77,6 +85,9 @@ async def list_workspaces():
         }
         for cwd, n in counter.most_common()
     ]
+    if agent_n:
+        items.insert(0, {"id": "__agent_dispatch__", "name": "🤖 调度任务",
+                         "root": str(WORKTREE_DIR), "session_count": agent_n})
     return envelope({"items": items})
 
 

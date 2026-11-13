@@ -52,10 +52,14 @@
 - [x] E1 最小版实施（2026-11-12）：worktree.py 全流程落地——8 项单元测试通过
       （建/幂等/dirty diff/拒拆/强拆/bare+hub 零污染/recover/并发 8 会话零碰撞），
       Mac bridge 重启后 API 冒烟实测通过（建→ready→dirty 拒拆 40911→force 拆+分支保留）；
-      部署：Mac claude-bridge 已重启生效；146/deck 随下次 bridge 升级带上
-      （WORKTREE_DIR 环境变量配 /mnt/存储/claude-bridge-worktrees）
-- [ ] E1b GC cron（五道门槛，任务树另立项）
-- [ ] E1c 多 CLI 后端适配实测（任务树另立项）
+      部署：Mac + 146 均已生效（146 经 central commit 72e62ae + systemd drop-in 落存储盘）
+- [x] E1b GC cron（2026-11-12）：bridge/gc_worktree.py 五道门槛+两阶段宽限（7 天），
+      分支一律保留；7 项单测全过；commit 5839268 推送 146；Mac/146 crontab 每日 03:17 --apply；
+      存量测试残留已清，dry-run 全静默
+- [x] E1c 多 CLI 后端适配实测（2026-11-12）：claude/codex 双后端写文件+git 操作实测通过
+      （修复 codex tid meta 迁移 + turn 级 sandboxPolicy 两 bug）；kimi 走 acpx 层不在 bridge 范围
+- [x] 附带战果：Mac 审批卡死根因修复（settings env 加 ANTHROPIC_SMALL_FAST_MODEL=
+      gemini-3.5-flash-lite，CLI 自读 settings 全进程生效，端到端 2/2）
 - [ ] E2 待 acpx 验证后评估
 - [x] E3 立项 + 实施（2026-11-11）：`deck:/home/deck/.openclaw/workspace-yunxia-technician/scripts/handoff.py`，
       实测 create 生成含 git diff_stat 的交接件落盘 `~/.openclaw/handoffs/`
