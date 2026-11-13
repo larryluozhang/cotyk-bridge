@@ -2,6 +2,10 @@
 
 api_* 只调本模块；claude 走 jsonl_store+registry（自管进程），
 codex 走 codex_backend（app-server JSON-RPC）。
+
+E2 微内核化：后端事实来源收敛到 provider 注册表（provider.base），
+is_codex() 变为注册表名的派生判定——接第三个 CLI 时只需新增
+provider 文件+注册，api 层的端点级分支按 capabilities 逐端点消化。
 """
 from __future__ import annotations
 
@@ -15,8 +19,25 @@ else:
     _b = None  # claude 路径直接在 api 层用 jsonl_store/registry
 
 
+def provider_cls():
+    """当前后端的 Provider 类（E2：注册表为唯一事实来源）。
+
+    provider 模块导入即完成 register；名称与 BRIDGE_BACKEND 对齐。
+    此处显式导入两侧 provider 触发注册（不依赖调用方导入顺序）。
+    """
+    from .provider import claude as _pc  # noqa: F401  注册 'claude'
+    from .provider import codex as _px  # noqa: F401  注册 'codex'
+    from .provider.base import get
+    return get(BACKEND)
+
+
+def capabilities():
+    """当前后端的能力声明（api 层端点分支逐步按此消化）。"""
+    return provider_cls().capabilities
+
+
 def is_codex() -> bool:
-    return BACKEND == "codex"
+    return provider_cls().name == "codex"
 
 
 def registry():
