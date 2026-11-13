@@ -31,7 +31,7 @@ def _snippet(text: str, query: str, radius: int = 60) -> str:
     return ("…" if start > 0 else "") + text[start:end].replace("\n", " ") + ("…" if end < len(text) else "")
 
 
-def _search_claude(query: str, page_size: int) -> list[dict]:
+def _search_claude(query: str, page_size: int, scope: str = "all") -> list[dict]:
     q = query.lower()
     out: list[dict] = []
     seen: set[str] = set()
@@ -50,6 +50,14 @@ def _search_claude(query: str, page_size: int) -> list[dict]:
         })
 
     sessions = jsonl_store.list_sessions()  # 扫描缓存加持，未变更文件零开销
+    if scope == "title":
+        # 仅标题模式：只匹配展示标题（与 emit 的 session_title 同一字符串），跳过内容扫描
+        for s in sessions:
+            title = (session_meta.get(s["id"])["title"] or s["title"]
+                     or s["last_prompt"][:50] or "（未命名会话）")
+            if q in title.lower():
+                emit(s, _snippet(title, query))
+        return out
     # 1) 标题/last_prompt 命中优先
     for s in sessions:
         text = " ".join([s["title"], s["last_prompt"]])
@@ -86,8 +94,8 @@ def _search_claude(query: str, page_size: int) -> list[dict]:
     return out
 
 
-async def _search_codex(query: str, page_size: int) -> list[dict]:
-    """codex 侧无本地转录可 grep：先标题/preview 匹配；命中不足再对候选读消息补内容匹配。"""
+async def _search_codex(query: str, page_size: int, scope: str = "all") -> list[dict]:
+    """codex 侧无本地转录可 grep：先标题/preview 匹配；scope!=title 且命中不足再对候选读消息补内容匹配。"""
     res = await backend.list_sessions(page_size=200)
     q = query.lower()
     out = []
@@ -103,42 +111,45 @@ async def _search_codex(query: str, page_size: int) -> list[dict]:
                 "snippet": sn,
                 "updated_at": t.get("updated_at", ""),
             })
-        else:
+        elif scope != "title":
             candidates.append(t)
         if len(out) >= page_size:
             break
-    for t in candidates:
-        if len(out) >= page_size:
-            break
-        try:
-            page = await backend.read_messages(t["id"], page_size=50)
-            for m in page[0]:
-                sn = _snippet(m.get("text", ""), query)
-                if sn:
-                    out.append({
-                        "session_id": t["id"],
-                        "session_title": t.get("title") or "（未命名会话）",
-                        "workspace_id": t.get("workspace_id", ""),
-                        "snippet": sn,
-                        "updated_at": t.get("updated_at", ""),
-                    })
-                    break
-        except Exception:
-            continue
+    if scope != "title":
+        for t in candidates:
+            if len(out) >= page_size:
+                break
+            try:
+                page = await backend.read_messages(t["id"], page_size=50)
+                for m in page[0]:
+                    sn = _snippet(m.get("text", ""), query)
+                    if sn:
+                        out.append({
+                            "session_id": t["id"],
+                            "session_title": t.get("title") or "（未命名会话）",
+                            "workspace_id": t.get("workspace_id", ""),
+                            "snippet": sn,
+                            "updated_at": t.get("updated_at", ""),
+                        })
+                        break
+            except Exception:
+                continue
     return out[:page_size]
 
 
 @router.post("/search")
 async def search(body: dict):
-    """kimi 原生 /search 的 bridge 版：标题 + 内容子串搜索（app 依赖此端点跨主机搜索）。"""
+    """kimi 原生 /search 的 bridge 版：标题 + 内容子串搜索（app 依赖此端点跨主机搜索）。
+    scope="title" 仅搜标题（跳过内容扫描，官方 kimi 服务端不识别该字段时由 app 端过滤）。"""
     query = (body.get("query") or "").strip()
     page_size = min(int(body.get("page_size") or 20), 50)
+    scope = (body.get("scope") or "all").lower()
     if not query:
         return envelope({"items": []})
     if backend.is_codex():
-        items = await _search_codex(query, page_size)
+        items = await _search_codex(query, page_size, scope)
     else:
-        items = await asyncio.to_thread(_search_claude, query, page_size)
+        items = await asyncio.to_thread(_search_claude, query, page_size, scope)
     return envelope({"items": items, "total": len(items)})
 
 
@@ -274,7 +285,8 @@ async def create_session(body: dict):
 # ---------- E1 worktree ----------
 
 @router.get("/sessions/{session_id}/worktree")
-async def get_worktree(session_id: str, file: str = Query(""), files_only: bool = Query(False)):
+async def get_worktree(session_id: str, file: str = Query(""),
+                       files_only: bool = Query(False)):
     """inspect + workspace diff：state/branch/base/文件级统计/untracked/冲突/patch。
 
     patch 超预算时 truncated=true 且 patch=null（不回半截 patch），用 file 参数逐文件取。
