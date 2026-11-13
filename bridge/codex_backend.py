@@ -22,6 +22,16 @@ rpc = CodexRpc()
 
 APPROVAL_POLICY = {"manual": "on-request", "yolo": "on-failure", "auto": "never"}
 
+
+def _offpeak_model() -> str:
+    """东八区 23:00-09:00 返回 zcode 免费额度模型名，否则空串（用默认）。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    h = datetime.now(ZoneInfo("Asia/Shanghai")).hour
+    if h >= 23 or h < 9:
+        return "zcode-glm-5.3-flash"
+    return ""
+
 # turn/start 的 approvalPolicy 枚举（实测 codex 0.167.0）无 on-failure：
 # turn 级只能强制表达 manual/auto；yolo 依赖线程级 resume 设置的 on-failure
 _TURN_APPROVAL_POLICY = {"manual": "on-request", "auto": "never"}
@@ -102,8 +112,12 @@ class CodexSession:
         # turn 级显式带 sandboxPolicy：0.167.0 实测线程级 dangerFullAccess 不传导到
         # turn（默认 read-only 沙盒，写文件 operation not permitted），turn 必须自带
         params["sandboxPolicy"] = {"type": "dangerFullAccess"}
-        if model:
-            params["model"] = model.split("/")[-1]
+        explicit = model.split("/")[-1] if model else ""
+        # 东八区 23:00-09:00 窗口内默认走 zcode 免费额度（GLM 5.3 Flash）；
+        # 窗口外用配置默认模型。显式指定的 model 永远优先。
+        m = explicit or _offpeak_model()
+        if m:
+            params["model"] = m
         try:
             result = await rpc.call("turn/start", params)
         except RuntimeError as e:
