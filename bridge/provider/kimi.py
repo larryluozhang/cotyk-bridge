@@ -18,6 +18,8 @@ from .base import Provider, ProviderCapabilities, register
 
 @register
 class KimiProvider(Provider):
+    """v1 smoke passed 2026-11-13（ third backend live ）"""
+
     name = "kimi"
     capabilities = ProviderCapabilities(
         external_cwd=True,
