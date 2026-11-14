@@ -19,6 +19,7 @@ _DEFAULTS = {
     "permission_mode": "manual",  # manual / auto / yolo
     "archived": False,
     "deleted": False,  # 软删除标志（bridge-only；旧 JSON 文件无此键时 get() 缺省回填 false）
+    "deleted_at": 0.0,  # 软删除时刻 epoch；旧数据缺省 0（jsonl 有新活动时自动恢复的判据）
     "workspace_id": "",  # app 侧工作区分组（jsonl 派生），勿与 ws_id 混淆
     "cwd": "",
     "created_at": 0.0,
