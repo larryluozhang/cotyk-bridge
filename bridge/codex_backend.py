@@ -24,11 +24,18 @@ APPROVAL_POLICY = {"manual": "on-request", "yolo": "on-failure", "auto": "never"
 
 
 def _offpeak_model() -> str:
-    """东八区 23:00-09:00 返回 zcode 免费额度模型名，否则空串（用默认）。"""
+    """东八区免费额度窗口返回 zcode 模型名，否则空串（用默认）。
+
+    窗口：每日 23:00-09:00 + 周末加长（周五 23:00 至周一 09:00，
+    2026-11-13 起 GLM 周末额度促销）。显式 model 永远优先。
+    """
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    h = datetime.now(ZoneInfo("Asia/Shanghai")).hour
-    if h >= 23 or h < 9:
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    h, wd = now.hour, now.weekday()          # wd: 周一=0 ... 周日=6
+    weekend = (wd == 4 and h >= 23) or wd in (5, 6) or (wd == 0 and h < 9)
+    nightly = h >= 23 or h < 9
+    if weekend or nightly:
         return "zcode-glm-5.3-flash"
     return ""
 
