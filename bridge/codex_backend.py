@@ -382,7 +382,9 @@ async def list_sessions(page_size: int = 50, include_archive: bool = False,
             "last_prompt": t.get("preview") or "",
             "updated_at": _iso_or_epoch(t.get("updatedAt") or t.get("createdAt")),
             "busy": registry.busy(t["id"]),
-            "workspace_id": session_meta.get(t["id"])["workspace_id"],
+            "workspace_id": ("__agent_dispatch__"
+             if session_meta.get(t["id"])["owner_agent_id"]
+             else session_meta.get(t["id"])["workspace_id"]),
             "pending_interaction": registry.pending_interaction(t["id"]),
         })
     if archived_only or deleted_only:
@@ -403,7 +405,8 @@ async def list_sessions(page_size: int = 50, include_archive: bool = False,
                 "last_prompt": "",
                 "updated_at": _iso_or_epoch(m["created_at"] or None),
                 "busy": False,
-                "workspace_id": m["workspace_id"],
+                "workspace_id": ("__agent_dispatch__" if m["owner_agent_id"]
+             else m["workspace_id"]),
                 "pending_interaction": registry.pending_interaction(sid),
             })
     return items[:page_size]
