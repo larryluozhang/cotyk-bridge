@@ -189,7 +189,9 @@ async def list_sessions(
                 "last_prompt": s["last_prompt"],
                 "updated_at": s["updated_at"],
                 "busy": _registry().busy(s["id"]),
-                "workspace_id": s["workspace_id"],
+                "workspace_id": (
+                    "__agent_dispatch__" if meta["owner_agent_id"] else s["workspace_id"]
+                ),
                 "dispatch_id": session_meta.get(s["id"])["dispatch_id"],
                 "pending_interaction": _registry().pending_interaction(s["id"]),
             }
@@ -212,7 +214,9 @@ async def list_sessions(
                     m["created_at"] or time.time(), timezone.utc
                 ).isoformat(),
                 "busy": False,
-                "workspace_id": m["workspace_id"],
+                "workspace_id": (
+                    "__agent_dispatch__" if m["owner_agent_id"] else m["workspace_id"]
+                ),
                 "dispatch_id": m["dispatch_id"],
                 "pending_interaction": _registry().pending_interaction(sid),
             }
