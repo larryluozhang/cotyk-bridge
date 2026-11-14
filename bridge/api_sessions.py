@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
@@ -10,6 +11,20 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Query
 
 from . import backend, jsonl_store, session_meta
+
+_WEEK = 7 * 86400
+
+
+def _jsonl_active_after_delete(scan: dict, meta: dict) -> bool:
+    """软删除的会话 jsonl 是否在删除之后仍有新活动。
+
+    deleted_at>0：mtime > deleted_at 即恢复；
+    deleted_at==0（旧数据无此键）：mtime 在最近 7 天内也恢复（一次性兜底）。"""
+    mtime = scan.get("mtime", 0.0)
+    deleted_at = meta.get("deleted_at") or 0.0
+    if deleted_at:
+        return mtime > deleted_at
+    return (time.time() - mtime) < _WEEK
 from .config import envelope
 
 # 注意：必须在进程启动后解析（launchd kickstart 后 BRIDGE_BACKEND 才确定），
@@ -180,6 +195,12 @@ async def list_sessions(
     items = []
     for s in jsonl_store.list_sessions():
         meta = session_meta.get(s["id"])
+        if meta["deleted"] and _jsonl_active_after_delete(s, meta):
+            # 软删除后 jsonl 仍有新活动（如 claude CLI 里继续活跃）→ 自动恢复，
+            # 避免"主列表过滤 deleted → app 里彻底消失"的幽灵丢失（事故 2026-11-12）
+            meta = session_meta.update(s["id"], deleted=False, deleted_at=0.0)
+            logging.getLogger("uvicorn").warning(
+                "auto-restore deleted session %s (jsonl mtime > deleted_at)", s["id"])
         if not _filter(meta["archived"], meta["deleted"]):
             continue
         items.append(
@@ -481,7 +502,7 @@ def delete_session(session_id: str):
         known = bool(jsonl_store.find_session_file(session_id))
     if not known:
         return envelope({}, code=40404, msg="会话不存在")
-    session_meta.update(session_id, deleted=True)
+    session_meta.update(session_id, deleted=True, deleted_at=time.time())
     return envelope({})
 
 
@@ -490,7 +511,7 @@ def restore_session(session_id: str):
     """bridge-only：恢复会话（清除 deleted 与 archived 标志）"""
     if not session_meta.exists(session_id):
         return envelope({}, code=40404, msg="会话不存在")
-    session_meta.update(session_id, deleted=False, archived=False)
+    session_meta.update(session_id, deleted=False, archived=False, deleted_at=0.0)
     return envelope({})
 
 
