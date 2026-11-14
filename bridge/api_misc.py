@@ -76,7 +76,9 @@ async def list_workspaces():
     from .config import WORKTREE_DIR
     counter: Counter[str] = Counter()
     agent_n = 0
+    jsonl_ids: set[str] = set()
     for s in jsonl_store.list_sessions():
+        jsonl_ids.add(s["id"])
         # 调度器派生的机器会话（owner_agent_id 标记）聚合到虚拟工作区，
         # 不再按 worktree 路径散成一堆十六进制工作区
         if session_meta.get(s["id"]).get("owner_agent_id"):
@@ -84,6 +86,12 @@ async def list_workspaces():
             continue
         if s["cwd"]:
             counter[s["cwd"]] += 1
+    # meta 全扫兜底：kimi 等后端没有 jsonl，owner 会话只存在于 SESSIONS_META_DIR
+    for f in session_meta.SESSIONS_META_DIR.glob("*.json"):
+        if f.stem in jsonl_ids:
+            continue
+        if session_meta.get(f.stem).get("owner_agent_id"):
+            agent_n += 1
     items = [
         {
             "id": jsonl_store.workspace_id_of(cwd),

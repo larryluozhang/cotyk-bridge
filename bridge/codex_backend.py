@@ -484,12 +484,28 @@ async def list_workspaces() -> list[dict]:
     res = await rpc.call("thread/list", {"limit": 200})
     counter: Counter = Counter()
     for t in res.get("data", []):
+        # 调度器派生的机器会话（owner_agent_id 标记）不进 cwd 桶，归虚拟工作区
+        if session_meta.get(t["id"]).get("owner_agent_id"):
+            continue
         cwd = (t.get("cwd") or session_meta.get(t["id"])["cwd"])
         if cwd:
             counter[cwd] += 1
+    # meta 全扫兜底：owner 会话（含 jsonl 缺失的后端如 kimi）也聚合到虚拟工作区
+    agent_n = 0
+    seen_ids = {t["id"] for t in res.get("data", [])}
+    for f in session_meta.SESSIONS_META_DIR.glob("*.json"):
+        if f.stem in seen_ids:
+            continue
+        if session_meta.get(f.stem).get("owner_agent_id"):
+            agent_n += 1
+    from .config import WORKTREE_DIR
     from .jsonl_store import workspace_id_of
-    return [{"id": workspace_id_of(cwd), "name": Path(cwd).name or cwd,
-             "root": cwd, "session_count": n} for cwd, n in counter.most_common()]
+    items = [{"id": workspace_id_of(cwd), "name": Path(cwd).name or cwd,
+              "root": cwd, "session_count": n} for cwd, n in counter.most_common()]
+    if agent_n:
+        items.insert(0, {"id": "__agent_dispatch__", "name": "🤖 调度任务",
+                         "root": str(WORKTREE_DIR), "session_count": agent_n})
+    return items
 
 
 async def undo(thread_id: str, count: int) -> tuple[bool, str]:
