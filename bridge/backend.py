@@ -77,6 +77,9 @@ async def list_workspaces():
     return await _b.list_workspaces()
 
 async def undo(tid: str, count: int):
+    if is_kimi():
+        # kimi ACP 会话不落 claude jsonl，无从截断（对齐 kimi_backend docstring：v1 不支持）
+        return False, "kimi 会话不支持 undo"
     return await _b.undo(tid, count)
 
 async def fork(tid: str):

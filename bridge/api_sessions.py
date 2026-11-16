@@ -188,6 +188,33 @@ async def list_sessions(
             return archived
         return include_archive or not archived
 
+    if backend.is_kimi():
+        # kimi ACP 会话只存在于 session_meta + 内存 registry（不落 claude jsonl），
+        # 列表全量走 meta（修复：此前落入 claude jsonl 扫描分支，返回的是 9100 的会话表）
+        items = []
+        for m in session_meta.list_all():
+            if not _filter(m["archived"], m["deleted"]):
+                continue
+            sid = m["session_id"]
+            items.append(
+                {
+                    "id": sid,
+                    "title": m["title"] or "（未命名会话）",
+                    "last_prompt": "",  # kimi v1 转录自存于 kimi 侧，bridge 无 last_prompt
+                    "updated_at": datetime.fromtimestamp(
+                        m["_mtime"] or m["created_at"] or time.time(), timezone.utc
+                    ).isoformat(),
+                    "busy": _registry().busy(sid),
+                    "workspace_id": (
+                        "__agent_dispatch__" if m["owner_agent_id"]
+                        else m["workspace_id"] or ""
+                    ),
+                    "dispatch_id": m["dispatch_id"],
+                    "pending_interaction": _registry().pending_interaction(sid),
+                }
+            )
+        items.sort(key=lambda x: x["updated_at"], reverse=True)
+        return envelope({"items": items[:page_size], "total": len(items)})
     if backend.is_codex():
         items = await backend.list_sessions(
             page_size, include_archive, archived_only, deleted_only)
@@ -464,7 +491,7 @@ async def steer_prompts(session_id: str, body: dict):
 @router.post("/sessions/{session_id}:undo")
 async def undo_session(session_id: str, body: dict):
     count = int((body or {}).get("count", 1))
-    if backend.is_codex():
+    if backend.is_codex() or backend.is_kimi():
         ok, msg = await backend.undo(session_id, count)
         return envelope({"msg": msg}, code=0 if ok else 40911, msg="" if ok else msg)
     sess = _registry().sessions.get(session_id)
