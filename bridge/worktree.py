@@ -184,10 +184,17 @@ def diff(session_id: str, file: str = "") -> dict:
     """
     meta = session_meta.get(session_id)
     wsid = meta["ws_id"]
+    # plain 会话（返工续现场）无 worktree 登记，但 meta.cwd 就指向 worktree 目录——
+    # 门禁/证据页依赖本端点的 path，缺失会连锁假败（2026-11-17 两任务重派死循环）
+    path = meta["worktree_path"] or ""
+    if not path:
+        cwd = meta.get("cwd") or ""
+        if cwd and "worktrees" in cwd:
+            path = cwd
     out = {
         "ws_id": wsid,
-        "state": meta["worktree_state"],
-        "path": meta["worktree_path"],
+        "state": meta["worktree_state"] or ("ready" if path else ""),
+        "path": path,
         "branch": meta["worktree_branch"],
         "base": meta["worktree_base"],
         "host_id": meta["host_id"],
