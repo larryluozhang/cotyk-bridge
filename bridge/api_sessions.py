@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import logging
 import time
 import uuid
@@ -325,6 +326,7 @@ async def create_session(body: dict):
                 tid, ws_id=m["ws_id"], worktree_path=m["worktree_path"],
                 worktree_branch=m["worktree_branch"], worktree_base=m["worktree_base"],
                 worktree_state=m["worktree_state"], host_id=m["host_id"],
+                backend=os.environ.get("BRIDGE_BACKEND", "codex"),
                 dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
                 owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
                 # 权限档必须随迁：claude 路径已带，此处缺失导致调度器放权
@@ -351,6 +353,7 @@ async def create_session(body: dict):
             return envelope({}, code=40001, msg=str(e))
     session_meta.update(
         sid, workspace_id=workspace_id, cwd=cwd, created_at=time.time(),
+        backend=os.environ.get("BRIDGE_BACKEND", "claude"),
         dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
         owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
         # 创建时带入权限档：app 侧后续任何发消息都沿用此档，
@@ -415,13 +418,19 @@ async def close_worktree(session_id: str, body: dict):
 
 @router.get("/sessions/{session_id}")
 async def get_session(session_id: str):
+    # backend 归属：claude/codex 共享 session meta 池，"会话存在"跨后端失真
+    # （2026-11-17 路由漂移事故），调度器重派须以此字段校验归属
+    meta_backend = session_meta.get(session_id).get("backend") or ""
+    proc_backend = backend.provider_cls().name if hasattr(backend, "provider_cls") else ""
+    owned = meta_backend or proc_backend
     if backend.is_codex():
         tokens, limit = await backend.session_usage(session_id)
-        return envelope({"id": session_id,
+        return envelope({"id": session_id, "backend": owned,
                          "usage": {"context_tokens": tokens, "context_limit": limit}})
     tokens, limit = jsonl_store.session_usage(session_id)
     return envelope(
-        {"id": session_id, "usage": {"context_tokens": tokens, "context_limit": limit}}
+        {"id": session_id, "backend": owned,
+         "usage": {"context_tokens": tokens, "context_limit": limit}}
     )
 
 
