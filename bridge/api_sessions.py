@@ -192,6 +192,34 @@ async def list_sessions(
         items = await backend.list_sessions(
             page_size, include_archive, archived_only, deleted_only)
         return envelope({"items": items, "total": len(items)})
+    if backend.is_kimi():
+        # kimi（ACP 子进程会话）无 jsonl：从桥侧 session_meta 全量列。
+        # 热修 2026-11-16：此前落入下方 claude jsonl 分支，错返回 claude 会话表
+        # （两桥列表逐条相同已证实），kimi 派工会话永不出现、无法归调度区。
+        # FIX-6 将带测试的完整版合入，本分支行为以彼为准。
+        items = []
+        for f in session_meta.SESSIONS_META_DIR.glob("*.json"):
+            m = session_meta.get(f.stem)
+            if not m or not _filter(m["archived"], m["deleted"]):
+                continue
+            try:
+                mtime = f.stat().st_mtime
+            except OSError:
+                mtime = m.get("created_at") or 0
+            items.append({
+                "id": f.stem,
+                "title": m.get("title") or "（未命名会话）",
+                "last_prompt": "",
+                "updated_at": datetime.fromtimestamp(
+                    mtime, timezone.utc).isoformat(),
+                "busy": _registry().busy(f.stem),
+                "workspace_id": ("__agent_dispatch__" if m.get("owner_agent_id")
+                                 else (m.get("workspace_id") or "")),
+                "dispatch_id": m.get("dispatch_id") or "",
+                "pending_interaction": _registry().pending_interaction(f.stem),
+            })
+        items.sort(key=lambda x: x["updated_at"], reverse=True)
+        return envelope({"items": items[:page_size], "total": len(items)})
     items = []
     for s in jsonl_store.list_sessions():
         meta = session_meta.get(s["id"])

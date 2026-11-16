@@ -41,6 +41,10 @@ def is_codex() -> bool:
     return provider_cls().name == "codex"
 
 
+def is_kimi() -> bool:
+    return provider_cls().name == "kimi"
+
+
 def registry():
     """返回有 get/busy/sessions 的注册表对象。"""
     if BACKEND == "kimi":
