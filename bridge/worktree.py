@@ -202,9 +202,9 @@ def diff(session_id: str, file: str = "") -> dict:
         "files": [], "untracked": [], "conflicted": [],
         "commits_ahead": None, "patch": None, "truncated": False,
     }
-    if not wsid:
+    if not wsid and not path:
         raise WorktreeError("会话没有 worktree")
-    wt = Path(meta["worktree_path"] or "")
+    wt = Path(path or "")
     if not wt.exists():
         return out
     out["exists"] = True
