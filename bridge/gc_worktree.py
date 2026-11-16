@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -30,6 +32,55 @@ RETENTION_DAYS = 30          # 保留期：创建超过 N 天且长期无活动�
 ACTIVITY_DAYS = 30           # 无活动阈值（取 transcript/ops/目录 mtime 最晚者）
 GRACE_DAYS = 7               # cleanup_pending 宽限期
 STALE_STATES = ("ready", "failed", "orphaned", "cleanup_pending")
+
+# GC 豁免（2026-11-17 事故）：交付现场（待合并/待人工）的 worktree 不可回收。
+LEDGER_DB = Path(os.environ.get("LEDGER_DB",
+                                str(Path.home() / "task-ledger" / "data" / "task-ledger.db")))
+OPEN_MR_STATUSES = ("open",)   # 仍待合并的 MR 引用 → 分支是交付现场
+ACTIVE_TASK_STATUSES = ("awaiting_merge", "blocked", "reviewing", "changes_requested")
+
+
+def _ledger_conn() -> sqlite3.Connection | None:
+    """ledger 库只读连接；不可用时返回 None（调用方保守拒清）。"""
+    if not LEDGER_DB.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{LEDGER_DB}?mode=ro", uri=True, timeout=30)
+    except sqlite3.Error:
+        return None
+    return conn
+
+
+def ledger_exempt(wsid: str, conn: sqlite3.Connection) -> tuple[bool, str]:
+    """该 worktree 是否被 ledger 交付现场引用：(豁免?, 原因)。
+    ①open MR 引用该 ws 的 attempt ②任务处于待人工/待合并态（非 MR 路径兜底）。"""
+    row = conn.execute(
+        "SELECT mr.merge_request_id FROM merge_requests mr "
+        "JOIN attempts a ON a.attempt_id = mr.attempt_id "
+        "WHERE a.workspace_id = ? AND mr.status IN (%s) LIMIT 1"
+        % ",".join("?" * len(OPEN_MR_STATUSES)),
+        (wsid, *OPEN_MR_STATUSES)).fetchone()
+    if row:
+        return True, f"open MR {row[0]} 引用该 worktree（交付现场）"
+    row = conn.execute(
+        "SELECT t.task_id, t.status FROM tasks t "
+        "JOIN attempts a ON a.task_id = t.task_id "
+        "WHERE a.workspace_id = ? AND t.status IN (%s) LIMIT 1"
+        % ",".join("?" * len(ACTIVE_TASK_STATUSES)),
+        (wsid, *ACTIVE_TASK_STATUSES)).fetchone()
+    if row:
+        return True, f"任务 {row[0]} 状态 {row[1]}（待人工，交付现场）"
+    return False, ""
+
+
+def can_gc(wsid: str, conn: sqlite3.Connection | None) -> bool:
+    """是否允许 GC 该 ws：ledger 豁免检查（conn None = 不可判断 → 保守拒清）。"""
+    if conn is None:
+        return False
+    try:
+        return not ledger_exempt(wsid, conn)[0]
+    except sqlite3.Error:
+        return False
 
 
 def _git(args: list[str], cwd: Path, timeout: int = 60) -> subprocess.CompletedProcess:
@@ -155,6 +206,9 @@ def evaluate(sid: str, m: dict, now: float,
 def run(apply: bool) -> int:
     now = time.time()
     transcript = _transcript_activity()
+    ledger = _ledger_conn()
+    if ledger is None:
+        print(f"[豁免检查] ledger 库不可用（{LEDGER_DB}），无法核实交付现场 → 本轮只跳过不回收")
     candidates, skipped, removed, errors = [], [], [], []
     for f in sorted(SESSIONS_META_DIR.glob("*.json")):
         sid = f.stem
@@ -170,6 +224,12 @@ def run(apply: bool) -> int:
         ok, reasons = evaluate(sid, m, now, transcript)
         if not ok:
             skipped.append((sid, "; ".join(reasons)))
+            continue
+        # 硬豁免：分支仍被交付现场（open MR / 待人工任务）引用 → 一律跳过
+        if not can_gc(m["ws_id"], ledger):
+            why = ledger_exempt(m["ws_id"], ledger)[1] if ledger \
+                else "ledger 不可判断，保守拒清"
+            skipped.append((sid, f"豁免：{why}"))
             continue
         # 两阶段宽限
         marked = _pending_marked_at(m["ws_id"])
