@@ -466,6 +466,15 @@ async def send_prompt(session_id: str, body: dict):
                     continue
     if not content:
         return envelope({"status": "error"}, code=40000, msg="empty content")
+    # kimi 无 ai-title 机制：首条 prompt 自动命名（claude 由 jsonl ai-title 提供），
+    # 否则桥会话永远"（未命名）"（2026-11-17 店小虾三单事故）
+    if backend.is_kimi():
+        m = session_meta.get(session_id)
+        if not m.get("title"):
+            first_txt = next((b.get("text", "") for b in content
+                              if b.get("type") == "text" and b.get("text")), "")
+            if first_txt:
+                session_meta.update(session_id, title=first_txt.split("\n")[0][:30])
     sess = _registry().get(session_id)
     status = await sess.send(
         content=content,
