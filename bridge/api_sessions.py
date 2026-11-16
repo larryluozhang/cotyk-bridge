@@ -271,7 +271,12 @@ async def create_session(body: dict):
                 worktree_branch=m["worktree_branch"], worktree_base=m["worktree_base"],
                 worktree_state=m["worktree_state"], host_id=m["host_id"],
                 dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
-                owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "")
+                owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
+                # 权限档必须随迁：claude 路径已带，此处缺失导致调度器放权
+                # （auto）被重置 manual → 接工对话每步人工批准（2026-11-16 事故）
+                permission_mode=(body.get("metadata") or {}).get("permission_mode")
+                or "manual",
+            )
             (session_meta.SESSIONS_META_DIR / f"{tmp_sid}.json").unlink(missing_ok=True)
             return envelope(res)
         return envelope(await backend.create_session(
