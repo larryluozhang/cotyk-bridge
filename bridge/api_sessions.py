@@ -421,8 +421,9 @@ async def get_session(session_id: str):
     # backend 归属：claude/codex 共享 session meta 池，"会话存在"跨后端失真
     # （2026-11-17 路由漂移事故），调度器重派须以此字段校验归属
     meta_backend = session_meta.get(session_id).get("backend") or ""
-    proc_backend = backend.provider_cls().name if hasattr(backend, "provider_cls") else ""
-    owned = meta_backend or proc_backend
+    # 不回落进程身份：共享 meta 池下"查不到归属"必须如实报未知，
+    # 否则 codex 桥会把无标记的 claude 会话说成自己的（2026-11-17 二次事故）
+    owned = meta_backend
     if backend.is_codex():
         tokens, limit = await backend.session_usage(session_id)
         return envelope({"id": session_id, "backend": owned,
