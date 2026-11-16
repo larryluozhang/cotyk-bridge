@@ -336,8 +336,20 @@ async def create_session(body: dict):
             )
             (session_meta.SESSIONS_META_DIR / f"{tmp_sid}.json").unlink(missing_ok=True)
             return envelope(res)
-        return envelope(await backend.create_session(
-            cwd, body.get("workspace_id") or ""))
+        # codex 非 worktree 建会话（返工续现场等 plain 路径）：元数据必须落库——
+        # 否则 owner/dispatch 标记丢失，派工会话漏进普通区（2026-11-17 事故）
+        res = await backend.create_session(cwd, body.get("workspace_id") or "")
+        tid = (res or {}).get("id") or ""
+        md = body.get("metadata") or {}
+        if tid:
+            session_meta.update(
+                tid, cwd=cwd, created_at=time.time(),
+                backend=os.environ.get("BRIDGE_BACKEND", "codex"),
+                dispatch_id=md.get("dispatch_id") or "",
+                owner_agent_id=md.get("owner_agent_id") or "",
+                permission_mode=md.get("permission_mode") or "manual",
+            )
+        return envelope(res)
     workspace_id = body.get("workspace_id") or (
         jsonl_store.workspace_id_of(cwd) if cwd else ""
     )
