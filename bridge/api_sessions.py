@@ -407,6 +407,10 @@ async def get_messages(
     if backend.is_codex():
         items, raw = await backend.read_messages(session_id, page_size, before_id)
         return envelope({"items": items, "raw_count": raw})
+    if backend.is_kimi():
+        from . import kimi_messages
+        items, raw = kimi_messages.read_messages(session_id, page_size, before_id)
+        return envelope({"items": items, "raw_count": raw})
     items, raw = jsonl_store.read_messages(session_id, page_size, before_id)
     return envelope({"items": items, "raw_count": raw})
 
