@@ -62,6 +62,25 @@ def exists(session_id: str) -> bool:
     return _path(session_id).exists()
 
 
+def list_all() -> list[dict]:
+    """全量列出会话 meta（kimi 后端会话列表的事实来源：ACP 会话不落 claude jsonl）。
+
+    每项附加 session_id（文件名）与 _mtime（文件 mtime）；JSON 损坏/读失败跳过。
+    kimi 列表的 updated_at 取 _mtime 优先、created_at 兜底：meta 无 updated 字段，
+    mtime 随归档/删除等 meta 更新而前进，比 created_at 更接近"最近变化"。
+    """
+    ensure_dirs()
+    out = []
+    for f in SESSIONS_META_DIR.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+            mtime = f.stat().st_mtime
+        except (json.JSONDecodeError, OSError):
+            continue
+        out.append({**_DEFAULTS, **d, "session_id": f.stem, "_mtime": mtime})
+    return out
+
+
 def update(session_id: str, **fields) -> dict:
     meta = get(session_id)
     for k, v in fields.items():

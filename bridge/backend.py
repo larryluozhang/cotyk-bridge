@@ -41,6 +41,10 @@ def is_codex() -> bool:
     return provider_cls().name == "codex"
 
 
+def is_kimi() -> bool:
+    return BACKEND == "kimi"
+
+
 def registry():
     """返回有 get/busy/sessions 的注册表对象。"""
     if BACKEND == "kimi":
@@ -73,6 +77,9 @@ async def list_workspaces():
     return await _b.list_workspaces()
 
 async def undo(tid: str, count: int):
+    if is_kimi():
+        # kimi ACP 会话不落 claude jsonl，无从截断（对齐 kimi_backend docstring：v1 不支持）
+        return False, "kimi 会话不支持 undo"
     return await _b.undo(tid, count)
 
 async def fork(tid: str):
