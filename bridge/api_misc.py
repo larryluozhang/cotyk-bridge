@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, Request
 
-from . import backend, jsonl_store
+from . import authz, backend, jsonl_store
 from .config import CLAUDE_SETTINGS, envelope
 
 router = APIRouter(prefix="/api/v1")
@@ -23,6 +23,56 @@ def healthz():
 @router.get("/meta")
 def meta():
     return envelope({"server": "claude-bridge", "version": "0.1.0"})
+
+
+@router.get("/info")
+def info():
+    """桥独立身份（P0）：bridge_id + backend + 版本。"""
+    from .config import load_bridge_id
+    return envelope({
+        "bridge_id": load_bridge_id(),
+        "backend": os.environ.get("BRIDGE_BACKEND", "claude"),
+        "version": "0.1.0",
+    })
+
+
+@router.get("/audit")
+def audit_query(limit: int = 50):
+    """审计查询：最近 N 条（倒序）。"""
+    from . import audit
+    return envelope({"items": audit.recent(max(1, min(limit, 500)))})
+
+
+@router.get("/config")
+def get_config():
+    """运行时配置（脱敏：key/token/secret 字段只回掩码）。"""
+    from . import runtime_config
+    return envelope(runtime_config.get_masked())
+
+
+@router.patch("/config")
+def patch_config(body: dict, request: Request):
+    """白名单字段更新；文件锁+版本号防并发覆盖；写前备份 config.bak。"""
+    from . import audit, runtime_config
+    updates = dict(body or {})
+    expected = request.query_params.get("expected_version")
+    if expected is not None:
+        try:
+            updates["_expected_version"] = int(expected)
+        except ValueError:
+            return envelope({}, code=40001, msg="expected_version 必须是整数")
+    new_cfg, err = runtime_config.patch(updates)
+    actor, role = authz.actor_from_request(request)
+    if err:
+        audit.log_event(event="config_patch_rejected", actor=actor,
+                        role=role.value, endpoint="PATCH /api/v1/config",
+                        summary=err, status=403)
+        return envelope({}, code=40300, msg=err)
+    changed = ", ".join(k for k in updates if not k.startswith("_"))
+    audit.log_event(event="config_patch", actor=actor, role=role.value,
+                    endpoint="PATCH /api/v1/config",
+                    summary=f"updated: {changed}", status=200)
+    return envelope(new_cfg)
 
 
 def _settings_env() -> dict:

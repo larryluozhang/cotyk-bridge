@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import uuid
 from pathlib import Path
 
 HOME = Path.home()
@@ -13,6 +14,12 @@ BRIDGE_DIR = Path(os.environ.get("CLAUDE_BRIDGE_DIR",
 SESSIONS_META_DIR = BRIDGE_DIR / "sessions"
 FILES_DIR = BRIDGE_DIR / "files"
 TOKEN_FILE = BRIDGE_DIR / "token"
+# P0 安全地基：data/ 存审计 JSONL、config.bak；config.json 为运行时可热改配置
+DATA_DIR = BRIDGE_DIR / "data"
+AUDIT_FILE = DATA_DIR / "audit.jsonl"
+CONFIG_FILE = BRIDGE_DIR / "config.json"
+CONFIG_BAK_FILE = DATA_DIR / "config.bak"
+BRIDGE_ID_FILE = BRIDGE_DIR / "bridge_id"
 
 # E1 worktree：WORKTREE_DIR 各主机自配（146 → /mnt/存储/claude-bridge-worktrees）。
 # HUB_DIR：cwd 为 bare 仓时的 anchor 克隆；WORKSPACES_DIR：ops.jsonl 管理域
@@ -30,6 +37,7 @@ DEFAULT_PORT = int(os.environ.get("CLAUDE_BRIDGE_PORT", "9100"))
 
 
 def ensure_dirs() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     SESSIONS_META_DIR.mkdir(parents=True, exist_ok=True)
     FILES_DIR.mkdir(parents=True, exist_ok=True)
     WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
@@ -45,6 +53,19 @@ def load_token() -> str:
     TOKEN_FILE.write_text(token)
     os.chmod(TOKEN_FILE, 0o600)
     return token
+
+
+def load_bridge_id() -> str:
+    """首启生成 bridge uuid 并持久化；联邦方案里 Bridge 决定执行边界的身份键。"""
+    ensure_dirs()
+    if BRIDGE_ID_FILE.exists():
+        bid = BRIDGE_ID_FILE.read_text().strip()
+        if bid:
+            return bid
+    bid = str(uuid.uuid4())
+    BRIDGE_ID_FILE.write_text(bid)
+    os.chmod(BRIDGE_ID_FILE, 0o600)
+    return bid
 
 
 def envelope(data: object = None, code: int = 0, msg: str = "") -> dict:
