@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
 
 from . import authz, backend, jsonl_store
 from .config import CLAUDE_SETTINGS, envelope
@@ -73,6 +74,85 @@ def patch_config(body: dict, request: Request):
                     endpoint="PATCH /api/v1/config",
                     summary=f"updated: {changed}", status=200)
     return envelope(new_cfg)
+
+
+# ---- 联邦 P1：CLI 配置图形化（codex 先行）----
+
+def _cli_config_write_guard(request: Request, endpoint: str):
+    """写端点公共守卫：非写角色 → (响应, None)；通过 → (None, actor)。"""
+    actor, role = authz.actor_from_request(request)
+    if not role.allows_write():
+        from . import audit
+        audit.log_event(event="cli_config_write_rejected", actor=actor,
+                        role=role.value, endpoint=endpoint,
+                        summary="role not allowed to write", status=403)
+        return JSONResponse(envelope({}, code=40300, msg="forbidden: read-only role"), 403), None
+    return None, actor
+
+
+def _mark_restart_pending():
+    """配置已变更：busy 会话不杀，标 restart_pending 等空闲生效。"""
+    from . import runtime_config
+    if runtime_config.any_busy_session():
+        runtime_config.set_flag("restart_pending", True)
+
+
+@router.get("/cli-config")
+def get_cli_config(backend_name: str = "codex"):
+    """CLI 配置字段树（脱敏）。Operator/Viewer 只读放行；暂只支持 codex。"""
+    if backend_name != "codex":
+        return envelope({}, code=40001, msg=f"unsupported backend: {backend_name}")
+    from . import cli_config
+    return envelope({"backend": backend_name, "config": cli_config.get_masked()})
+
+
+@router.patch("/cli-config")
+def patch_cli_config(body: dict, request: Request, backend_name: str = "codex"):
+    """白名单 PATCH：含 key/token/secret 的路径 403；写前备份、原子替换、记审计。"""
+    endpoint = "PATCH /api/v1/cli-config"
+    if backend_name != "codex":
+        return envelope({}, code=40001, msg=f"unsupported backend: {backend_name}")
+    deny, actor = _cli_config_write_guard(request, endpoint)
+    if deny:
+        return deny
+    from . import audit, cli_config
+    new_cfg, err = cli_config.patch(dict(body or {}))
+    if err.startswith("sensitive:") or err.startswith("not_allowed:"):
+        audit.log_event(event="cli_config_patch_rejected", actor=actor,
+                        role="owner", endpoint=endpoint, summary=err, status=403)
+        return JSONResponse(envelope({}, code=40300, msg=err), 403)
+    if err:
+        return JSONResponse(envelope({}, code=40001, msg=err), 400)
+    changed = ", ".join(sorted(body or {}))
+    audit.log_event(event="cli_config_patch", actor=actor, role="owner",
+                    endpoint=endpoint, summary=f"updated: {changed}", status=200)
+    _mark_restart_pending()
+    return envelope({"backend": backend_name, "config": new_cfg})
+
+
+@router.put("/cli-config/secrets/{key}")
+async def put_cli_config_secret(key: str, request: Request):
+    """密钥独立端点：body {value} → env/配置，只回 {configured:true}，永不回读明文。"""
+    endpoint = f"PUT /api/v1/cli-config/secrets/{key}"
+    deny, actor = _cli_config_write_guard(request, endpoint)
+    if deny:
+        return deny
+    from . import audit, cli_config
+    body = await request.json() if request.headers.get("content-length", "0") != "0" else {}
+    value = body.get("value")
+    if not isinstance(value, str) or not value:
+        return envelope({}, code=40001, msg="value must be non-empty string"), 400
+    try:
+        cli_config.set_secret(key, value)
+    except ValueError as e:
+        audit.log_event(event="cli_config_secret_rejected", actor=actor,
+                        role="owner", endpoint=endpoint, summary=str(e), status=400)
+        return JSONResponse(envelope({}, code=40001, msg=str(e)), 400)
+    audit.log_event(event="cli_config_secret_set", actor=actor, role="owner",
+                    endpoint=endpoint, summary="configured (value not logged)",
+                    status=200, key=key)
+    _mark_restart_pending()
+    return envelope({"configured": True})
 
 
 def _settings_env() -> dict:
