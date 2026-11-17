@@ -126,6 +126,25 @@ def patch(updates: dict) -> tuple[dict, str]:
             fcntl.flock(lockf, fcntl.LOCK_UN)
 
 
+def set_flag(key: str, value: bool) -> None:
+    """内部状态位（如 restart_pending）：不走 PATCH 白名单，加锁直接落盘，
+    GET /api/v1/config 可见。"""
+    with _thread_lock:
+        current = _load_unlocked()
+        current[key] = value
+        tmp = CONFIG_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(current, ensure_ascii=False, indent=1))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONFIG_FILE)
+
+
+def any_busy_session() -> bool:
+    """是否有 busy 会话（配置变更时决定是否标 restart_pending）。"""
+    from . import backend
+    registry = backend.registry()
+    return any(s.busy for s in registry.sessions.values())
+
+
 def reset() -> None:
     """测试用：清空运行时配置。"""
     with _thread_lock:
