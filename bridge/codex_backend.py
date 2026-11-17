@@ -22,6 +22,12 @@ rpc = CodexRpc()
 
 APPROVAL_POLICY = {"manual": "on-request", "yolo": "on-failure", "auto": "never"}
 
+# FIX-11：工人跑在 worktree 里产生的 rollout 会话（FIX-10 压测探针污染 app 普通对话区）。
+# cwd 在 worktree 下且 session_meta 无派单标记（dispatch_id / owner_agent_id），
+# 只能是工人测试残留 → 枚举时跳过。正常派单会话带标记，不受影响；
+# 不在 worktrees 下的人工 codex 会话也不受影响。
+WORKTREE_CWD_MARK = ".claude-bridge/worktrees/"
+
 
 def _offpeak_model() -> str:
     """东八区免费额度窗口返回 zcode 模型名，否则空串（用默认）。
@@ -365,6 +371,10 @@ async def list_sessions(page_size: int = 50, include_archive: bool = False,
     items = []
     for t in res.get("data", []):
         meta = session_meta.get(t["id"])
+        cwd = t.get("cwd") or meta["cwd"]
+        if (WORKTREE_CWD_MARK in cwd
+                and not meta["dispatch_id"] and not meta["owner_agent_id"]):
+            continue
         archived, deleted = meta["archived"], meta["deleted"]
         if deleted_only:
             if not deleted:
