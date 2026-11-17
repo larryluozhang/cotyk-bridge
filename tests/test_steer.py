@@ -127,10 +127,14 @@ class SteerTests(unittest.IsolatedAsyncioTestCase):
             await sess._start_turn(text("active"), "", "manual")
 
         self.assertEqual(sess.active_turn_id, "turn-from-start")
-        rpc_call.assert_awaited_once_with(
-            "turn/start",
-            {"threadId": "codex-session", "input": text("active")},
-        )
+        # 权限档线程策略未同步时会先补发 thread/resume，故只断言 turn/start 调用
+        (turn_call,) = [
+            c for c in rpc_call.await_args_list if c.args[0] == "turn/start"
+        ]
+        self.assertEqual(turn_call.args[0], "turn/start")
+        params = turn_call.args[1]
+        self.assertEqual(params["threadId"], "codex-session")
+        self.assertEqual(params["input"], text("active"))
 
     async def test_codex_steer_uses_native_turn_steer_in_request_order(self):
         sess = self.codex_session()

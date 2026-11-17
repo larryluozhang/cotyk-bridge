@@ -101,9 +101,6 @@ class ProviderBaseTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_import_does_not_load_bridge_backends(self):
-        backend_modules = {"bridge.claude_proc", "bridge.codex_backend"}
-        self.assertTrue(backend_modules.isdisjoint(sys.modules))
-
         # 在真实、隔离的解释器中复测，避免测试运行器提前导入后端导致假阳性。
         package_parent = str(Path(__file__).resolve().parent.parent)
         probe = (
