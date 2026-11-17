@@ -329,6 +329,9 @@ async def create_session(body: dict):
                 backend=os.environ.get("BRIDGE_BACKEND", "codex"),
                 dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
                 owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
+                # 展示标题随建会话带入：派工会话以任务标题命名，避免首条
+                # prompt 前缀（工作目录铁律）同质化无法辨认（2026-11-17）
+                title=(body.get("metadata") or {}).get("title") or "",
                 # 权限档必须随迁：claude 路径已带，此处缺失导致调度器放权
                 # （auto）被重置 manual → 接工对话每步人工批准（2026-11-16 事故）
                 permission_mode=(body.get("metadata") or {}).get("permission_mode")
@@ -347,6 +350,7 @@ async def create_session(body: dict):
                 backend=os.environ.get("BRIDGE_BACKEND", "codex"),
                 dispatch_id=md.get("dispatch_id") or "",
                 owner_agent_id=md.get("owner_agent_id") or "",
+                title=md.get("title") or "",
                 permission_mode=md.get("permission_mode") or "manual",
             )
         return envelope(res)
@@ -368,6 +372,7 @@ async def create_session(body: dict):
         backend=os.environ.get("BRIDGE_BACKEND", "claude"),
         dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
         owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
+        title=(body.get("metadata") or {}).get("title") or "",
         # 创建时带入权限档：app 侧后续任何发消息都沿用此档，
         # 防止调度器放权会话被 app 的 manual 默认重建（每步确认事故）
         permission_mode=(body.get("metadata") or {}).get("permission_mode") or "manual",
@@ -375,7 +380,7 @@ async def create_session(body: dict):
     return envelope(
         {
             "id": sid,
-            "title": "",
+            "title": (body.get("metadata") or {}).get("title") or "",
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "workspace_id": workspace_id,
         }
