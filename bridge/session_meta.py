@@ -38,6 +38,11 @@ _DEFAULTS = {
     # E2.2 调度器派单归属：client 生成的幂等键，调度器重启后按它找回会话
     # （关闭"bridge 已建会话但 ledger 未记录"窗口的对账依据）
     "dispatch_id": "",
+    # 后端归属（claude/codex/kimi 共享 meta 池，调度器重派校验用）。
+    # 必须在 _DEFAULTS 声明：update() 按 _DEFAULTS 过滤字段，缺此键导致
+    # 所有 update(backend=...) 被静默丢弃 → 会话永不带归属 → 重派永不复用
+    # 会话（2026-11-18 FED-0 十连新会话根因）
+    "backend": "",
     # P0：建会话时自动记录所在桥（联邦方案 Bridge 决定执行边界的关联键）
     "bridge_id": "",
 }
