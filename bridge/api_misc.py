@@ -153,7 +153,7 @@ async def put_cli_config_secret(key: str, request: Request):
     body = await request.json() if request.headers.get("content-length", "0") != "0" else {}
     value = body.get("value")
     if not isinstance(value, str) or not value:
-        return envelope({}, code=40001, msg="value must be non-empty string"), 400
+        return JSONResponse(envelope({}, code=40001, msg="value must be non-empty string"), 400)
     try:
         cli_config.set_secret(key, value)
     except ValueError as e:

@@ -1,0 +1,286 @@
+"""SPLIT-2：逐端点契约测试——openapi.yaml 声明的每个 HTTP 端点至少一次真实调用，
+冻结请求/响应形状（envelope、错误码、HTTP 状态）。
+
+隔离前提：conftest 已把 CLAUDE_BRIDGE_DIR 指向临时目录（claude 后端、无真实 jsonl）。
+POST /prompts 只测空 content 的 40000 路径——不会拉起 claude 子进程。
+"""
+import pytest
+from fastapi.testclient import TestClient
+
+import bridge.cli_config as cli_config
+import bridge.main as bridge_main
+from bridge.main import TOKEN
+
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli_config, "CODEX_CONFIG_PATH", tmp_path / "config.toml")
+    # base_url 须落在 Host 白名单内（写方法有 host/origin 校验，testserver 不在）
+    return TestClient(bridge_main.app, base_url="http://127.0.0.1")
+
+
+def _ok(resp):
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert set(body.keys()) == {"code", "msg", "data"}
+    assert body["code"] == 0, body
+    return body["data"]
+
+
+def _code(resp, http=200):
+    assert resp.status_code == http, resp.text
+    body = resp.json()
+    assert set(body.keys()) == {"code", "msg", "data"}
+    return body
+
+
+# ---- 鉴权 ----
+
+def test_api_requires_auth(client):
+    resp = client.get("/api/v1/sessions")
+    assert resp.status_code == 401
+
+
+# ---- misc ----
+
+def test_healthz(client):
+    # healthz 是契约里的裸响应例外：不包信封
+    resp = client.get("/api/v1/healthz")
+    assert resp.status_code == 200 and resp.json() == {"ok": True}
+
+
+def test_version(client):
+    data = _ok(client.get("/api/v1/version", headers=AUTH))
+    assert set(data.keys()) == {"version", "api_version", "bridge_id"}
+    assert data["api_version"] == "v1"
+
+
+def test_meta(client):
+    data = _ok(client.get("/api/v1/meta", headers=AUTH))
+    assert set(data.keys()) == {"server", "version"}
+
+
+def test_info(client):
+    data = _ok(client.get("/api/v1/info", headers=AUTH))
+    assert set(data.keys()) == {"bridge_id", "backend", "version"}
+
+
+def test_audit(client):
+    data = _ok(client.get("/api/v1/audit", headers=AUTH))
+    assert set(data.keys()) == {"items"} and isinstance(data["items"], list)
+
+
+def test_config_get_and_patch(client):
+    data = _ok(client.get("/api/v1/config", headers=AUTH))
+    assert isinstance(data, dict)
+    patched = _ok(client.patch("/api/v1/config", headers=AUTH, json={}))
+    assert isinstance(patched, dict)
+
+
+def test_config_patch_bad_expected_version(client):
+    body = _code(client.patch("/api/v1/config?expected_version=abc",
+                              headers=AUTH, json={}))
+    assert body["code"] == 40001
+
+
+def test_cli_config_get(client):
+    data = _ok(client.get("/api/v1/cli-config", headers=AUTH))
+    assert set(data.keys()) == {"backend", "config"}
+    assert data["backend"] == "codex"
+
+
+def test_cli_config_get_unsupported_backend(client):
+    body = _code(client.get("/api/v1/cli-config?backend_name=claude", headers=AUTH))
+    assert body["code"] == 40001
+
+
+def test_cli_config_patch_empty_rejected(client):
+    # 空 PATCH 是 400 契约路径（empty_update），不触碰真实 config.toml
+    body = _code(client.patch("/api/v1/cli-config", headers=AUTH, json={}), http=400)
+    assert body["code"] == 40001
+
+
+def test_cli_config_secret_put_requires_value(client):
+    body = _code(client.put("/api/v1/cli-config/secrets/OPENAI_API_KEY",
+                            headers=AUTH, json={"value": ""}), http=400)
+    assert body["code"] == 40001
+
+
+def test_models(client):
+    data = _ok(client.get("/api/v1/models", headers=AUTH))
+    assert set(data.keys()) == {"items"} and isinstance(data["items"], list)
+
+
+def test_workspaces(client):
+    data = _ok(client.get("/api/v1/workspaces", headers=AUTH))
+    assert set(data.keys()) == {"items"} and isinstance(data["items"], list)
+
+
+def test_files_upload_and_download(client):
+    resp = client.post("/api/v1/files", headers=AUTH,
+                       files={"file": ("a.txt", b"hello", "text/plain")})
+    fid = _ok(resp)["id"]
+    raw = client.get(f"/api/v1/files/{fid}", headers=AUTH)
+    assert raw.status_code == 200 and raw.content == b"hello"
+    assert raw.headers["content-type"].startswith("text/plain")
+
+
+def test_files_upload_missing(client):
+    body = _code(client.post("/api/v1/files", headers=AUTH, files={}))
+    assert body["code"] == 40000
+
+
+def test_files_download_404(client):
+    assert client.get("/api/v1/files/nonexistent", headers=AUTH).status_code == 404
+
+
+# ---- devices ----
+
+def test_pairing_start(client):
+    data = _ok(client.post("/api/v1/pairing/start", headers=AUTH))
+    assert set(data.keys()) == {"pairing_id", "secret", "bridge_pubkey",
+                                "bridge_pubkey_fingerprint", "expires_in", "qr_payload"}
+
+
+def test_pairing_complete_missing_fields(client):
+    body = _code(client.post("/api/v1/pairing/complete", json={}))
+    assert body["code"] == 40000
+
+
+def test_devices_list(client):
+    data = _ok(client.get("/api/v1/devices", headers=AUTH))
+    assert set(data.keys()) == {"items"}
+    for dev in data["items"]:
+        assert "token_hash" not in dev
+
+
+def test_device_revoke_not_found(client):
+    body = _code(client.post("/api/v1/devices/nope/revoke", headers=AUTH))
+    assert body["code"] == 40400
+
+
+# ---- grants ----
+
+def test_grants_lifecycle(client):
+    data = _ok(client.get("/api/v1/grants", headers=AUTH))
+    assert set(data.keys()) == {"items"}
+    body = _code(client.post("/api/v1/grants", headers=AUTH, json={}))
+    assert body["code"] == 40000
+    grant = _ok(client.post("/api/v1/grants", headers=AUTH, json={
+        "member_id": "m1", "bridge_id": "claude", "role": "viewer"}))
+    assert grant["member_id"] == "m1" and grant["bridge_id"] == "claude"
+    body = _code(client.delete("/api/v1/grants", headers=AUTH))
+    assert body["code"] == 40000
+    assert _ok(client.delete("/api/v1/grants", headers=AUTH,
+                             params={"member_id": "m1", "bridge_id": "claude"})) == {"deleted": True}
+    body = _code(client.delete("/api/v1/grants", headers=AUTH,
+                               params={"member_id": "m1", "bridge_id": "claude"}))
+    assert body["code"] == 40400
+
+
+# ---- search & sessions ----
+
+def test_search_empty_query(client):
+    data = _ok(client.post("/api/v1/search", headers=AUTH, json={"query": ""}))
+    assert data == {"items": []}
+
+
+def test_sessions_list(client):
+    data = _ok(client.get("/api/v1/sessions", headers=AUTH))
+    assert set(data.keys()) == {"items", "total"}
+    for s in data["items"]:
+        assert set(s.keys()) == {"id", "title", "last_prompt", "updated_at", "busy",
+                                 "workspace_id", "dispatch_id", "pending_interaction"}
+
+
+def test_session_lifecycle(client):
+    created = _ok(client.post("/api/v1/sessions", headers=AUTH, json={
+        "metadata": {"title": "契约测试会话", "dispatch_id": "d-42",
+                     "owner_agent_id": "agent-x"}}))
+    assert set(created.keys()) == {"id", "title", "updated_at", "workspace_id"}
+    sid = created["id"]
+
+    info = _ok(client.get(f"/api/v1/sessions/{sid}", headers=AUTH))
+    assert set(info.keys()) == {"id", "backend", "busy", "usage"}
+    assert set(info["usage"].keys()) == {"context_tokens", "context_limit"}
+
+    msgs = _ok(client.get(f"/api/v1/sessions/{sid}/messages", headers=AUTH))
+    assert set(msgs.keys()) == {"items", "raw_count"} and msgs["items"] == []
+
+    queue = _ok(client.get(f"/api/v1/sessions/{sid}/prompts?status=queued", headers=AUTH))
+    assert set(queue.keys()) == {"queued", "active"}
+    empty_queue = _ok(client.get(f"/api/v1/sessions/{sid}/prompts", headers=AUTH))
+    assert empty_queue == {"queued": [], "active": None}
+
+    profile = _ok(client.get(f"/api/v1/sessions/{sid}/profile", headers=AUTH))
+    assert set(profile.keys()) == {"agent_config", "title"}
+    assert set(profile["agent_config"].keys()) == {
+        "plan_mode", "swarm_mode", "permission_mode", "model", "thinking", "goal_objective"}
+    renamed = _ok(client.post(f"/api/v1/sessions/{sid}/profile", headers=AUTH,
+                              json={"title": "改名"}))
+    assert renamed["title"] == "改名"
+
+    assert _ok(client.post(f"/api/v1/sessions/{sid}:archive", headers=AUTH)) == {}
+    assert _ok(client.get("/api/v1/sessions?archived_only=true", headers=AUTH))  # 归档可见
+    assert _ok(client.post(f"/api/v1/sessions/{sid}:delete", headers=AUTH)) == {}
+    body = _code(client.get("/api/v1/sessions", headers=AUTH))
+    assert all(s["id"] != sid for s in body["data"]["items"])
+    assert _ok(client.post(f"/api/v1/sessions/{sid}:restore", headers=AUTH)) == {}
+
+
+def test_session_not_found_semantics(client):
+    """不存在会话的各端点错误码冻结。"""
+    assert _code(client.get("/api/v1/sessions/ghost", headers=AUTH))["code"] in (0, 40404)
+    assert _code(client.post("/api/v1/sessions/ghost:delete", headers=AUTH))["code"] == 40404
+    assert _code(client.post("/api/v1/sessions/ghost:restore", headers=AUTH))["code"] == 40404
+    assert _code(client.post("/api/v1/sessions/ghost:fork", headers=AUTH))["code"] == 40404
+    assert _code(client.post("/api/v1/sessions/ghost:compact", headers=AUTH))["code"] == 40910
+    assert _code(client.post("/api/v1/sessions/ghost:undo", headers=AUTH, json={}))["code"] == 40911
+    body = _code(client.get("/api/v1/sessions/ghost/worktree", headers=AUTH))
+    assert body["code"] == 40404
+
+
+def test_worktree_close_missing_session(client):
+    body = _code(client.post("/api/v1/sessions/ghost/worktree:close", headers=AUTH, json={}))
+    assert body["code"] in (40911, 40404)
+
+
+def test_create_session_worktree_requires_cwd(client):
+    body = _code(client.post("/api/v1/sessions", headers=AUTH,
+                             json={"metadata": {"worktree": True}}))
+    assert body["code"] == 40001
+
+
+def test_prompt_empty_content_rejected(client):
+    """空 content 在触达后端进程前拒绝（40000）——契约路径，不拉起 CLI 子进程。"""
+    body = _code(client.post("/api/v1/sessions/ghost/prompts", headers=AUTH,
+                             json={"content": []}))
+    assert body["code"] == 40000
+
+
+def test_steer_requires_prompt_ids(client):
+    body = _code(client.post("/api/v1/sessions/ghost/prompts:steer", headers=AUTH,
+                             json={"prompt_ids": []}))
+    assert body["code"] == 40001
+    body = _code(client.post("/api/v1/sessions/ghost/prompts:steer", headers=AUTH,
+                             json={}))
+    assert body["code"] == 40001
+
+
+# ---- interact ----
+
+def test_approvals_and_questions_empty(client):
+    sid = _ok(client.post("/api/v1/sessions", headers=AUTH, json={}))["id"]
+    for kind in ("approvals", "questions"):
+        data = _ok(client.get(f"/api/v1/sessions/{sid}/{kind}?status=pending", headers=AUTH))
+        assert data == {"items": []}
+        target = f"{kind[: -1]}-x" if kind == "questions" else "approval-x"
+        body = _code(client.post(f"/api/v1/sessions/{sid}/{kind}/{target}",
+                                 headers=AUTH, json={}))
+        assert body["code"] == 40404
+
+
+def test_abort_nonexistent_session_is_silent_success(client):
+    assert _ok(client.post("/api/v1/sessions/ghost:abort", headers=AUTH)) == {}
