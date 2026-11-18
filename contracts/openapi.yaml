@@ -623,8 +623,22 @@ paths:
       summary: WebSocket 实时转录流（升级为 WS 连接）
       description: |
         握手须带 `Authorization: Bearer <bridge_token>`，失败以 4401 关闭。
-        协议序：server_hello → client_hello → ack → subscribe_v2{session_id} → ack
-        → transcript.reset（快照+帧回放）→ transcript.ops 流式。
+        协议序（v1/旧版，行为不变）：server_hello → client_hello → ack →
+        subscribe_v2{session_id} → ack → transcript.reset（快照+帧回放）→
+        transcript.ops 流式。
+        订阅协议 v2（cursor-based replay，AND-RT-01）：client 发
+        subscribe_v3{session_id, after_seq?}（after_seq 缺省=从最新开始）→
+        subscribed{replay_from, high_watermark, cursor, live_turn_supported,
+        replay_supported} → 服务端补发 after_seq+1..high_watermark 的
+        transcript.op / session.event 帧 → 持续推送新事件。
+        原子性：确认订阅时同步捕获 watermark 与回放集，回放期间新事件排队，
+        回放完毕先 flush 再转 live，无竞态窗口。
+        每会话事件统一单调 seq（turn 事件与状态事件同一序列）；cursor 超出
+        保留期（REPLAY_WINDOW=500 条）回 snapshot_required{latest_seq}，
+        客户端走 HTTP 快照后从 latest_seq 续订。
+        delta 合并：turn 运行中字符级 append 以 150ms 窗口按帧合并；重连由
+        transcript.reset 返回累计帧快照+snapshot_seq，不重放逐字符。
+        向后兼容：subscribe_v2 客户端行为完全不变（加法不做变更）。
         心跳：服务端每 10s 发 ping{nonce}，客户端回 pong。
       responses:
         "101": {description: 切换为 WebSocket}
@@ -668,3 +682,79 @@ components:
         workspace_id: {type: string, description: 派工会话为 __agent_dispatch__}
         dispatch_id: {type: string}
         pending_interaction: {type: [string, "null"]}
+    # ---- WS 订阅协议 v2（AND-RT-01：晚订阅 Replay+Cursor）----
+    WsSubscribeV3:
+      type: object
+      description: 客户端订阅帧（v2 协议）。旧版 subscribe_v2 客户端不用此帧，行为不变。
+      required: [type, payload]
+      properties:
+        type: {type: string, enum: [subscribe_v3]}
+        payload:
+          type: object
+          required: [session_id]
+          properties:
+            session_id: {type: string}
+            after_seq: {type: integer, description: 从该 seq 之后补发；缺省=从最新开始（不回放）}
+    WsSubscribedAck:
+      type: object
+      description: subscribed 应答（能力宣告+游标）。原子性：应答前已捕获 watermark 与回放集。
+      required: [type, session_id, payload]
+      properties:
+        type: {type: string, enum: [subscribed]}
+        session_id: {type: string}
+        payload:
+          type: object
+          required: [replay_from, high_watermark, cursor, live_turn_supported, replay_supported]
+          properties:
+            replay_from: {type: integer, description: 回放起点（客户端 after_seq 或当前 watermark）}
+            high_watermark: {type: integer, description: 每会话事件单调序列当前最高值}
+            cursor: {type: integer, description: 订阅生效游标，客户端续订回传作 after_seq}
+            live_turn_supported: {type: boolean, const: true, description: 支持进行中 turn 的实时推送}
+            replay_supported: {type: boolean, const: true, description: 支持 cursor 补发回放}
+    WsTranscriptOpFrame:
+      type: object
+      description: 单事件帧（turn 事件），每帧一条，seq 每会话单调递增。
+      required: [type, session_id, turn_id, seq, event_id, op]
+      properties:
+        type: {type: string, enum: [transcript.op]}
+        session_id: {type: string}
+        turn_id: {type: string, description: 事件归属 turn（进行中为 current）}
+        seq: {type: integer, description: 会话内单调递增（turn 事件与状态事件同一序列）}
+        event_id: {type: string, description: "{session_id}:{seq}"}
+        op: {type: object, additionalProperties: true, description: 与 v1 transcript.ops 内单 op 同构（frame.upsert/append/turn.upsert/meta.merge 等）；字符级 append 经 150ms 窗口按帧合并}
+    WsSessionEventFrame:
+      type: object
+      description: 单事件帧（状态事件，与 turn 事件统一编号）。
+      required: [type, session_id, turn_id, seq, event_id, op]
+      properties:
+        type: {type: string, enum: [session.event]}
+        session_id: {type: string}
+        turn_id: {type: string}
+        seq: {type: integer}
+        event_id: {type: string}
+        op:
+          type: object
+          required: [op]
+          properties:
+            op: {type: string, enum: [work.changed]}
+            busy: {type: boolean}
+    WsSnapshotRequired:
+      type: object
+      description: cursor 超出保留期（REPLAY_WINDOW=500 条）时回此帧；客户端走 HTTP 快照后从 latest_seq 续订。
+      required: [type, session_id, latest_seq]
+      properties:
+        type: {type: string, enum: [snapshot_required]}
+        session_id: {type: string}
+        latest_seq: {type: integer, description: 当前 high_watermark；HTTP 拉快照后以 after_seq=latest_seq 续订}
+    WsTranscriptResetPayload:
+      type: object
+      description: transcript.reset 负载（v1 字段不变，增补 snapshot_seq）。
+      required: [agent_id, snapshot_seq, snapshot]
+      properties:
+        agent_id: {type: string}
+        snapshot_seq: {type: integer, description: 快照对应的 high_watermark；客户端可据此以 after_seq=snapshot_seq 续订，避免重放逐字符}
+        snapshot:
+          type: object
+          properties:
+            meta: {type: object, additionalProperties: true}
+            frames: {type: array, items: {type: object, additionalProperties: true}}
