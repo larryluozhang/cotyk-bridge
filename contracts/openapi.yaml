@@ -3,9 +3,48 @@ info:
   title: COTYK Bridge API
   version: 1.0.0
   description: |
-    COTYK Bridge 公共 HTTP 契约（RFC-001 §7）。
-    本文件为初版骨架，从现有端点清单生成；请求/响应 schema 待精化（TODO）。
-    兼容规则：v1 内新增 endpoint/可选字段为 Minor；删除或改语义须升 v2。
+    COTYK Bridge 公共 HTTP 契约 v1（RFC-001 §7，SPLIT-2 精化）。
+
+    ## 响应信封
+    除 healthz（裸 {"ok": true}）与文件直传端点（GET /files/{file_id}）外，
+    全部 JSON 响应使用统一信封：
+    `{"code": 0, "msg": "", "data": {...}}`；`code==0` 表示成功，非 0 为业务错误码
+    （HTTP 状态仍可为 200）。
+
+    ## 错误码约定
+    - 40000 缺参/请求体非法
+    - 40001 参数语义错误
+    - 40100 凭证无效（如配对 secret 过期）
+    - 40300 角色不足 / Host-Origin 校验拒绝
+    - 40400 资源不存在（设备/grant）
+    - 40404 操作对象不存在（会话/审批/问题）
+    - 40910 空历史（compact）
+    - 40911 冲突-拒绝（worktree 销毁/undo）
+    - 40912 会话忙碌拒绝
+
+    ## 鉴权
+    所有 `/api/v1/*` 请求须携带以下之一（`/api/v1/pairing/complete` 除外）：
+    - `Authorization: Bearer <bridge_token>`（桥主 token，兼容期视为 Owner 角色）
+    - `X-Device-Key: <device_token>`（配对设备 token，按设备角色授权）
+
+    未带或错误 → HTTP 401；角色不足 → HTTP 403（envelope.code=40300）。
+    写方法另受 Host/Origin 白名单校验（authz.host_origin_middleware）。
+
+    ## 与 task-ledger 账本 API（localhost:9300）的职责划界
+    - **本桥负责**：单主机上的 agent 执行面 —— 会话生命周期（创建/列表/消息/
+      prompt/steer/undo/fork/compact/archive/delete/restore）、approval/question
+      交互、worktree 管理、设备配对与授权、桥自身配置与审计、文件中转、WS 实时流。
+      桥不懂"任务"：没有任务/合同/派工/租约概念。
+    - **账本负责**：跨主机任务编排 —— 任务合同、派工调度、会话租约与续期、
+      门禁与审批卡、跨桥路由。账本通过本桥的 sessions 端点操纵执行面；
+      创建会话时以 metadata.dispatch_id / owner_agent_id 标记派工归属，
+      桥只透传保存，不解释语义。
+    - 判别法：凡是"这一台机器上的这个 CLI 会话怎么执行"归桥；
+      "哪个任务、哪台机器、什么时候派"归账本。
+
+    ## 兼容规则
+    v1 内新增 endpoint / 可选字段为 Minor；删除端点或改变既有语义须升 v2。
+    `x-cotyk-api-major: v1`。
 x-cotyk-api-major: v1
 servers:
   - url: http://{host}:{port}
@@ -14,391 +53,618 @@ servers:
         default: 127.0.0.1
       port:
         default: "9100"
+tags:
+  - name: misc
+    description: 健康检查 / 版本 / 元信息 / 审计 / 运行时配置 / 模型与工作区列表 / 文件中转
+  - name: sessions
+    description: 会话生命周期与对话（桥核心执行面；账本经此操纵执行）
+  - name: interact
+    description: 会话内人机交互（approval / question / abort）
+  - name: worktree
+    description: 会话工作区（git worktree）检查与销毁
+  - name: devices
+    description: 设备配对与管理（联邦 P1）
+  - name: grants
+    description: 跨桥授权 grants CRUD（Owner 专属，联邦 P3）
+  - name: ws
+    description: WebSocket 实时转录流
 paths:
   # ---- misc（api_misc.py）----
   /api/v1/healthz:
     get:
-      summary: 健康检查
+      tags: [misc]
+      summary: 健康检查（裸响应，不包信封）
+      security: []
       responses:
         "200":
-          description: OK
+          description: "裸响应，不包信封；body 为 ok:true"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Envelope"}
   /api/v1/version:
     get:
+      tags: [misc]
       summary: 桥独立版本（RFC-001 新增）
       responses:
         "200":
-          description: "{version, api_version, bridge_id}"
+          description: "data={version, api_version, bridge_id}"
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Envelope"}
   /api/v1/meta:
     get:
-      summary: 服务元信息
+      tags: [misc]
+      summary: "服务元信息（{server, version}）"
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
   /api/v1/info:
     get:
-      summary: 桥独立身份（bridge_id/backend/version）
+      tags: [misc]
+      summary: 桥身份（bridge_id / backend / version）
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
   /api/v1/audit:
     get:
-      summary: 审计日志查询
+      tags: [misc]
+      summary: 审计查询（最近 N 条，倒序）
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, default: 50, minimum: 1, maximum: 500}}
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
   /api/v1/config:
     get:
-      summary: 运行时配置
+      tags: [misc]
+      summary: 运行时配置（敏感字段掩码）
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+    patch:
+      tags: [misc]
+      summary: 白名单字段更新（版本号防并发，写前备份 config.bak）
+      parameters:
+        - {name: expected_version, in: query, schema: {type: integer}, description: 乐观锁；非整数回 code=40001}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: true}
+      responses:
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+        "403": {$ref: "#/components/responses/Envelope403"}
   /api/v1/cli-config:
     get:
-      summary: CLI 配置（P1a）
+      tags: [misc]
+      summary: CLI 配置字段树（脱敏；暂仅 codex）
+      parameters:
+        - {name: backend_name, in: query, schema: {type: string, default: codex}}
       responses:
         "200":
-          description: OK
+          description: OK；不支持的 backend 回 envelope code=40001（HTTP 200）
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+    patch:
+      tags: [misc]
+      summary: CLI 配置白名单 PATCH（含密钥路径 403；写角色限定）
+      parameters:
+        - {name: backend_name, in: query, schema: {type: string, default: codex}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, additionalProperties: true}}}
+      responses:
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+        "400": {$ref: "#/components/responses/Envelope400"}
+        "403": {$ref: "#/components/responses/Envelope403"}
   /api/v1/cli-config/secrets/{key}:
     put:
-      summary: 写入 CLI secret（P1a）
+      tags: [misc]
+      summary: "密钥独立端点（body {value}；永不回读明文，只回 {configured:true}）"
       parameters:
-        - name: key
-          in: path
-          required: true
-          schema: { type: string }
+        - {name: key, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value]
+              properties: {value: {type: string, minLength: 1}}
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+        "400": {$ref: "#/components/responses/Envelope400"}
+        "403": {$ref: "#/components/responses/Envelope403"}
   /api/v1/models:
     get:
-      summary: 可用模型清单
+      tags: [misc]
+      summary: 模型列表（claude 从 settings.json env 还原；codex 走 model/list）
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
   /api/v1/workspaces:
     get:
-      summary: 工作区清单
+      tags: [misc]
+      summary: 工作区列表（distinct cwd 聚合；派工会话聚合为虚拟工作区 __agent_dispatch__）
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
   /api/v1/files:
     post:
-      summary: 上传文件
+      tags: [misc]
+      summary: multipart 文件上传 → file_id
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: {type: string, format: binary}
       responses:
         "200":
-          description: OK
+          description: "data={id: file_id}；缺 file 回 envelope code=40000"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/files/{file_id}:
     get:
-      summary: 下载文件
+      tags: [misc]
+      summary: 文件原始二进制下载（不走信封）
       parameters:
-        - name: file_id
-          in: path
-          required: true
-          schema: { type: string }
+        - {name: file_id, in: path, required: true, schema: {type: string}}
       responses:
         "200":
-          description: OK
-  # ---- devices / pairing（api_devices.py）----
+          description: 原始字节（mime 为上传时 content_type）
+          content: {application/octet-stream: {schema: {type: string, format: binary}}}
+        "404": {description: 文件不存在（空 body，非信封）}
+  # ---- devices（api_devices.py）----
   /api/v1/pairing/start:
     post:
-      summary: 发起设备配对（P1b）
+      tags: [devices]
+      summary: 发起设备配对（Owner），返回一次性 secret + qr_payload
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+        "401": {$ref: "#/components/responses/Envelope401"}
   /api/v1/pairing/complete:
     post:
-      summary: 完成设备配对（Ed25519 身份）
+      tags: [devices]
+      summary: 完成配对（开放端点，设备尚无 token；secret 单次消费）
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pairing_id, secret, device_name, device_pubkey]
+              properties:
+                pairing_id: {type: string}
+                secret: {type: string}
+                device_name: {type: string}
+                device_pubkey: {type: string}
+                role: {type: string, description: 缺省时首台设备为 owner}
       responses:
         "200":
-          description: OK
+          description: "成功 data={device_id, role, device_token, bridge_pubkey_fingerprint}；失败仍 HTTP 200，业务码 40000（缺字段/非法）或 40100（secret 无效/过期）"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/devices:
     get:
-      summary: 已配对设备清单
+      tags: [devices]
+      summary: 设备列表（不含 token_hash）
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+        "401": {$ref: "#/components/responses/Envelope401"}
   /api/v1/devices/{device_id}/revoke:
     post:
-      summary: 吊销设备
+      tags: [devices]
+      summary: 吊销设备（即时生效；不存在/已吊销回 code=40400）
       parameters:
-        - name: device_id
-          in: path
-          required: true
-          schema: { type: string }
+        - {name: device_id, in: path, required: true, schema: {type: string}}
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+        "401": {$ref: "#/components/responses/Envelope401"}
   # ---- grants（api_grants.py）----
   /api/v1/grants:
     get:
-      summary: 授权清单（P3）
+      tags: [grants]
+      summary: 全量列出 grants（Owner 专属）
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+        "401": {$ref: "#/components/responses/Envelope401"}
+        "403": {$ref: "#/components/responses/Envelope403"}
     post:
-      summary: 创建授权
+      tags: [grants]
+      summary: 新增/替换 grant（member_id+device_id+bridge_id 键；非法 body 回 code=40000）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [member_id, bridge_id]
+              properties:
+                member_id: {type: string}
+                device_id: {type: string, default: ""}
+                bridge_id: {type: string, enum: [claude, codex, kimi]}
+                role: {type: string, enum: [owner, operator, viewer], default: viewer}
+                capabilities: {type: array, items: {type: string, enum: [config.write, secrets.write, devices.manage, session.create]}}
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+        "401": {$ref: "#/components/responses/Envelope401"}
+        "403": {$ref: "#/components/responses/Envelope403"}
     delete:
-      summary: 删除授权
+      tags: [grants]
+      summary: 按 member_id+bridge_id(+device_id) 删除
+      parameters:
+        - {name: member_id, in: query, required: true, schema: {type: string}}
+        - {name: bridge_id, in: query, required: true, schema: {type: string}}
+        - {name: device_id, in: query, schema: {type: string}}
       responses:
         "200":
-          description: OK
-  # ---- sessions（api_sessions.py）----
-  /api/v1/sessions:
-    get:
-      summary: 会话清单
-      responses:
-        "200":
-          description: OK
-    post:
-      summary: 创建会话
-      responses:
-        "200":
-          description: OK
+          description: "data={deleted:true}；不存在回 code=40400；缺参回 code=40000"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+        "403": {$ref: "#/components/responses/Envelope403"}
+  # ---- search & sessions（api_sessions.py）----
   /api/v1/search:
     post:
-      summary: 会话/消息搜索
+      tags: [sessions]
+      summary: 会话搜索（标题+内容子串匹配；scope=title 仅搜标题）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                query: {type: string}
+                page_size: {type: integer, default: 20, maximum: 50}
+                scope: {type: string, enum: [all, title], default: all}
       responses:
         "200":
-          description: OK
+          description: "data={items:[{session_id,session_title,workspace_id,snippet,updated_at}], total}"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+  /api/v1/sessions:
+    get:
+      tags: [sessions]
+      summary: 会话列表（默认排除 archived/deleted）
+      parameters:
+        - {name: page_size, in: query, schema: {type: integer, default: 50}}
+        - {name: include_archive, in: query, schema: {type: boolean, default: false}}
+        - {name: exclude_empty, in: query, schema: {type: boolean, default: false}}
+        - {name: archived_only, in: query, schema: {type: boolean, default: false}}
+        - {name: deleted_only, in: query, schema: {type: boolean, default: false}}
+      responses:
+        "200":
+          description: "data={items:[SessionSummary], total}（软删后仍有活动的 claude 会话自动恢复）"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+    post:
+      tags: [sessions]
+      summary: 创建会话（metadata.worktree=true 时先建 git worktree，须给 cwd）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                workspace_id: {type: string}
+                metadata:
+                  type: object
+                  properties:
+                    cwd: {type: string}
+                    worktree: {type: boolean}
+                    dispatch_id: {type: string, description: 账本派工标记，桥只透传保存}
+                    owner_agent_id: {type: string, description: 账本派工标记，桥只透传保存}
+                    title: {type: string}
+                    permission_mode: {type: string, default: manual}
+      responses:
+        "200":
+          description: "data={id, title, updated_at, workspace_id}；worktree 模式缺 cwd 或失败 code=40001"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
   /api/v1/sessions/{session_id}:
     get:
-      summary: 会话详情
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: 会话详情（backend 归属 / busy / usage 上下文用量）
+      parameters: [$ref: "#/components/parameters/SessionId"]
       responses:
         "200":
-          description: OK
+          description: "data={id, backend, busy, usage:{context_tokens, context_limit}}；backend 为空表示 meta 无归属标记（调度器重派须以此校验归属）"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
   /api/v1/sessions/{session_id}/messages:
     get:
-      summary: 会话消息
+      tags: [sessions]
+      summary: 消息分页（before_id 向前翻页）
       parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: page_size, in: query, schema: {type: integer, default: 100}}
+        - {name: before_id, in: query, schema: {type: string}}
       responses:
         "200":
-          description: OK
+          description: "data={items:[消息对象], raw_count}"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
   /api/v1/sessions/{session_id}/prompts:
-    get:
-      summary: 会话 prompt 历史
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: OK
     post:
-      summary: 发送 prompt
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: 发送 prompt（busy 时入队；image 块以 file_id 引用已上传文件）
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content:
+                  type: array
+                  items:
+                    oneOf:
+                      - type: object
+                        properties: {type: {const: text}, text: {type: string}}
+                      - type: object
+                        properties:
+                          type: {const: image}
+                          source:
+                            type: object
+                            properties:
+                              kind: {const: file}
+                              file_id: {type: string}
+                model: {type: string}
+                plan_mode: {type: boolean, default: false}
+                permission_mode: {type: string, default: manual}
       responses:
         "200":
-          description: OK
+          description: "data={status}；空 content 回 code=40000"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+    get:
+      tags: [sessions]
+      summary: 查询 prompt 队列（仅 status=queued 时返回 queued/active）
+      parameters:
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: status, in: query, schema: {type: string, enum: ["", queued]}}
+      responses:
+        "200":
+          description: "data={queued:[], active:null}（status!=queued 恒为空态）"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}/prompts:steer:
     post:
-      summary: Steer 进行中的 turn
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: 追加 steer 当前轮（claude/codex mid-turn 注入；kimi 排队自动续发）
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt_ids]
+              properties:
+                prompt_ids: {type: array, minItems: 1, items: {type: string}}
       responses:
         "200":
-          description: OK
-  /api/v1/sessions/{session_id}/worktree:
-    get:
-      summary: 会话 worktree 状态（FIX-20b）
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: OK
-  /api/v1/sessions/{session_id}/worktree:close:
-    post:
-      summary: 关闭 worktree
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
-      responses:
-        "200":
-          description: OK
+          description: "成功 data={steered:true, prompt_ids}（kimi 另有 status:queued/position/note）；失败 code=40001"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}:undo:
     post:
-      summary: 撤销上一 turn
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: 回退最近 count 轮（claude 先停进程再截断 jsonl）
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      requestBody:
+        content: {application/json: {schema: {type: object, properties: {count: {type: integer, default: 1}}}}}
       responses:
         "200":
-          description: OK
+          description: "data={msg}；失败 code=40911"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}:fork:
     post:
-      summary: Fork 会话
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: 分叉会话（busy 拒绝 code=40912；不存在 code=40404）
+      parameters: [$ref: "#/components/parameters/SessionId"]
       responses:
         "200":
-          description: OK
+          description: "data={id, new_session_id}"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}:compact:
     post:
-      summary: 压缩会话
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: 压缩上下文（claude headless /compact；空历史 code=40910）
+      parameters: [$ref: "#/components/parameters/SessionId"]
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
   /api/v1/sessions/{session_id}:archive:
     post:
-      summary: 归档会话
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: 归档会话（幂等）
+      parameters: [$ref: "#/components/parameters/SessionId"]
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
   /api/v1/sessions/{session_id}:delete:
     post:
-      summary: 删除会话
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: 软删除会话（幂等；bridge-only 端点，kimi 服务端无此语义）
+      parameters: [$ref: "#/components/parameters/SessionId"]
       responses:
         "200":
-          description: OK
+          description: OK；会话不存在 code=40404
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}:restore:
     post:
-      summary: 恢复会话
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: 恢复软删/归档会话（bridge-only）
+      parameters: [$ref: "#/components/parameters/SessionId"]
       responses:
         "200":
-          description: OK
+          description: OK；不存在 code=40404
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}/profile:
     get:
-      summary: 会话 profile
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: "会话 profile（agent_config: plan_mode/swarm_mode/permission_mode/model + title）"
+      parameters: [$ref: "#/components/parameters/SessionId"]
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
     post:
-      summary: 更新会话 profile
-      parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+      tags: [sessions]
+      summary: 更新 profile（顶层 title 重命名；agent_config 白名单字段 plan_mode/permission_mode/model）
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: {type: string}
+                agent_config:
+                  type: object
+                  properties:
+                    plan_mode: {type: boolean}
+                    permission_mode: {type: string}
+                    model: {type: string}
       responses:
         "200":
-          description: OK
-  # ---- interact（api_interact.py，prefix=/api/v1/sessions）----
+          description: 回更新后的完整 profile（形状同 GET）
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+  # ---- interact（api_interact.py）----
   /api/v1/sessions/{session_id}/approvals:
     get:
-      summary: 待审批清单
+      tags: [interact]
+      summary: 审批列表（status=pending 时回 pending_approvals）
       parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: status, in: query, schema: {type: string, enum: ["", pending]}}
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
   /api/v1/sessions/{session_id}/approvals/{approval_id}:
     post:
-      summary: 审批决策
+      tags: [interact]
+      summary: 回复审批（decision=approved → 放行，其余拒绝）
       parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
-        - name: approval_id
-          in: path
-          required: true
-          schema: { type: string }
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: approval_id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: {decision: {type: string, enum: [approved, rejected]}}
       responses:
         "200":
-          description: OK
+          description: 成功 code=0；审批不存在/已处理 code=40404
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}/questions:
     get:
-      summary: 待回答问题
+      tags: [interact]
+      summary: 提问列表（status=pending 时回 pending_questions）
       parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: status, in: query, schema: {type: string, enum: ["", pending]}}
       responses:
-        "200":
-          description: OK
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
   /api/v1/sessions/{session_id}/questions/{question_id}:
     post:
-      summary: 回答问题
+      tags: [interact]
+      summary: 回复提问（answers 为键值映射）
       parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
-        - name: question_id
-          in: path
-          required: true
-          schema: { type: string }
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: question_id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: {answers: {type: object, additionalProperties: true}}
       responses:
         "200":
-          description: OK
+          description: 成功 code=0；不存在/已处理 code=40404
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}:abort:
     post:
-      summary: 中止会话当前 turn
+      tags: [interact]
+      summary: 中断当前轮（会话不存在时静默成功）
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      responses:
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+  # ---- worktree（api_sessions.py E1）----
+  /api/v1/sessions/{session_id}/worktree:
+    get:
+      tags: [worktree]
+      summary: 工作区 inspect + diff（state/branch/base/文件统计/untracked/冲突/patch）
       parameters:
-        - name: session_id
-          in: path
-          required: true
-          schema: { type: string }
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: file, in: query, schema: {type: string}, description: 逐文件取 patch（超预算时 patch=null）}
+        - {name: files_only, in: query, schema: {type: boolean, default: false}, description: 只回 stat 不回 patch}
       responses:
         "200":
-          description: OK
+          description: "data 含 summary{changed_files,total_add,total_del,untracked_count}；非 worktree 会话 code=40404"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+  /api/v1/sessions/{session_id}/worktree:close:
+    post:
+      tags: [worktree]
+      summary: 销毁工作区（busy 拒 40912；默认拒有未交付内容 40911）
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                force: {type: boolean, default: false}
+                push: {type: boolean, default: false, description: 先 push 再销毁}
+      responses:
+        "200":
+          description: OK 或业务码 40912/40911
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+  # ---- ws（ws.py）----
+  /api/v1/ws:
+    get:
+      tags: [ws]
+      summary: WebSocket 实时转录流（升级为 WS 连接）
+      description: |
+        握手须带 `Authorization: Bearer <bridge_token>`，失败以 4401 关闭。
+        协议序：server_hello → client_hello → ack → subscribe_v2{session_id} → ack
+        → transcript.reset（快照+帧回放）→ transcript.ops 流式。
+        心跳：服务端每 10s 发 ping{nonce}，客户端回 pong。
+      responses:
+        "101": {description: 切换为 WebSocket}
 components:
-  # TODO 精化：从 FastAPI 运行时 openapi.json 对齐请求/响应 schema（RFC-001 §7.3 Runtime Schema Drift）
-  securitySchemes:
-    deviceKey:
-      type: apiKey
-      in: header
-      name: X-Device-Key
-    bearerToken:
-      type: http
-      scheme: bearer
-security:
-  - bearerToken: []
+  parameters:
+    SessionId:
+      name: session_id
+      in: path
+      required: true
+      schema: {type: string}
+  responses:
+    EnvelopeOK:
+      description: 信封成功响应（code=0）
+      content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+    Envelope401:
+      description: 未认证（HTTP 401）
+      content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+    Envelope403:
+      description: 角色不足 / Host-Origin 校验拒绝（HTTP 403，code=40300）
+      content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+    Envelope400:
+      description: 请求非法（HTTP 400，code=40001/40000）
+      content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+  schemas:
+    Envelope:
+      type: object
+      required: [code, msg, data]
+      properties:
+        code: {type: integer, description: 0 成功；40000 缺参；40001 参数语义错；40100 凭证无效；40300 角色不足；40400 资源不存在；40404 操作对象不存在；40910 空历史；40911 冲突-拒绝；40912 忙碌}
+        msg: {type: string}
+        data: {type: object, additionalProperties: true}
+    SessionSummary:
+      type: object
+      required: [id, title, last_prompt, updated_at, busy, workspace_id, dispatch_id, pending_interaction]
+      properties:
+        id: {type: string}
+        title: {type: string}
+        last_prompt: {type: string}
+        updated_at: {type: string}
+        busy: {type: boolean}
+        workspace_id: {type: string, description: 派工会话为 __agent_dispatch__}
+        dispatch_id: {type: string}
+        pending_interaction: {type: [string, "null"]}
