@@ -4,7 +4,7 @@
 150ms delta 合并生效）；模拟客户端在 30 秒后才 subscribe_v3(after_seq=0)，
 校验：subscribed 应答、补发完整性（与源文本逐字一致）、seq 连续单调。
 
-用法：python scripts/late_subscribe_probe.py [--wait 30]
+用法：python tests/contract/late_subscribe_probe.py [--wait 30]
 """
 from __future__ import annotations
 
