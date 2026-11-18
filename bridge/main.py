@@ -11,7 +11,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import api_interact, api_misc, api_sessions, ws
+from . import api_interact, api_misc, api_sessions, authz, ws
 from .config import ensure_dirs, load_token
 from .registry import registry
 
@@ -21,6 +21,29 @@ TOKEN = load_token()
 ensure_dirs()
 
 _OPEN_PATHS = {"/api/v1/healthz"}
+
+
+def _extra_hosts() -> set[str]:
+    from . import runtime_config
+    return set(runtime_config.extra_hosts())
+
+
+# P0 安全地基：写方法 Host/Origin 校验（403 + 审计），后注册=外层先跑
+app.middleware("http")(authz.host_origin_middleware(_extra_hosts))
+
+
+@app.middleware("http")
+async def write_audit(request: Request, call_next):
+    """成功写操作落审计（actor/端点/状态码）；被 403 拒绝的写请求在 host_origin 中间件里记。"""
+    response = await call_next(request)
+    if (request.method in authz.WRITE_METHODS
+            and request.url.path.startswith("/api/") and response.status_code < 400):
+        from . import audit
+        actor, role = authz.actor_from_request(request)
+        audit.log_event(event="write", actor=actor, role=role.value,
+                        endpoint=f"{request.method} {request.url.path}",
+                        summary="", status=response.status_code)
+    return response
 
 
 @app.on_event("startup")

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import tomllib
 import uuid
@@ -19,8 +20,15 @@ from .codex_translate import CodexTranslator
 from .ws import hub
 
 rpc = CodexRpc()
+log = logging.getLogger("codex-backend")
 
 APPROVAL_POLICY = {"manual": "on-request", "yolo": "on-failure", "auto": "never"}
+
+# FIX-11：工人跑在 worktree 里产生的 rollout 会话（FIX-10 压测探针污染 app 普通对话区）。
+# cwd 在 worktree 下且 session_meta 无派单标记（dispatch_id / owner_agent_id），
+# 只能是工人测试残留 → 枚举时跳过。正常派单会话带标记，不受影响；
+# 不在 worktrees 下的人工 codex 会话也不受影响。
+WORKTREE_CWD_MARK = ".claude-bridge/worktrees/"
 
 
 def _offpeak_model() -> str:
@@ -42,6 +50,11 @@ def _offpeak_model() -> str:
 # turn/start 的 approvalPolicy 枚举（实测 codex 0.167.0）无 on-failure：
 # turn 级只能强制表达 manual/auto；yolo 依赖线程级 resume 设置的 on-failure
 _TURN_APPROVAL_POLICY = {"manual": "on-request", "auto": "never"}
+
+# FIX-10 看门狗：turn/start 返回 200 后 app-server 可能静默丢 turn（高并发时
+# CPU 空闲、无事件、无报错，人工补发才唤醒——2026-11-17/18 多起空挂事故）。
+# 启动后 N 秒内该 turn 一个事件都没流过即判定丢失：回收 busy 并自动重发一次。
+TURN_WATCHDOG_S = 45
 
 
 def _context_limit() -> int:
@@ -68,6 +81,11 @@ class CodexSession:
         self._resumed = False
         self._thread_policy = None  # resume 成功设置的线程级 approvalPolicy
         self._lock = asyncio.Lock()
+        # FIX-10 看门狗状态：turn 代际号（每轮自增，过期看门狗自然失效）、
+        # 事件计数快照、丢 turn 自动重发剩余次数（有事件流过即复位）
+        self._turn_epoch = 0
+        self._turn_events = 0
+        self._drop_retries = 0
 
     async def send(self, content: list[dict], model: str, plan_mode: bool,
                    permission_mode: str) -> str:
@@ -140,6 +158,44 @@ class CodexSession:
                        "created_at": datetime.now(timezone.utc).isoformat()}
         self.busy = True
         await hub.work_changed(self.thread_id, True)
+        # FIX-10：调度看门狗——N 秒内无事件流过即判定 turn 被静默丢弃
+        self._turn_epoch += 1
+        epoch = self._turn_epoch
+        events0 = self._turn_events
+        asyncio.create_task(
+            self._watch_turn(epoch, events0, content, model, permission_mode))
+
+    async def _watch_turn(self, epoch: int, events0: int,
+                          content: list[dict], model: str,
+                          permission_mode: str) -> None:
+        """FIX-10：turn 启动验证。turn/start 成功但 app-server 静默丢 turn 时
+        （高并发竞态，2026-11-17 P0 a2 卡 20 分钟、FIX-10 a3 卡 8.5 小时），
+        自动回收并安全重发一次；重发仍丢则记日志交巡逻兜底，不无限重试。"""
+        try:
+            await asyncio.sleep(TURN_WATCHDOG_S)
+            if self._turn_epoch != epoch or not self.busy:
+                return  # turn 已正常结束/被新 turn 取代
+            if self._turn_events > events0:
+                self._drop_retries = 0  # turn 活着，复位重发预算
+                return
+            log.warning("turn watchdog: %s 的 turn %s 启动 %ds 无事件，"
+                        "判定静默丢失，自动重发", self.thread_id,
+                        self.active_turn_id, TURN_WATCHDOG_S)
+            async with self._lock:
+                if self._turn_epoch != epoch or not self.busy:
+                    return
+                self.busy = False
+                self.active = None
+                self.active_turn_id = None
+            await hub.work_changed(self.thread_id, False)
+            if self._drop_retries < 1:
+                self._drop_retries += 1
+                await self.send(content, model, False, permission_mode)
+            else:
+                log.error("turn watchdog: %s 重发后仍无事件，放弃自动恢复"
+                          "（交巡逻/人工兜底）", self.thread_id)
+        except Exception:
+            log.exception("turn watchdog error: %s", self.thread_id)
 
     async def _turn_done(self) -> None:
         async with self._lock:
@@ -309,6 +365,7 @@ async def _on_notification(method: str, params: dict) -> None:
     if not tid:
         return
     sess = registry.get(tid)
+    sess._turn_events += 1  # FIX-10 看门狗：turn 存活信号
     ops, metas, turn_done = sess.translator.handle(method, params)
     if ops:
         await hub.broadcast_ops(tid, ops)
@@ -365,6 +422,10 @@ async def list_sessions(page_size: int = 50, include_archive: bool = False,
     items = []
     for t in res.get("data", []):
         meta = session_meta.get(t["id"])
+        cwd = t.get("cwd") or meta["cwd"]
+        if (WORKTREE_CWD_MARK in cwd
+                and not meta["dispatch_id"] and not meta["owner_agent_id"]):
+            continue
         archived, deleted = meta["archived"], meta["deleted"]
         if deleted_only:
             if not deleted:
