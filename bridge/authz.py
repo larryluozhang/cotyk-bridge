@@ -36,12 +36,13 @@ class Role(str, Enum):
     def allows_write(self) -> bool:
         return self in (Role.OWNER, Role.OPERATOR)
 
+    @property
+    def rank(self) -> int:
+        return {"viewer": 0, "operator": 1, "owner": 2}[self.value]
+
 
 def actor_for_token(token: str) -> tuple[str, Role]:
-    """token → (actor, role) 映射层。P1：换成 Grant/ACL 查表。
-
-    现在只有桥 token 一把钥匙：匹配即 Owner，actor 标识 token 指纹（不落明文）。
-    """
+    """桥 token → (actor, role)。兼容期保留：Bearer 桥 token 视为 Owner。"""
     import hashlib
     from .config import load_token
     if token and token == load_token():
@@ -50,10 +51,81 @@ def actor_for_token(token: str) -> tuple[str, Role]:
     return "anonymous", Role.VIEWER
 
 
+def actor_for_device_token(token: str) -> tuple[str, Role] | None:
+    """设备 token → (actor, role)；无效/已吊销返回 None（调用方给 401）。"""
+    if not token:
+        return None
+    from . import devices
+    dev = devices.find_device_by_token(token)
+    if dev is None or dev.get("status") != "active":
+        return None
+    devices.touch_device(dev["device_id"])
+    try:
+        role = Role(dev.get("role", "viewer"))
+    except ValueError:
+        role = Role.VIEWER
+    return f"device:{dev['device_id'][:12]}", role
+
+
 def actor_from_request(request: Request) -> tuple[str, Role]:
+    """解析请求身份：优先 X-Device-Key（设备 token），回退 Bearer 桥 token。"""
+    device_token = request.headers.get("X-Device-Key", "")
+    result = actor_for_device_token(device_token)
+    if result is not None:
+        return result
     auth = request.headers.get("Authorization", "")
     token = auth.removeprefix("Bearer ") if auth.startswith("Bearer ") else ""
     return actor_for_token(token)
+
+
+def request_authenticated(request: Request) -> bool:
+    """是否携带有效凭证（设备 token 或 Bearer 桥 token）。"""
+    actor, role = actor_from_request(request)
+    return actor != "anonymous"
+
+
+# ---- 三角色 ACL：路径 → 最低角色（中间件统一执行，不在端点散写） ----
+
+# 写方法打在这些前缀上要求 Owner：config 写 / secrets / 设备管理 / 发起配对
+_OWNER_WRITE_PREFIXES = (
+    "/api/v1/config", "/api/v1/cli-config",
+    "/api/v1/devices", "/api/v1/pairing/start",
+)
+# 无需凭证即可访问（一次性配对完成：设备此时还没有 token；healthz 探活）
+_OPEN_AUTH_PATHS = {"/api/v1/healthz", "/api/v1/pairing/complete"}
+
+
+def required_role(method: str, path: str) -> Role | None:
+    """返回该请求需要的最低角色；None 表示无需鉴权（开放路径）。
+
+    规则：会话创建/会话操作/文件上传等写 → Operator 及以上；
+    config 写/secrets/设备管理/配对发起 → Owner；只读 → Viewer。
+    """
+    if path in _OPEN_AUTH_PATHS:
+        return None
+    if method not in WRITE_METHODS:
+        return Role.VIEWER
+    if path.startswith(_OWNER_WRITE_PREFIXES):
+        return Role.OWNER
+    return Role.OPERATOR
+
+
+def check_permission(request: Request) -> JSONResponse | None:
+    """角色强制执行：未认证 401，角色不足 403（含审计）。通过返回 None。"""
+    need = required_role(request.method, request.url.path)
+    if need is None:
+        return None
+    actor, role = actor_from_request(request)
+    if actor == "anonymous":
+        return JSONResponse({"code": 40100, "msg": "unauthorized", "data": {}}, 401)
+    if role.rank < need.rank:
+        from . import audit
+        audit.log_event(event="acl_denied", actor=actor, role=role.value,
+                        endpoint=f"{request.method} {request.url.path}",
+                        summary=f"requires {need.value}", status=403)
+        return JSONResponse(envelope({}, code=40300,
+                                     msg=f"forbidden: requires {need.value} role"), 403)
+    return None
 
 
 def host_allowed(host_header: str, extra: set[str] = frozenset()) -> bool:
