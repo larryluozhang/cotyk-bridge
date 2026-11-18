@@ -8,7 +8,9 @@ dependencies = [
     "uvicorn>=0.30",
     "websockets>=15",  # uvicorn WS 支持依赖它；缺失时 WS 握手 404、REST 正常（146 曾因此掉线横幅常显）
     "pynacl>=1.5",     # 联邦 P1：桥 Ed25519 身份密钥（配对公钥指纹）
+    "tomli_w>=1.0",    # cli_config 写 config.toml（P1a 漏列，tests 环境踩到）
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+mdns = ["zeroconf>=0.130"]  # 联邦 P4：mDNS 发现广播（可选，未装则启动时降级告警）
