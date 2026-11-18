@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request
 
 from . import api_devices, api_grants, api_interact, api_misc, api_sessions, authz, ws
 from .config import ensure_dirs, load_token
+from .mdns_discovery import advertiser
 from .registry import registry
 
 app = FastAPI(title="claude-bridge")
@@ -46,6 +47,8 @@ async def write_audit(request: Request, call_next):
 @app.on_event("startup")
 async def _startup():
     registry.start_reaper()
+    # 联邦 P4：mDNS 局域网发现广播（默认关；config 显式开启才广播，纯发现零授权权力）
+    advertiser.start()
     # 后台预热会话扫描缓存：首次启动/大量变更后，首个 /sessions /workspaces 请求
     # 不必等 16-31s 冷扫（app 侧 30s 超时直接报错）
     import asyncio
@@ -59,6 +62,11 @@ async def _startup():
             logging.getLogger("uvicorn").warning(
                 "worktree recover: %s", "; ".join(report))
     asyncio.create_task(asyncio.to_thread(_recover))
+
+
+@app.on_event("shutdown")
+async def _shutdown():
+    advertiser.stop()
 
 
 @app.middleware("http")

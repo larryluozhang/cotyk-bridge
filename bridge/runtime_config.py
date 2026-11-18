@@ -21,6 +21,7 @@ EDITABLE_FIELDS = {
     "refresh_interval": 5,      # app 轮询间隔（秒）
     "port": None,               # None → 未显式配置时回退环境/默认
     "extra_hosts": [],          # Host 白名单追加域（如本机 tailscale 域名）
+    "mdns_discovery": False,    # 联邦 P4：mDNS 局域网发现广播（写后重启生效，默认关）
 }
 _SECRET_MARKERS = ("key", "token", "secret", "password")
 
@@ -71,6 +72,23 @@ def extra_hosts() -> list[str]:
         d = _load_unlocked()
     hosts = d.get("extra_hosts") or []
     return [h for h in hosts if isinstance(h, str) and h]
+
+
+def mdns_discovery_enabled(default: bool = False) -> bool:
+    """mDNS 发现广播开关（联邦 P4）。默认关：广播只在显式开启后进行。"""
+    with _thread_lock:
+        d = _load_unlocked()
+    return bool(d.get("mdns_discovery", default))
+
+
+def get_port(default: int) -> int:
+    """显式配置的端口优先，否则回退环境/默认（mDNS 广播 endpoint 用）。"""
+    with _thread_lock:
+        d = _load_unlocked()
+    v = d.get("port")
+    if isinstance(v, int) and 1024 <= v <= 65535:
+        return v
+    return default
 
 
 def get_refresh_interval(default: int = 5) -> int:

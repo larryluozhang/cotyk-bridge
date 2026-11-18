@@ -444,10 +444,15 @@ async def get_session(session_id: str):
     if backend.is_codex():
         tokens, limit = await backend.session_usage(session_id)
         return envelope({"id": session_id, "backend": owned,
+                         "busy": _registry().busy(session_id),
                          "usage": {"context_tokens": tokens, "context_limit": limit}})
     tokens, limit = jsonl_store.session_usage(session_id)
+    # busy：调度器监控/完成检测依赖此字段——曾缺失导致 session_info 永远
+    # busy=False → 租约永不续期 + 完成翻转永不触发（2026-11-18 AUTO-1
+    # lease_expired 异常根因）。claude 走统一注册表，与列表端点同源。
     return envelope(
         {"id": session_id, "backend": owned,
+         "busy": _registry().busy(session_id),
          "usage": {"context_tokens": tokens, "context_limit": limit}}
     )
 
@@ -524,6 +529,17 @@ async def steer_prompts(session_id: str, body: dict):
         return envelope(code=40001, msg="no active turn to steer")
     steered, msg = await sess.steer(prompt_ids)
     if msg:
+        # kimi 排队注入：成功也带说明（无 mid-turn，当前轮结束后自动续发），
+        # steered 非空即视为成功，回 status:queued + position 供 app 显示
+        # "排队中（当前轮结束后自动注入）"；claude/codex 契约不变
+        # （msg 仅在失败时非空）。
+        if backend.is_kimi() and steered:
+            position = next(
+                (i + 1 for i, q in enumerate(sess.queue)
+                 if q.get("prompt_id") == steered[0]), 1)
+            return envelope({"steered": True, "prompt_ids": steered,
+                             "status": "queued", "position": position,
+                             "note": msg})
         return envelope(code=40001, msg=msg)
     return envelope({"steered": True, "prompt_ids": steered})
 
