@@ -22,6 +22,7 @@ EDITABLE_FIELDS = {
     "port": None,               # None → 未显式配置时回退环境/默认
     "extra_hosts": [],          # Host 白名单追加域（如本机 tailscale 域名）
     "mdns_discovery": False,    # 联邦 P4：mDNS 局域网发现广播（写后重启生效，默认关）
+    "worktree_base_ref": "origin/main",  # worktree 创建基点（防本地分叉；配 "HEAD" 回退旧行为）
 }
 _SECRET_MARKERS = ("key", "token", "secret", "password")
 
@@ -89,6 +90,14 @@ def get_port(default: int) -> int:
     if isinstance(v, int) and 1024 <= v <= 65535:
         return v
     return default
+
+
+def worktree_base_ref() -> str:
+    """worktree 创建基点（默认 origin/main；可配 "HEAD" 回退旧行为）。"""
+    with _thread_lock:
+        d = _load_unlocked()
+    v = d.get("worktree_base_ref")
+    return v if isinstance(v, str) and v else "origin/main"
 
 
 def get_refresh_interval(default: int = 5) -> int:

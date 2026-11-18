@@ -23,7 +23,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import session_meta
+from . import runtime_config, session_meta
 from .config import (HUB_DIR, LOCKS_DIR, SESSIONS_META_DIR, WORKSPACES_DIR,
                      WORKTREE_DIR)
 
@@ -115,22 +115,51 @@ def anchor_for(cwd: str) -> Path:
 
 # ---------- create ----------
 
+def _resolve_base(anchor: Path, base_ref: str) -> tuple[str, str | None]:
+    """以配置的 base_ref 定 worktree 基点（默认 origin/main，防本地分叉/陈旧）。
+
+    fetch origin（60s 超时）失败不阻断——降级用本地现状并记 warning；
+    base_ref 不存在时依次回退 origin/HEAD → HEAD。
+    返回 (base_sha, warning)；warning 非空由调用方记 ops 日志。
+    """
+    fr = _git(["fetch", "origin", "--quiet"], cwd=anchor, timeout=60)
+    warnings: list[str] = []
+    if fr.returncode != 0:
+        warnings.append(f"fetch origin 失败，降级用本地现状: {fr.stderr.strip()[:200]}")
+    ref = base_ref or "HEAD"
+    r = _git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=anchor)
+    if r.returncode != 0 and ref.startswith("origin/") and ref != "origin/HEAD":
+        ref = "origin/HEAD"
+        r = _git(["rev-parse", "--verify", "--quiet", ref], cwd=anchor)
+    if r.returncode != 0:
+        warnings.append(f"base_ref {base_ref} 不存在，降级用本地 HEAD")
+        ref = "HEAD"
+        r = _git(["rev-parse", "--verify", "--quiet", "HEAD"], cwd=anchor)
+    if r.returncode != 0:
+        raise WorktreeError(f"无法解析基点 {base_ref}（仓库无任何可用 commit）")
+    return r.stdout.strip(), ("; ".join(warnings) or None)
+
+
 def create(session_id: str, cwd: str) -> dict:
     """为会话建 worktree。幂等：已 ready 直接返回现状。"""
     meta = session_meta.get(session_id)
     if meta["worktree_state"] == "ready" and meta["worktree_path"]:
         return diff(session_id)
     anchor = anchor_for(cwd)
+    base_ref = runtime_config.worktree_base_ref()
     wsid = meta["ws_id"] or uuid.uuid4().hex
     branch = f"bridge/{wsid}"
     wt = WORKTREE_DIR / wsid
     session_meta.update(session_id, ws_id=wsid, worktree_state="creating",
                         host_id=socket.gethostname())
     _ops_log(wsid, "create.begin", True,
-             {"anchor": str(anchor), "branch": branch, "cwd": cwd})
+             {"anchor": str(anchor), "branch": branch, "cwd": cwd,
+              "base_ref": base_ref})
     try:
         with _repo_lock(str(anchor.resolve())):
-            base = _git_ok(["rev-parse", "HEAD"], cwd=anchor).strip()
+            base, warning = _resolve_base(anchor, base_ref)
+            if warning:
+                _ops_log(wsid, "create.degrade", True, {"warning": warning[:400]})
             r = _git(["worktree", "add", str(wt), "-b", branch, base],
                      cwd=anchor, timeout=300)
             if r.returncode != 0:
