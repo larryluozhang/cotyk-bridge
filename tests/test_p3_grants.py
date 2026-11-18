@@ -72,8 +72,11 @@ def test_grant_crud_owner_only():
     assert r.json()["data"]["deleted"] is True
     assert client.get("/api/v1/grants", headers=_AUTH).json()["data"]["items"] == []
 
-    # grants 端点对设备/匿名一律 403/401（读写均 Owner 专属，不下放）
+    # grants 端点对设备/匿名一律 403/401（读写均 Owner 专属，不下放）。
+    # P1b 语义：首台配对设备强制 Owner，这里第二台才是受限设备。
+    _pair_device("phone-owner")
     partner = _pair_device("phone-partner", role="viewer")
+    assert partner["role"] == "viewer"
     ph = _partner_headers(partner["device_token"])
     assert client.get("/api/v1/grants", headers=ph).status_code == 403
     assert client.post("/api/v1/grants", json=g, headers=ph).status_code == 403

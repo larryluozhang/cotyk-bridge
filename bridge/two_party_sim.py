@@ -105,8 +105,9 @@ def main() -> int:
                     headers=partner_hdr)
     check(r.status_code == 403, "撤销后 Partner 建会话被拒（回退 viewer）")
 
-    ok = all(ok for ok, _ in results)
-    print(f"== 结果：{sum(ok for ok, _ in results)}/{len(results)} 通过，"
+    passed = sum(1 for ok, _ in results if ok)
+    ok = passed == len(results)
+    print(f"== 结果：{passed}/{len(results)} 通过，"
           f"{'全部通过' if ok else '存在失败'} ==")
     return 0 if ok else 1
 
