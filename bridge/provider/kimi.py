@@ -6,6 +6,19 @@ ACP = Agent Client Protocol（JSON-RPC over stdio）。kimi CLI 原生支持
 
 v1 边界：不做流式翻译（app 消息历史暂空，kimi 侧自存 transcript）；
 manual 权限模式经 bridge 标准审批通道（pending_approvals）走 app。
+
+协议事实（2026-11-18 主控实证 + 工人复核，kimi-code CLI 2.3.2 ACP 握手实测）：
+1. mid-turn session/prompt 被拒：{"code":-32600, "message":"Invalid request:
+   another turn is already in progress", "data":{"code":"turn.agent_busy"}}，
+   无 queued/inject 语义；
+2. 无 session/cancel：kimi 返回 "Method not found: session/cancel"
+   （ACP 规范有此方法，kimi 未实现）→ "cancel+续跑" 降级方案不可行；
+3. capabilities：loadSession:true，session list/resume/close/delete/fork；
+   无 cancel / steer / inject；
+4. session/load 跨进程重启可用（实验：new→terminate→respawn→load→prompt，
+   两轮 prompt 落同一会话 wire.jsonl turnId 0/1，记忆连续）——
+   为后续"立即执行"重启续跑留路（本轮不实现，无 API 面）。
+→ steering 采用诚实排队语义（见 kimi_backend.KimiSession.steer）。
 """
 from __future__ import annotations
 
@@ -25,7 +38,7 @@ class KimiProvider(Provider):
         external_cwd=True,
         native_worktree=False,
         git_metadata_write="shell_available",
-        steering=False,
+        steering=True,   # 排队注入：turn 结束自动续发（协议无 mid-turn/cancel）
         fork=False,
         undo=False,
         session_resume_requires_validation=True,   # --add-dir 持久化越界坑（E1c）

@@ -82,7 +82,10 @@ class KimiSession:
         self.last_touch = time.time()
         async with self._lock:
             if self.busy:
-                self.queue.append({"content": content, "model": model,
+                if len(self.queue) >= QUEUE_LIMIT:
+                    return "queue_full"
+                self.queue.append({"prompt_id": uuid.uuid4().hex,
+                                   "content": content, "model": model,
                                    "plan_mode": plan_mode,
                                    "permission_mode": permission_mode})
                 return "queued"
@@ -109,12 +112,55 @@ class KimiSession:
             self.active = None
             if self.queue:
                 nxt = self.queue.pop(0)
+                content = nxt["content"]
+                if nxt.pop("steered", False):
+                    # 排队注入 flush：steer 过的消息前导标记后立即续发
+                    content = _inject_prefix(content)
                 await self.ensure_proc(nxt["model"], nxt["permission_mode"],
                                        nxt["plan_mode"])
-                await self._run(nxt["content"])
+                await self._run(content)
             else:
                 self.busy = False
                 await self.hub.work_changed(self.session_id, False)
+
+    async def steer(self, prompt_ids: list[str]) -> tuple[list[str], str]:
+        """排队注入 steering（对齐 claude/codex 返回契约 (steered_ids, msg)）。
+
+        kimi ACP 无 mid-turn 注入（turn.agent_busy 拒绝）也无 session/cancel
+        （Method not found），协议证据见 provider/kimi.py 模块 docstring。
+        故 steer = 诚实排队语义：被注入消息标记 steered 并提到队首，当前轮
+        结束后 _turn flush 自动续发（前导标记见 _inject_prefix），回执经
+        hub 广播（op=steer.queued）。成功 msg 为说明文本，api_sessions 层
+        据 is_kimi + steered 非空转 status:queued + position 给 app。
+        队列仅存内存（session_meta.update 白名单外字段不落盘，持久化需改
+        session_meta.py——超出本任务改动范围，桥重启丢失与既有排队语义一致）。
+        """
+        async with self._lock:
+            if not self.busy or self.active is None:
+                return [], "no active turn to steer"
+            by_id = {q["prompt_id"]: q for q in self.queue}
+            requested_ids = list(dict.fromkeys(prompt_ids))
+            missing = [pid for pid in requested_ids if pid not in by_id]
+            if missing:
+                return [], "queued prompt(s) not found: " + ", ".join(missing)
+            promoted: list[dict] = []
+            for pid in requested_ids:
+                entry = by_id[pid]
+                if not entry.get("steered"):
+                    entry["steered"] = True
+                    self.queue.remove(entry)
+                    promoted.append(entry)
+            self.queue[:0] = promoted
+            position = self.queue.index(by_id[requested_ids[0]]) + 1
+            try:
+                await self.hub.broadcast_ops(self.session_id, [
+                    {"op": "steer.queued", "prompt_ids": requested_ids,
+                     "position": position}])
+            except Exception:
+                pass  # 回执广播尽力而为，不影响注入本身
+            return requested_ids, (
+                f"已排队注入：当前轮结束后自动续发（第 {position} 位）"
+                "——kimi ACP 无 mid-turn 注入，非即时生效")
 
     async def stop(self) -> None:
         await self.provider.stop()
@@ -169,3 +215,20 @@ class KimiRegistry:
 
 registry = KimiRegistry()
 hub.sessions = registry.sessions   # WS reset 快照读取用
+
+
+# ---------- steer：排队注入（协议事实见 provider/kimi.py 模块 docstring） ----------
+STEER_MARK = "【实时注入·当前轮已结束】"
+QUEUE_LIMIT = 10
+
+
+def _inject_prefix(content: list) -> list:
+    """给注入消息加前导标记（取首个 text 块前置，无 text 块则插入）。"""
+    out = list(content)
+    for i, block in enumerate(out):
+        if block.get("type") == "text":
+            out[i] = {**block,
+                      "text": STEER_MARK + block.get("text", "")}
+            return out
+    out.insert(0, {"type": "text", "text": STEER_MARK})
+    return out
