@@ -11,7 +11,7 @@
 | `bridge/ws.py` | 订阅协议 v2 核心实现（详见下） |
 | `contracts/openapi.yaml` | `/api/v1/ws` 描述增补 v2 协议序；新增 6 个 schema：`WsSubscribeV3` / `WsSubscribedAck` / `WsTranscriptOpFrame` / `WsSessionEventFrame` / `WsSnapshotRequired` / `WsTranscriptResetPayload` |
 | `tests/contract/test_ws_cursor_v2_contract.py` | 7 个契约测试（真实 uvicorn WS 服务 + websockets 客户端） |
-| `scripts/late_subscribe_probe.py` | G0 验收脚本：起桥 + 模拟 turn 流 + 晚订阅实测 |
+| `tests/contract/late_subscribe_probe.py` | G0 验收脚本：起桥 + 模拟 turn 流 + 晚订阅实测 |
 
 ## 协议语义（供 AND-RT-02 ConnectionManager 消费）
 
@@ -25,7 +25,7 @@
 ## 验收（G0）
 
 - **契约测试**：`tests/contract`+`tests/unit` 全量 **126 passed, 1 skipped**（Python 3.11, uv python cpython-3.11.18；全量 `tests/` 同样全绿）。
-- **晚订阅 30 秒实测**（`python scripts/late_subscribe_probe.py --wait 30`，2026-11-19 07:13 北京时间）：
+- **晚订阅 30 秒实测**（`python tests/contract/late_subscribe_probe.py --wait 30`，2026-11-19 07:13 北京时间）：
   ```
   [07:12:43.221] 桥已启动 :58415，turn 开始流式输出（共 3370 字）
   [07:12:43.221] 客户端等待 30 秒后晚订阅……
