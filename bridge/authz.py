@@ -84,12 +84,30 @@ def request_authenticated(request: Request) -> bool:
     return actor != "anonymous"
 
 
+def device_from_request(request: Request) -> dict | None:
+    """解析请求中的设备记录（X-Device-Key 有效时）；无效返回 None。"""
+    token = request.headers.get("X-Device-Key", "")
+    if not token:
+        return None
+    from . import devices
+    dev = devices.find_device_by_token(token)
+    if dev is None or dev.get("status") != "active":
+        return None
+    return dev
+
+
+def current_backend() -> str:
+    from . import backend
+    return backend.BACKEND
+
+
 # ---- 三角色 ACL：路径 → 最低角色（中间件统一执行，不在端点散写） ----
 
 # 写方法打在这些前缀上要求 Owner：config 写 / secrets / 设备管理 / 发起配对
 _OWNER_WRITE_PREFIXES = (
     "/api/v1/config", "/api/v1/cli-config",
     "/api/v1/devices", "/api/v1/pairing/start",
+    "/api/v1/grants",  # P3：grant 管理本身不下放
 )
 # 无需凭证即可访问（一次性配对完成：设备此时还没有 token；healthz 探活）
 _OPEN_AUTH_PATHS = {"/api/v1/healthz", "/api/v1/pairing/complete"}
@@ -103,6 +121,8 @@ def required_role(method: str, path: str) -> Role | None:
     """
     if path in _OPEN_AUTH_PATHS:
         return None
+    if path.startswith("/api/v1/grants"):
+        return Role.OWNER  # 读写均 Owner：grant 表不暴露给团队其他成员
     if method not in WRITE_METHODS:
         return Role.VIEWER
     if path.startswith(_OWNER_WRITE_PREFIXES):
@@ -110,22 +130,80 @@ def required_role(method: str, path: str) -> Role | None:
     return Role.OPERATOR
 
 
+# Owner 专属写前缀 → 设备可用显式 capability 换取放行（P3 grant 细粒度）
+_OWNER_WRITE_CAPABILITIES = (
+    ("/api/v1/cli-config/secrets", "secrets.write"),
+    ("/api/v1/cli-config", "config.write"),
+    ("/api/v1/config", "config.write"),
+    ("/api/v1/devices", "devices.manage"),
+    ("/api/v1/pairing/start", "devices.manage"),
+    ("/api/v1/grants", None),  # grants 管理本身不可下放：仅 Owner（Bearer 桥 token）
+)
+
+
+def required_capability(method: str, path: str) -> str | None:
+    """Owner 专属写端点对应的 capability 名；None 表示不可用 capability 放行。"""
+    if method not in WRITE_METHODS:
+        return None
+    for prefix, cap in _OWNER_WRITE_CAPABILITIES:
+        if path.startswith(prefix):
+            return cap
+    return None
+
+
+def _deny(request: Request, actor: str, role: Role, reason: str) -> JSONResponse:
+    from . import audit
+    audit.log_event(event="acl_denied", actor=actor, role=role.value,
+                    endpoint=f"{request.method} {request.url.path}",
+                    summary=reason, status=403)
+    return JSONResponse(envelope({}, code=40300, msg=f"forbidden: {reason}"), 403)
+
+
 def check_permission(request: Request) -> JSONResponse | None:
-    """角色强制执行：未认证 401，角色不足 403（含审计）。通过返回 None。"""
+    """角色 + grant 强制执行：未认证 401，不足 403（含审计）。通过返回 None。
+
+    解析链：device → member → grant → capability。
+    - Bearer 桥 token / Owner 设备：P1b 三角色判定（全权）；
+    - 设备有 device 级 grant：由 grants 裁决——本后端内的 grant 角色 + 显式
+      capability；未授权后端一律 403（跨 backend 隔离）；
+    - 设备无 grant：回退 devices.json 三角色（P1b 兼容）。
+    """
     need = required_role(request.method, request.url.path)
     if need is None:
         return None
     actor, role = actor_from_request(request)
     if actor == "anonymous":
         return JSONResponse({"code": 40100, "msg": "unauthorized", "data": {}}, 401)
-    if role.rank < need.rank:
-        from . import audit
-        audit.log_event(event="acl_denied", actor=actor, role=role.value,
-                        endpoint=f"{request.method} {request.url.path}",
-                        summary=f"requires {need.value}", status=403)
-        return JSONResponse(envelope({}, code=40300,
-                                     msg=f"forbidden: requires {need.value} role"), 403)
-    return None
+    if role is Role.OWNER:  # Bearer 桥 token 兼容期全权
+        return None
+    dev = device_from_request(request)
+    if dev is None or dev.get("role") == "owner":
+        if role.rank >= need.rank:
+            return None
+        return _deny(request, actor, role, f"requires {need.value} role")
+    # 非 Owner 设备：走 grant 裁决
+    from . import grants as grants_mod
+    az = grants_mod.effective_authz(dev["device_id"], current_backend())
+    if az is not None:
+        if az["role"] is None:
+            return _deny(request, actor, role,
+                         f"no grant for backend {current_backend()!r}")
+        if request.url.path.startswith("/api/v1/grants"):
+            # grant 表管理不下放：grant 设备即便后端内 owner 角色也不可读写
+            return _deny(request, actor, role, "grants management is owner-only")
+        cap = required_capability(request.method, request.url.path)
+        if cap is not None:
+            if cap in az["capabilities"]:
+                return None
+            return _deny(request, actor, role, f"requires capability {cap!r} or owner")
+        az_role = Role(az["role"])
+        if az_role.rank >= need.rank:
+            return None
+        return _deny(request, actor, role, f"requires {need.value} role")
+    # 无 grant：回退 P1b 三角色
+    if role.rank >= need.rank:
+        return None
+    return _deny(request, actor, role, f"requires {need.value} role")
 
 
 def host_allowed(host_header: str, extra: set[str] = frozenset()) -> bool:
