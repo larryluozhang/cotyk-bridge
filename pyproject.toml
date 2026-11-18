@@ -12,5 +12,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "httpx>=0.27"]
 mdns = ["zeroconf>=0.130"]  # 联邦 P4：mDNS 发现广播（可选，未装则启动时降级告警）
+
+[tool.setuptools]
+packages = ["bridge", "bridge.provider"]
