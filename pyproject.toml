@@ -1,7 +1,7 @@
 [project]
-name = "claude-bridge"
-version = "0.1.0"
-description = "kimi-web protocol bridge for Claude Code (kimi-mobile-app backend)"
+name = "cotyk-bridge"
+version = "1.0.0"
+description = "COTYK Host Execution Service - multi-host, multi-CLI agent execution and session control"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",

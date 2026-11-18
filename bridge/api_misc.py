@@ -21,6 +21,18 @@ def healthz():
     return {"ok": True}
 
 
+@router.get("/version")
+def version():
+    """RFC-001：桥独立版本端点（v1 Minor 新增，向后兼容）。"""
+    from . import __version__
+    from .config import load_bridge_id
+    return envelope({
+        "version": __version__,
+        "api_version": "v1",
+        "bridge_id": load_bridge_id(),
+    })
+
+
 @router.get("/meta")
 def meta():
     return envelope({"server": "claude-bridge", "version": "0.1.0"})

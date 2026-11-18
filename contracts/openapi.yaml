@@ -1,0 +1,404 @@
+openapi: 3.1.0
+info:
+  title: COTYK Bridge API
+  version: 1.0.0
+  description: |
+    COTYK Bridge 公共 HTTP 契约（RFC-001 §7）。
+    本文件为初版骨架，从现有端点清单生成；请求/响应 schema 待精化（TODO）。
+    兼容规则：v1 内新增 endpoint/可选字段为 Minor；删除或改语义须升 v2。
+x-cotyk-api-major: v1
+servers:
+  - url: http://{host}:{port}
+    variables:
+      host:
+        default: 127.0.0.1
+      port:
+        default: "9100"
+paths:
+  # ---- misc（api_misc.py）----
+  /api/v1/healthz:
+    get:
+      summary: 健康检查
+      responses:
+        "200":
+          description: OK
+  /api/v1/version:
+    get:
+      summary: 桥独立版本（RFC-001 新增）
+      responses:
+        "200":
+          description: "{version, api_version, bridge_id}"
+  /api/v1/meta:
+    get:
+      summary: 服务元信息
+      responses:
+        "200":
+          description: OK
+  /api/v1/info:
+    get:
+      summary: 桥独立身份（bridge_id/backend/version）
+      responses:
+        "200":
+          description: OK
+  /api/v1/audit:
+    get:
+      summary: 审计日志查询
+      responses:
+        "200":
+          description: OK
+  /api/v1/config:
+    get:
+      summary: 运行时配置
+      responses:
+        "200":
+          description: OK
+  /api/v1/cli-config:
+    get:
+      summary: CLI 配置（P1a）
+      responses:
+        "200":
+          description: OK
+  /api/v1/cli-config/secrets/{key}:
+    put:
+      summary: 写入 CLI secret（P1a）
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/models:
+    get:
+      summary: 可用模型清单
+      responses:
+        "200":
+          description: OK
+  /api/v1/workspaces:
+    get:
+      summary: 工作区清单
+      responses:
+        "200":
+          description: OK
+  /api/v1/files:
+    post:
+      summary: 上传文件
+      responses:
+        "200":
+          description: OK
+  /api/v1/files/{file_id}:
+    get:
+      summary: 下载文件
+      parameters:
+        - name: file_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  # ---- devices / pairing（api_devices.py）----
+  /api/v1/pairing/start:
+    post:
+      summary: 发起设备配对（P1b）
+      responses:
+        "200":
+          description: OK
+  /api/v1/pairing/complete:
+    post:
+      summary: 完成设备配对（Ed25519 身份）
+      responses:
+        "200":
+          description: OK
+  /api/v1/devices:
+    get:
+      summary: 已配对设备清单
+      responses:
+        "200":
+          description: OK
+  /api/v1/devices/{device_id}/revoke:
+    post:
+      summary: 吊销设备
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  # ---- grants（api_grants.py）----
+  /api/v1/grants:
+    get:
+      summary: 授权清单（P3）
+      responses:
+        "200":
+          description: OK
+    post:
+      summary: 创建授权
+      responses:
+        "200":
+          description: OK
+    delete:
+      summary: 删除授权
+      responses:
+        "200":
+          description: OK
+  # ---- sessions（api_sessions.py）----
+  /api/v1/sessions:
+    get:
+      summary: 会话清单
+      responses:
+        "200":
+          description: OK
+    post:
+      summary: 创建会话
+      responses:
+        "200":
+          description: OK
+  /api/v1/search:
+    post:
+      summary: 会话/消息搜索
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}:
+    get:
+      summary: 会话详情
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}/messages:
+    get:
+      summary: 会话消息
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}/prompts:
+    get:
+      summary: 会话 prompt 历史
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+    post:
+      summary: 发送 prompt
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}/prompts:steer:
+    post:
+      summary: Steer 进行中的 turn
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}/worktree:
+    get:
+      summary: 会话 worktree 状态（FIX-20b）
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}/worktree:close:
+    post:
+      summary: 关闭 worktree
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}:undo:
+    post:
+      summary: 撤销上一 turn
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}:fork:
+    post:
+      summary: Fork 会话
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}:compact:
+    post:
+      summary: 压缩会话
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}:archive:
+    post:
+      summary: 归档会话
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}:delete:
+    post:
+      summary: 删除会话
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}:restore:
+    post:
+      summary: 恢复会话
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}/profile:
+    get:
+      summary: 会话 profile
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+    post:
+      summary: 更新会话 profile
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  # ---- interact（api_interact.py，prefix=/api/v1/sessions）----
+  /api/v1/sessions/{session_id}/approvals:
+    get:
+      summary: 待审批清单
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}/approvals/{approval_id}:
+    post:
+      summary: 审批决策
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: approval_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}/questions:
+    get:
+      summary: 待回答问题
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}/questions/{question_id}:
+    post:
+      summary: 回答问题
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: question_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+  /api/v1/sessions/{session_id}:abort:
+    post:
+      summary: 中止会话当前 turn
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+components:
+  # TODO 精化：从 FastAPI 运行时 openapi.json 对齐请求/响应 schema（RFC-001 §7.3 Runtime Schema Drift）
+  securitySchemes:
+    deviceKey:
+      type: apiKey
+      in: header
+      name: X-Device-Key
+    bearerToken:
+      type: http
+      scheme: bearer
+security:
+  - bearerToken: []

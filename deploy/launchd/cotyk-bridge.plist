@@ -1,0 +1,30 @@
+# LaunchAgent 模板——cotyk-bridge（macOS 执行节点）
+# 安装：cp cotyk-bridge.plist ~/Library/LaunchAgents/com.cotyk.bridge.plist && launchctl load ~/Library/LaunchAgents/com.cotyk.bridge.plist
+# 迁移时只改 ProgramArguments 中的代码路径（release 目录），数据目录/身份/端口不变（RFC-001 §8）。
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.cotyk.bridge</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/cotyk-bridge/current/.venv/bin/uvicorn</string>
+        <string>bridge.main:app</string>
+        <string>--host</string>
+        <string>0.0.0.0</string>
+        <string>--port</string>
+        <string>9100</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/opt/cotyk-bridge/current</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/opt/cotyk-bridge/log/bridge.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/opt/cotyk-bridge/log/bridge.err.log</string>
+</dict>
+</plist>
