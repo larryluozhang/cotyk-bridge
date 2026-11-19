@@ -1,6 +1,14 @@
 # systemd 模板——cotyk-bridge（Linux 执行节点，如 146）
-# 安装：cp cotyk-bridge.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now cotyk-bridge
-# 迁移时只改 WorkingDirectory/ExecStart 中的代码路径（release 目录），数据目录/身份/端口不变（RFC-001 §8）。
+# 支持两种部署形态，路径参数写在 EnvironmentFile 中，模板本身两种通用：
+#   系统级：cp cotyk-bridge.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now cotyk-bridge
+#   --user 级（无需 sudo，146:9101 实际形态）：cp cotyk-bridge.service ~/.config/systemd/user/
+#           systemctl --user daemon-reload && systemctl --user enable --now codex-bridge
+#   --user 级把 WantedBy=multi-user.target 改为 default.target；单元名可保留既有名（如 codex-bridge）。
+# 创建 /etc/default/cotyk-bridge（系统级）或 ~/.config/systemd/user/cotyk-bridge.env（--user 级）：
+#   BRIDGE_RELEASE=/opt/cotyk-bridge/current        # 迁移时只改这里的代码路径（release 目录）
+#   BRIDGE_PORT=9100
+#   BRIDGE_LOG_DIR=/opt/cotyk-bridge/log
+# 数据目录/身份/端口语义不变（RFC-001 §8）。
 [Unit]
 Description=COTYK Bridge (Host Execution Service)
 After=network-online.target
@@ -8,12 +16,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/cotyk-bridge/current
-ExecStart=/opt/cotyk-bridge/current/.venv/bin/uvicorn bridge.main:app --host 0.0.0.0 --port 9100
+EnvironmentFile=/etc/default/cotyk-bridge
+WorkingDirectory=${BRIDGE_RELEASE}
+ExecStart=${BRIDGE_RELEASE}/.venv/bin/uvicorn bridge.main:app --host 0.0.0.0 --port ${BRIDGE_PORT}
 Restart=on-failure
 RestartSec=5
-StandardOutput=append:/opt/cotyk-bridge/log/bridge.out.log
-StandardError=append:/opt/cotyk-bridge/log/bridge.err.log
+StandardOutput=append:${BRIDGE_LOG_DIR}/bridge.out.log
+StandardError=append:${BRIDGE_LOG_DIR}/bridge.err.log
 
 [Install]
 WantedBy=multi-user.target
