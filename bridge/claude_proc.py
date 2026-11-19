@@ -302,7 +302,10 @@ class ClaudeSession:
                 "tool_input_display": {"summary": summarize_input(tool_name, tool_input)},
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
-        await self.hub.broadcast_ops(self.session_id, [])  # 触发 WS 活跃（app 主要走轮询）
+        try:
+            await self.hub.broadcast_ops(self.session_id, [])  # 触发 WS 活跃（app 主要走轮询）
+        except Exception:
+            pass  # 广播失败不得杀死审批 handler（否则 fut 悬挂、turn 卡死，2026-11-20 实证）
         try:
             decision = await asyncio.wait_for(fut, APPROVAL_TIMEOUT)
         except asyncio.TimeoutError:
