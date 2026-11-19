@@ -4,12 +4,21 @@ version = "1.0.0"
 description = "COTYK Host Execution Service - multi-host, multi-CLI agent execution and session control"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi>=0.115",
-    "uvicorn>=0.30",
-    "websockets>=15",  # uvicorn WS 支持依赖它；缺失时 WS 握手 404、REST 正常（146 曾因此掉线横幅常显）
+    # MIG-RCA-1（2026-11-19 mac:9101 迁移事故）：区间钉版，对齐 legacy 桥验证过的运行时
+    # （~/kimi-mobile-app/bridge/.venv pip freeze）。详见 docs/migrations/mac-9101-rca-venv.md。
+    "fastapi>=0.141.1,<0.142",
+    "starlette>=1.6.0,<1.7",
+    "pydantic>=2.13.5,<2.14",
+    "pydantic-core>=2.46.5,<2.47",
+    "anyio>=4.15.1,<4.16",
+    "click>=8.5.0,<8.6",
+    "idna>=3.19,<3.20",
+    "typing-inspection>=0.4.4,<0.4.5",
+    "uvicorn>=0.52.4,<0.53",
+    "websockets>=17.1,<17.2",  # uvicorn WS 支持依赖它；缺失时 WS 握手 404、REST 正常（146 曾因此掉线横幅常显）
+    "python-multipart>=0.0.32,<0.0.33",  # POST /api/v1/files 表单解析（缺失时上传端点 500）
     "pynacl>=1.5",     # 联邦 P1：桥 Ed25519 身份密钥（配对公钥指纹）
     "tomli-w>=1.0",    # 联邦 P1a：codex config.toml 序列化（cli_config.py；P1a 漏列，tests 环境踩到）
-    "python-multipart>=0.0.9",  # POST /api/v1/files 表单解析（缺失时上传端点 500）
 ]
 
 [project.optional-dependencies]
