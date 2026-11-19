@@ -157,8 +157,8 @@ class WsHub:
     async def broadcast_ops(self, session_id: str, ops: list[dict]) -> None:
         if not ops:
             # 空列表仅作 WS 活跃触发（claude_proc 语义），v2 直通
-            await self._send_raw(session_id,
-                                 {"type": "transcript.ops", "payload": {"ops": []}})
+            await self._send(session_id,
+                             {"type": "transcript.ops", "payload": {"ops": []}})
             return
         c = self._coalescers.get(session_id)
         if c is None:
