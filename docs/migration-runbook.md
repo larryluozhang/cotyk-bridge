@@ -38,8 +38,9 @@
 SNAP="$CLAUDE_BRIDGE_DIR/migration-snapshots/$(date +%Y%m%d-%H%M)"
 mkdir -p "$(dirname "$SNAP")"
 
-# 1) 版本与身份
-curl -s http://127.0.0.1:$CLAUDE_BRIDGE_PORT/api/v1/version | tee "$SNAP.version"
+# 1) 版本与身份（旧桥 kimi-mobile-app 运行态无 /api/v1/version，用 /info + /meta 取证；新版 cotyk-bridge 才有 /version）
+curl -s http://127.0.0.1:$CLAUDE_BRIDGE_PORT/api/v1/info | tee "$SNAP.version"
+curl -s http://127.0.0.1:$CLAUDE_BRIDGE_PORT/api/v1/meta | tee "$SNAP.meta"
 cat "$CLAUDE_BRIDGE_DIR/bridge_id" > "$SNAP.bridge_id"
 
 # 2) 会话数 / worktree 数
@@ -74,10 +75,10 @@ git -C <旧代码目录> rev-parse HEAD | tee "$SNAP.old-code.commit"
 | # | 项目 | 命令 / 操作路径 | 通过标准 |
 |---|---|---|---|
 | 1 | app 连接 | app 端选择该桥设备（或 `curl -s http://127.0.0.1:$PORT/api/v1/version -H "Authorization: Bearer $(cat $CLAUDE_BRIDGE_DIR/token)"`） | 返回 `{version:"1.0.0", api_version:"v1", bridge_id}` |
-| 2 | 会话收发 | app 新建会话发一句 "ping" | 收到模型回复文本 |
-| 3 | 审批 | 在会话中触发一个需审批的工具调用 | app 弹审批卡，批准后工具执行 |
+| 2 | 会话收发 | app 新建会话发一句 "ping"（API 直测见 §3.4 C2：发消息走 `POST /api/v1/sessions/{id}/prompts`，content blocks 数组；`GET …/messages` 只读） | 收到模型回复文本 |
+| 3 | 审批 | 在会话中触发一个需审批的工具调用。**可达性说明**：端到端审批卡依赖模型真实发起 exec 工具调用；若后端模型（如 freellmapi GLM 系）从不发起 exec，无法端到端触发。**替代判定**：桥端审批路由存活且鉴权/信封正常——`POST /api/v1/sessions/$SID/approvals/nonexistent-id` 返回业务错误（如 `40404 "approval 不存在或已处理"`）即视为桥端链路正常，端到端待换用可发起工具调用的模型后补验 | app 弹审批卡，批准后工具执行；或替代判定通过 |
 | 4 | steering | 会话 turn 进行中从 app 发插话 | 消息入队并在当前 turn 生效 |
-| 5 | inbox | app 打开 inbox/通知页 | 未读消息列表正常加载，可标记已读 |
+| 5 | inbox | inbox 属 **app 端**功能，桥端无 inbox API；桥端通知源用 `curl -s "http://127.0.0.1:$PORT/api/v1/audit?limit=8" -H "Authorization: Bearer $(cat $CLAUDE_BRIDGE_DIR/token)"` 佐证事件落账 | app 端 inbox 页正常加载、可标记已读；桥端 audit 有对应事件记录 |
 
 **判定标准**：五项全过才允许进入观察期；任一项失败立即执行 §观察期回滚序列。
 **回滚点**：见各桥"观察期与回滚预案"。
@@ -101,8 +102,13 @@ ls "$CLAUDE_BRIDGE_WORKTREE_DIR" | wc -l | tee "$SNAP.worktrees.count"
 **Step 1 — 新代码落位**
 ```bash
 git clone ssh://<146仓>/cotyk-bridge.git /opt/cotyk-bridge/releases/1.0.0
-cd /opt/cotyk-bridge/releases/1.0.0 && git checkout v1.0.0
-python3.11 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+cd /opt/cotyk-bridge/releases/1.0.0
+# 版本以 pyproject version + git describe 为准（仓内可能无 tag，checkout 不可假设 v1.0.0 存在；可补 tag）：
+python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"   # 预期 1.0.0
+git describe --tags --always   # 有 tag 输出 vX.Y.Z，无 tag 输出 commit 短哈希
+# 解释器按 pyproject requires-python（>=3.11）自动选择，不硬编码版本号：
+for v in 3.14 3.13 3.12 3.11; do command -v python$v && PY=python$v && break; done
+$PY -m venv .venv && .venv/bin/pip install -e '.[dev]'
 ```
 - 预期输出：`pip install -e` 末行 `Successfully installed ...`
 - 判定：`.venv/bin/python -c "import bridge; print('ok')"` 输出 `ok`。
@@ -139,7 +145,8 @@ launchctl load ~/Library/LaunchAgents/com.cotyk.bridge.plist
 ```bash
 export CLAUDE_BRIDGE_PORT=9101
 which codex && codex --version | tee "$SNAP.codex-version"
-grep -c '"backend": *"codex"' "$CLAUDE_BRIDGE_DIR"/sessions/*/meta.json 2>/dev/null | grep -c ':1' || true | tee "$SNAP.codex-sessions.count"
+# 会话落盘为 sessions/<id>.json（含 backend 字段），无 meta.json；用 jq 解析统计 codex 会话数
+jq -r --slurp '[.[] | select(.backend=="codex")] | length' "$CLAUDE_BRIDGE_DIR"/sessions/*.json | tee "$SNAP.codex-sessions.count"
 ```
 **判定**：`.codex-version` 非空。
 
@@ -198,13 +205,17 @@ Canary 用一个**专用 kimi 会话**（非 app 主力会话）走完整 resume
 ```bash
 curl -s -X POST http://127.0.0.1:9102/api/v1/sessions -H "Authorization: Bearer $(cat $CLAUDE_BRIDGE_DIR/token)" -d '{"backend":"kimi","title":"resume-canary"}'
 ```
-- 预期输出：envelope 含新 `session_id`。
+- 预期输出：envelope 含新会话 id，字段为 **`data.id`**（非 `data.session_id`）：`SID=$(… | jq -r '.data.id')`。
 - 通过标准：HTTP 200，`code:0`，`$SID` 非空。
 - 中止条件：非 200 或 `code != 0` → 中止 Canary，回滚 Step 2。
 
 **C2 首轮收发**
 ```bash
-curl -s -X POST http://127.0.0.1:9102/api/v1/sessions/$SID/messages -d '{"role":"user","content":"记住数字 47"}'
+curl -s -X POST http://127.0.0.1:9102/api/v1/sessions/$SID/prompts \
+  -H "Authorization: Bearer $(cat $CLAUDE_BRIDGE_DIR/token)" \
+  -H 'Content-Type: application/json' \
+  -d '{"content":[{"type":"text","text":"记住数字 47"}]}'
+# 回复只读拉取：curl -s http://127.0.0.1:9102/api/v1/sessions/$SID/messages -H "Authorization: Bearer …"
 ```
 - 通过标准：回复文本含对"47"的确认（模型复述数字）。
 - 中止条件：超时 >120s 或回复为空 → 中止。
@@ -225,15 +236,18 @@ ps aux | grep -c "[kimi]"   # 或按桥实现的 CLI 进程名匹配
 
 **C5 resume 接续（核心步）**
 ```bash
-curl -s -X POST http://127.0.0.1:9102/api/v1/sessions/$SID/messages -d '{"role":"user","content":"我刚才让你记住的数字是多少？"}'
+curl -s -X POST http://127.0.0.1:9102/api/v1/sessions/$SID/prompts \
+  -H "Authorization: Bearer $(cat $CLAUDE_BRIDGE_DIR/token)" \
+  -H 'Content-Type: application/json' \
+  -d '{"content":[{"type":"text","text":"我刚才让你记住的数字是多少？"}]}'
 ```
 - 通过标准：回复文本含 **47**（证明 jsonl 历史 `--resume` 接续成功，见 `bridge/claude_proc.py:105` 的 resume 语义在 kimi 后端等效生效）。
 - 中止条件：回复不含 47 / resume 失败（`bridge.err.log` 出现 resume 错误）→ **中止 Canary，禁止切换**。
 
 **C6 审批链路**
-在 `$SID` 中触发需审批的工具调用。
-- 通过标准：app/审批接口弹出审批卡 → 批准 → 工具执行并回写结果。
-- 中止条件：审批卡不出现或批准后无回写 → 中止。
+在 `$SID` 中触发需审批的工具调用。**可达性说明**：端到端审批依赖模型真实发起 exec 工具调用，模型不发起 exec 时无法触发（见 §0.5 第 3 项替代判定）。
+- 通过标准：app/审批接口弹出审批卡 → 批准 → 工具执行并回写结果；或替代判定（审批路由存活 + audit 落账）通过。
+- 中止条件：审批路由本身不可用（非模型侧原因）→ 中止。
 
 **C7 steering + inbox 并发**
 turn 进行中发一条 steering 插话，随后查 inbox。
@@ -258,12 +272,22 @@ turn 进行中发一条 steering 插话，随后查 inbox。
 ### 4.2 分步迁移
 **Step 1 — 新代码落位**：同 §1 Step 1，路径 `/opt/cotyk-bridge/releases/1.0.0`（146 上）。
 **Step 2 — systemd 指向新代码**
+systemd 有两套部署形态，先确认既有单元在哪一级：
+- **系统级**（`/etc/systemd/system/cotyk-bridge.service`，需 sudo）：
 ```bash
 cp deploy/systemd/cotyk-bridge.service /etc/systemd/system/cotyk-bridge.service
 # 确认 service 文件 WorkingDirectory=/opt/cotyk-bridge/releases/1.0.0、--port 9100
-systemctl daemon-reload && systemctl restart cotyk-bridge
+sudo systemctl daemon-reload && sudo systemctl restart cotyk-bridge
 systemctl status cotyk-bridge --no-pager | head -5
 ```
+- **--user 级**（`~/.config/systemd/user/cotyk-bridge.service`，无需 sudo；146:9101 实际为此形态）：
+```bash
+cp deploy/systemd/cotyk-bridge.service ~/.config/systemd/user/cotyk-bridge.service
+# 确认 service 文件 WorkingDirectory 与 --port 9101
+systemctl --user daemon-reload && systemctl --user restart codex-bridge
+systemctl --user status codex-bridge --no-pager | head -5
+```
+单元名以既有单元为准（如 `codex-bridge.service`），不必改名为 `cotyk-bridge`。
 - 预期输出：`Active: active (running)`。
 - 判定：`curl -s http://127.0.0.1:9100/api/v1/version` 返回 `api_version:"v1"`，`bridge_id` 与快照一致。
 - 回滚点：service 文件路径改回旧目录，`daemon-reload && restart`。
