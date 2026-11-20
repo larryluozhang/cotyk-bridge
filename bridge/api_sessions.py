@@ -467,8 +467,15 @@ async def get_messages(
         items, raw = await backend.read_messages(session_id, page_size, before_id)
         return envelope({"items": items, "raw_count": raw})
     if backend.is_kimi():
-        from . import kimi_messages
-        items, raw = kimi_messages.read_messages(session_id, page_size, before_id)
+        # FIX-9102C：ACP 消息档（桥自存，见 KimiSession.read_messages）优先，
+        # 老会话无档回落 wire.jsonl 翻译。
+        sess = _registry().get(session_id)
+        if hasattr(sess, "read_messages"):
+            items, raw = await sess.read_messages(page_size, before_id)
+        else:
+            from . import kimi_messages
+            items, raw = kimi_messages.read_messages(session_id, page_size,
+                                                     before_id)
         return envelope({"items": items, "raw_count": raw})
     items, raw = jsonl_store.read_messages(session_id, page_size, before_id)
     return envelope({"items": items, "raw_count": raw})

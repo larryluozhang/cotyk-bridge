@@ -55,6 +55,7 @@ class KimiProvider(Provider):
         self._perm_fut: asyncio.Future | None = None
         # 由 KimiSession 注入的回调（manual 审批走 bridge 标准通道）
         self.on_permission_request = None   # async fn(tool_name, input, rid) -> dict
+        self.on_assistant_message = None    # fn(text: str) -> None（ACP 正文落盘）
 
     # ---------- ACP 基础 ----------
     def _next_id(self) -> int:
@@ -97,7 +98,11 @@ class KimiProvider(Provider):
                 if method == "session/request_permission":
                     asyncio.create_task(self._handle_permission(ev))
                 elif method == "session/update":
-                    pass  # v1 不做流式翻译
+                    upd = (ev.get("params") or {}).get("update") or {}
+                    if upd.get("sessionUpdate") == "agent_message_chunk":
+                        c = upd.get("content") or {}
+                        if c.get("type") == "text" and c.get("text"):
+                            self._assistant_parts.append(c["text"])
         except (asyncio.CancelledError, ConnectionResetError):
             pass
         finally:
@@ -122,8 +127,12 @@ class KimiProvider(Provider):
             "outcome": "selected", "optionId": "approve_always"}})
 
     # ---------- Provider 接口 ----------
-    async def spawn(self, session_id, cwd, model, permission_mode) -> None:
+    async def spawn(self, session_id, cwd, model, permission_mode,
+                    resume_id: str = "") -> None:
         self._pending: dict[int, asyncio.Future] = {}
+        # FIX-9102C(2026-11-20)：ACP 模式 CLI 不把 assistant 落 wire.jsonl，
+        # 正文只经 session/update 的 agent_message_chunk 流出——收集后回调落盘。
+        self._assistant_parts: list[str] = []
         self.proc = await asyncio.create_subprocess_exec(
             "kimi", "acp", cwd=cwd,
             stdin=asyncio.subprocess.PIPE,
@@ -138,6 +147,14 @@ class KimiProvider(Provider):
             {"jsonrpc": "2.0", "method": "notifications/initialized",
              "params": {}}).encode() + b"\n")
         await self.proc.stdin.drain()
+        if resume_id:
+            # FIX-9102R：kimi CLI 每 turn 后自退，bridge 重起进程必须经
+            # session/load 接续旧 CLI 会话，否则上下文清零（Canary C5 实证）。
+            r = await self._send_req(
+                "session/load", {"sessionId": resume_id, "cwd": cwd})
+            if not r.get("error"):
+                self.acp_session_id = resume_id
+                return
         r = await self._send_req("session/new", {"cwd": cwd, "mcpServers": {}})
         self.acp_session_id = (r.get("result") or {}).get("sessionId") or ""
 
@@ -145,12 +162,19 @@ class KimiProvider(Provider):
         """content: [{"type":"text","text":...}] → running/queued。"""
         text = "\n".join(b.get("text", "") for b in content
                          if b.get("type") == "text")
-        loop = asyncio.get_event_loop()
-        self._turn_done = loop.create_future()
-        await self._send_req("session/prompt", {
+        # FIX(2026-11-20 mac:9101 canary)：session/prompt 的响应对应 _pending[rid]
+        # （read loop 第一分支按 id 分发），_turn_done 从不被置位 → 每个 turn
+        # 永久挂起。prompt 响应即 turn 终态，直接 await _send_req。
+        r = await self._send_req("session/prompt", {
             "sessionId": self.acp_session_id,
             "prompt": [{"type": "text", "text": text}]})
-        r = await self._turn_done     # {"result": {"stopReason": ...}}
+        body = "".join(self._assistant_parts).strip()
+        self._assistant_parts = []
+        if body and self.on_assistant_message is not None:
+            try:
+                self.on_assistant_message(body)
+            except Exception:
+                pass                       # 落盘失败不阻断 turn
         err = r.get("error")
         if err:
             raise RuntimeError(f"ACP turn failed: {err}")

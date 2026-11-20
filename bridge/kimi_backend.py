@@ -8,6 +8,7 @@ bridge 标准通道（manual 模式在 app 出审批卡，放权自动批准）�
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from datetime import datetime, timezone
@@ -32,6 +33,53 @@ class KimiSession:
         self._lock = asyncio.Lock()
         self._proc_cfg: tuple | None = None
         self._wire_permission()
+        self.provider.on_assistant_message = self._record_assistant
+
+    # ---------- ACP 消息落盘：CLI 不写 wire，正文经 provider 回调 ----------
+    from . import config as _config
+    _MSG_DIR = _config.BRIDGE_DIR / "messages"
+
+    def _msg_path(self) -> Path:
+        self._MSG_DIR.mkdir(parents=True, exist_ok=True)
+        return self._MSG_DIR / f"{self.session_id}.jsonl"
+
+    def _append_msg(self, role: str, text: str) -> None:
+        rec = {"role": role,
+               "content": [{"type": "text", "text": text}],
+               "created_at": datetime.now(timezone.utc).isoformat()}
+        with self._msg_path().open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def _record_assistant(self, text: str) -> None:
+        try:
+            self._append_msg("assistant", text)
+        except Exception:
+            pass
+
+    async def read_messages(self, page_size: int = 100,
+                            before_id: str = "") -> tuple[list, int]:
+        """ACP 消息档优先；空档回落 wire 翻译（老会话兼容）。"""
+        path = self._msg_path()
+        records: list[dict] = []
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                records.append({"id": "", "role": d.get("role", ""),
+                                "content": d.get("content") or [],
+                                "created_at": d.get("created_at", "")})
+        if records:
+            items = records[::-1]
+            if before_id:
+                for i, m in enumerate(items):
+                    if m["id"] == before_id:
+                        items = items[i + 1:]
+                        break
+            return items[:page_size], len(records)
+        from . import kimi_messages
+        return kimi_messages.read_messages(self.session_id, page_size, before_id)
 
     # ---------- 权限：manual 走 bridge 标准审批通道；放权=默认自动批准 ----------
     def _wire_permission(self) -> None:
@@ -74,7 +122,18 @@ class KimiSession:
         meta = session_meta.get(self.session_id)
         wt = meta["worktree_path"] if meta["worktree_state"] == "ready" else ""
         cwd = wt or meta["cwd"] or str(Path.home())
-        await self.provider.spawn(self.session_id, cwd, model, permission_mode)
+        resume_id = ""
+        acpid = self._msg_path().with_suffix(".acpid")
+        if acpid.exists():
+            resume_id = acpid.read_text(encoding="utf-8").strip()
+        await self.provider.spawn(self.session_id, cwd, model, permission_mode,
+                                  resume_id=resume_id)
+        if self.provider.acp_session_id:
+            try:
+                acpid.write_text(self.provider.acp_session_id,
+                                 encoding="utf-8")
+            except Exception:
+                pass
         self._proc_cfg = cfg
 
     async def send(self, content: list, model: str, plan_mode: bool,
@@ -101,6 +160,13 @@ class KimiSession:
         asyncio.create_task(self._turn(content))
 
     async def _turn(self, content: list) -> None:
+        text = "\n".join(b.get("text", "") for b in content
+                         if isinstance(b, dict) and b.get("type") == "text")
+        if text.strip():
+            try:
+                self._append_msg("user", text)
+            except Exception:
+                pass
         try:
             await self.provider.send(content)
         except Exception as e:
