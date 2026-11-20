@@ -154,9 +154,21 @@ class KimiProvider(Provider):
                 "session/load", {"sessionId": resume_id, "cwd": cwd})
             if not r.get("error"):
                 self.acp_session_id = resume_id
-                return
-        r = await self._send_req("session/new", {"cwd": cwd, "mcpServers": {}})
-        self.acp_session_id = (r.get("result") or {}).get("sessionId") or ""
+            else:
+                resume_id = ""
+        if not resume_id:
+            r = await self._send_req("session/new",
+                                     {"cwd": cwd, "mcpServers": {}})
+            self.acp_session_id = (r.get("result") or {}).get("sessionId") or ""
+        # FIX-9102M：ACP 模式无视 config.toml/KIMI_MODEL，默认恒 k3（上游缺口）。
+        # 官方自定义方法 session/set_model（实测 modelId 参数）显式选模型。
+        if self.acp_session_id:
+            m = (model or "").strip() or "kimi-code/kimi-for-coding"
+            try:
+                await self._send_req("session/set_model", {
+                    "sessionId": self.acp_session_id, "modelId": m})
+            except Exception:
+                pass
 
     async def send(self, content) -> str:
         """content: [{"type":"text","text":...}] → running/queued。"""
