@@ -736,6 +736,7 @@ def update_profile(session_id: str, body: dict):
     fields = {}
     if "title" in body:  # v0.7.0 约定：rename 走顶层 title
         fields["title"] = body["title"]
+        jsonl_store.title_lock_set(session_id, body["title"])  # FIX-TITLE-LOCK：手动改名=重锁
     ac = body.get("agent_config") or {}
     for k in ("plan_mode", "permission_mode", "model"):
         if k in ac:

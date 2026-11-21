@@ -87,6 +87,50 @@ def session_cwd(session_id: str) -> str:
 _SCAN_CACHE: dict[str, tuple[float, int, dict]] = {}
 _SCAN_CACHE_PATH = Path.home() / ".claude-bridge" / "scan_cache.json"
 
+# 标题首锁（FIX-TITLE-LOCK）：Claude Code 每次 --resume 都会重估并追加 ai-title，
+# 桥取"最后一条"导致标题随 resume 漂移且白白跟随 LLM 重估。首锁=第一次拿到的标题锁定，
+# 后续 ai-title 变化不再覆盖；用户手动 rename 时更新锁。锁与扫描缓存同目录持久化。
+_TITLE_LOCKS: dict[str, str] = {}
+_TITLE_LOCKS_PATH = Path.home() / ".claude-bridge" / "title_locks.json"
+
+
+def _load_title_locks() -> None:
+    try:
+        raw = json.loads(_TITLE_LOCKS_PATH.read_text(encoding="utf-8"))
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, str):
+                _TITLE_LOCKS[k] = v
+    except Exception:
+        pass
+
+
+def _save_title_locks() -> None:
+    try:
+        _TITLE_LOCKS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _TITLE_LOCKS_PATH.with_name(_TITLE_LOCKS_PATH.name + ".tmp")
+        tmp.write_text(json.dumps(_TITLE_LOCKS, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(_TITLE_LOCKS_PATH)
+    except Exception:
+        pass
+
+
+def title_lock_get(session_id: str) -> str:
+    return _TITLE_LOCKS.get(session_id, "")
+
+
+def title_lock_set(session_id: str, title: str) -> None:
+    """手动改名/管理入口：写锁、使该会话扫描缓存失效并落盘（下次扫描立即返回新锁值）。"""
+    if session_id and title:
+        _TITLE_LOCKS[session_id] = title
+        for k in list(_SCAN_CACHE.keys()):
+            if Path(k).stem == session_id:
+                del _SCAN_CACHE[k]
+        _save_scan_cache()
+        _save_title_locks()
+
+
+_load_title_locks()
+
 
 def _load_scan_cache() -> None:
     """启动时从磁盘恢复扫描缓存（损坏/缺失则空缓存起步）。"""
@@ -126,6 +170,12 @@ def scan_session(path: Path) -> dict | None:
         return hit[2]
     result = _scan_session_uncached(path, st)
     if result is not None:
+        locked = title_lock_get(path.stem)
+        if locked:
+            result = dict(result)
+            result["title"] = locked  # 首锁生效：忽略 resume 带来的后续 ai-title 漂移
+        elif result.get("title"):
+            title_lock_set(path.stem, result["title"])  # 首次见到标题即锁定
         _SCAN_CACHE[key] = (st.st_mtime, st.st_size, result)
     return result
 
