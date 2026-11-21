@@ -586,6 +586,64 @@ paths:
       parameters: [$ref: "#/components/parameters/SessionId"]
       responses:
         "200": {$ref: "#/components/responses/EnvelopeOK"}
+  # ---- API27（2.7.0 客户端）：api_interactions.py 三后端共享 ----
+  /api/v1/sessions/{session_id}/interactions:
+    get:
+      tags: [interact]
+      summary: 待交互合并视图（status=pending 时回 pending_approvals+pending_questions，字段对齐 2.7.0）
+      parameters:
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: status, in: query, schema: {type: string, enum: ["", pending]}}
+      responses:
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+  /api/v1/sessions/{session_id}/interactions/{interaction_id}:
+    post:
+      tags: [interact]
+      summary: 统一响应审批/问答（body.kind 分派，id 归属兜底）
+      parameters:
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: interaction_id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                kind: {type: string, enum: [approval, question]}
+                decision: {type: string, enum: [approved, rejected]}
+                answers: {type: object, additionalProperties: true}
+      responses:
+        "200":
+          description: 成功 code=0；interaction 不存在/已处理 code=40404
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+  /api/v1/sessions/{session_id}/agents/main/turns:
+    get:
+      tags: [interact]
+      summary: 2.7.0 历史 turn 聚合（app 主用路径；/turns 为别名）
+      parameters:
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: page_size, in: query, schema: {type: integer, default: 200, minimum: 1}}
+        - {name: before_ordinal, in: query, schema: {type: integer, default: 0, minimum: 0}, description: ">0 时取 ordinal 更小（更旧）一页"}
+      responses:
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+  /api/v1/sessions/{session_id}/turns:
+    get:
+      tags: [interact]
+      summary: 2.7.0 历史 turn 聚合（/agents/main/turns 别名，合同路径）
+      parameters:
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: page_size, in: query, schema: {type: integer, default: 200, minimum: 1}}
+        - {name: before_ordinal, in: query, schema: {type: integer, default: 0, minimum: 0}}
+      responses:
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+  /api/v1/sessions/{session_id}/cancel:
+    post:
+      tags: [interact]
+      summary: 取消进行中的 turn（无进行中 turn 幂等返回 ok:false）
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      responses:
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
   # ---- worktree（api_sessions.py E1）----
   /api/v1/sessions/{session_id}/worktree:
     get:
