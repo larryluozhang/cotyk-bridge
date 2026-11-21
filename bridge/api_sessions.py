@@ -754,3 +754,74 @@ def update_profile(session_id: str, body: dict):
             "title": m["title"],
         }
     )
+# ---------- RC-02（ADR-RECOVERY-v1 §3 第二层）：turn 交付报告提取 ----------
+
+from . import delivery_report
+
+
+def _is_real_user_msg(m: dict) -> bool:
+    """turn 边界判定：真人/prompt user 行（排除 tool_result-only 的 user 行）。"""
+    if (m or {}).get("role") != "user":
+        return False
+    content = m.get("content")
+    blocks = content if isinstance(content, list) else []
+    if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+        return False
+    return bool(delivery_report._text_of_content(content).strip())
+
+
+async def _read_all_messages(session_id: str) -> tuple[list[dict], int]:
+    """三后端适配层：取会话全量消息（统一 items 形态，最新在前）。"""
+    if backend.is_codex():
+        return await backend.read_messages(session_id, 10 ** 6, None)
+    if backend.is_kimi():
+        sess = _registry().get(session_id)
+        if hasattr(sess, "read_messages"):
+            return await sess.read_messages(10 ** 6, None)
+        from . import kimi_messages
+        return kimi_messages.read_messages(session_id, 10 ** 6, None)
+    return jsonl_store.read_messages(session_id, 10 ** 6, None)
+
+
+def _slice_turn(items: list[dict], turn_id: str) -> tuple[list[dict], str]:
+    """最新在前 items 中切出 turn 消息。返回 (turn 消息按时间正序, 实际 turn_id)。
+
+    turn_id：起始 user 消息 id；"latest" 取最后一个真实 user 行开头的 turn。
+    找不到返回 ([], "")。
+    """
+    if turn_id == "latest":
+        idx = next((i for i, m in enumerate(items) if _is_real_user_msg(m)), None)
+        if idx is None:
+            return [], ""
+    else:
+        idx = next((i for i, m in enumerate(items)
+                    if (m or {}).get("id") == turn_id), None)
+        if idx is None:
+            return [], ""
+    turn = items[:idx + 1]
+    turn.reverse()  # 时间正序
+    return turn, items[idx].get("id") or ""
+
+
+@router.get("/sessions/{session_id}/turns/{turn_id}/delivery-report")
+async def get_turn_delivery_report(session_id: str, turn_id: str):
+    """整 turn 扫描提取 COTYK_DELIVERY_REPORT_V1（RC-02）。
+
+    turn_id 支持具体 user 消息 id 或 "latest"。结果落桥侧存储
+    （delivery_reports/{session}.{turn}.json），调度器（RC-03）可重复拉取。
+    """
+    items, raw_count = await _read_all_messages(session_id)
+    if not items or not raw_count:
+        result = delivery_report.extract(None)  # SOURCE_UNAVAILABLE
+        turn = ""
+    else:
+        turn_msgs, turn = _slice_turn(items, turn_id)
+        if not turn:
+            return envelope({}, code=40404, msg="turn 不存在")
+        result = delivery_report.extract(delivery_report.turn_text(turn_msgs))
+    delivery_report.save_report(session_id, turn or "latest", result)
+    return envelope({
+        "session_id": session_id,
+        "turn_id": turn or "latest",
+        "cotyk_delivery_report": result,
+    })

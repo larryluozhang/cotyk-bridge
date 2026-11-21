@@ -380,6 +380,25 @@ paths:
           description: "data={items:[消息对象], raw_count}"
           content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
         "401": {$ref: "#/components/responses/Envelope401"}
+  /api/v1/sessions/{session_id}/turns/{turn_id}/delivery-report:
+    get:
+      tags: [sessions]
+      summary: 整 turn 扫描提取 COTYK_DELIVERY_REPORT_V1（RC-02，ADR-RECOVERY-v1 §3 第二层）
+      description: |
+        对 turn 的 assistant 输出全文定位报告标记块，结果随 turn 落桥侧存储
+        （delivery_reports/ 目录），供调度器（RC-03）证据归并重复拉取。
+        turn_id 为该 turn 起始 user 消息 id，或 "latest"。
+      parameters:
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: turn_id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: "data={session_id, turn_id, cotyk_delivery_report:{parse_status, evidence_status, report_fields, raw_excerpt, blocks_found?, conflicts?, unterminated_blocks?}}；parse_status ∈ FOUND/PARTIAL/NOT_FOUND/PARSE_FAILED/CONFLICTED/SOURCE_UNAVAILABLE，PARSE_FAILED 时 raw_excerpt 保留原文前 2KB 供 RC-06 二次提取"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "404":
+          description: turn 不存在（data.code=40404）
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
   /api/v1/sessions/{session_id}/prompts:
     post:
       tags: [sessions]
