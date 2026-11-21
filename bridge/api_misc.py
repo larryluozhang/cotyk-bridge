@@ -33,6 +33,27 @@ def version():
     })
 
 
+@router.get("/server-info")
+def server_info():
+    """ADR-REALM-v1 D1/M1（REALM-P1-6 扩展）：桥实例信息 + 能力广播。
+
+    capability_auth 告知 app：设备 capability token 鉴权可用（audience=本桥），
+    静态桥 token 过渡兼容期仍被接受（P1-1 档案收敛完成后关闭）。
+    """
+    from . import __version__, cap_token
+    from .config import load_bridge_id
+    return envelope({
+        "bridge_id": load_bridge_id(),
+        "version": __version__,
+        "api_version": "v1",
+        "capability_auth": {
+            "supported": True,
+            "audience": cap_token.audience(),
+            "static_token_accepted": True,
+        },
+    })
+
+
 @router.get("/meta")
 def meta():
     return envelope({"server": "claude-bridge", "version": "0.1.0"})

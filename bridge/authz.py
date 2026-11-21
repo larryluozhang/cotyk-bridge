@@ -68,14 +68,60 @@ def actor_for_device_token(token: str) -> tuple[str, Role] | None:
 
 
 def actor_from_request(request: Request) -> tuple[str, Role]:
-    """解析请求身份：优先 X-Device-Key（设备 token），回退 Bearer 桥 token。"""
+    """解析请求身份：X-Device-Key → Bearer 设备 capability token → Bearer 桥 token。
+
+    REALM-P1-6：capability token 验签优先（客户端不再维护桥 token），
+    静态桥 token 过渡兼容双验（P1-1 档案收敛完成前原样保留）。
+    """
     device_token = request.headers.get("X-Device-Key", "")
     result = actor_for_device_token(device_token)
     if result is not None:
         return result
+    payload = capability_payload_from_request(request)
+    if payload is not None:
+        return actor_for_capability(payload)
     auth = request.headers.get("Authorization", "")
     token = auth.removeprefix("Bearer ") if auth.startswith("Bearer ") else ""
     return actor_for_token(token)
+
+
+def capability_payload_from_request(request: Request) -> dict | None:
+    """Bearer 设备 capability token 验签（REALM-P1-6）；失败/非该类 token 返回 None。
+
+    结果缓存进 request.state（每请求只验一次）。校验链与失败语义见
+    cap_token.verify——任何失败都回退静态 token 双验路径，不在此审计噪音。
+    """
+    cached = getattr(request.state, "_cap_payload_checked", False) \
+        if hasattr(request, "state") else False
+    if cached:
+        return getattr(request.state, "_cap_payload", None)
+    if hasattr(request, "state"):
+        request.state._cap_payload_checked = True
+        request.state._cap_payload = None
+    auth = request.headers.get("Authorization", "")
+    token = auth.removeprefix("Bearer ") if auth.startswith("Bearer ") else ""
+    if token and token.count(".") == 2:
+        from .config import load_token
+        if token != load_token():  # 静态桥 token 不走验签（双验兼容期）
+            from . import cap_token
+            try:
+                payload = cap_token.verify(token)
+            except cap_token.CapabilityTokenError:
+                payload = None
+            if hasattr(request, "state"):
+                request.state._cap_payload = payload
+    if hasattr(request, "state"):
+        return request.state._cap_payload
+    return None
+
+
+def actor_for_capability(payload: dict) -> tuple[str, Role]:
+    """capability token payload → (actor, role)；role 由账本签发（D3 服务端真源）。"""
+    from . import cap_token
+    try:
+        return f"device:{str(payload.get('sub', ''))[:12]}", Role(cap_token.role_of(payload))
+    except ValueError:
+        return f"device:{str(payload.get('sub', ''))[:12]}", Role.VIEWER
 
 
 def request_authenticated(request: Request) -> bool:
@@ -174,6 +220,23 @@ def check_permission(request: Request) -> JSONResponse | None:
     actor, role = actor_from_request(request)
     if actor == "anonymous":
         return JSONResponse({"code": 40100, "msg": "unauthorized", "data": {}}, 401)
+    payload = capability_payload_from_request(request)
+    if payload is not None:
+        # REALM-P1-6：capability token actor——scopes 即账本签发授权真相（D3）
+        if role is Role.OWNER:
+            return None
+        if request.url.path.startswith("/api/v1/grants"):
+            # grant 表管理不下放：capability token 即便 owner 角色也不可读写
+            return _deny(request, actor, role, "grants management is owner-only")
+        cap = required_capability(request.method, request.url.path)
+        if cap is not None:
+            if cap in (payload.get("scopes") or []):
+                return None
+            return _deny(request, actor, role,
+                         f"requires capability {cap!r} or owner")
+        if role.rank >= need.rank:
+            return None
+        return _deny(request, actor, role, f"requires {need.value} role")
     if role is Role.OWNER:  # Bearer 桥 token 兼容期全权
         return None
     dev = device_from_request(request)
