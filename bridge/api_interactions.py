@@ -1,0 +1,174 @@
+"""API27（kimi code 2.7.0）：/interactions /turns /cancel 共享端点。
+
+三后端（claude/codex/kimi）一份实现：
+- interactions 直接复用 registry 的 pending_approvals/pending_questions 队列
+  （与 pending_interaction 同源），响应字段对齐 2.7.0 客户端解析约定
+  （interaction_id/kind/request{tool_name,action,tool_input_display|questions}/created_at）。
+- turns 按 turn（一轮 user→assistant 往返）聚合 messages，统一走 get_messages
+  同款读取分派；ordinal 为时间序轮次号（1 起），before_ordinal 向前翻页。
+- cancel 中断进行中的 turn；无进行中 turn 幂等返回 ok:false。
+"""
+from __future__ import annotations
+
+from fastapi import APIRouter, Query
+
+from . import backend
+from .config import envelope
+
+router = APIRouter(prefix="/api/v1/sessions")
+
+# 聚合用全量读取上限（一条 page 拉全史，翻页在 turn 维度做）
+_READ_LIMIT = 10000
+_PAGE_DEFAULT = 200
+
+# 会话对象内部字段，不得外泄
+_INTERNAL_KEYS = ("fut", "tool_input", "rpc_id",
+                  "approval_id", "question_id", "created_at")
+
+
+def _registry():
+    return backend.registry()
+
+
+def _clean(entry: dict, keys=_INTERNAL_KEYS) -> dict:
+    return {k: v for k, v in entry.items() if k not in keys}
+
+
+# ---------- interactions：pending 审批+问答合并视图 ----------
+
+@router.get("/{session_id}/interactions")
+def list_interactions(session_id: str, status: str = Query("")):
+    if status != "pending":
+        return envelope({"items": []})
+    sess = _registry().sessions.get(session_id)
+    if not sess:
+        return envelope({"items": []})
+    items = []
+    for e in getattr(sess, "pending_approvals", {}).values():
+        items.append({
+            "interaction_id": e.get("approval_id", ""),
+            "kind": "approval",
+            "request": _clean(e, _INTERNAL_KEYS + ("questions",)),
+            "created_at": e.get("created_at", ""),
+        })
+    for e in getattr(sess, "pending_questions", {}).values():
+        items.append({
+            "interaction_id": e.get("question_id", ""),
+            "kind": "question",
+            "request": {"questions": e.get("questions", [])},
+            "created_at": e.get("created_at", ""),
+        })
+    return envelope({"items": items})
+
+
+@router.post("/{session_id}/interactions/{interaction_id}")
+def respond_interaction(session_id: str, interaction_id: str, body: dict):
+    """2.7.0 统一响应入口：body 带 kind（approval/question），
+    按 id 实际归属分派（kind 缺失时兜底）。"""
+    sess = _registry().sessions.get(session_id)
+    pending_q = getattr(sess, "pending_questions", {}) if sess else {}
+    pending_a = getattr(sess, "pending_approvals", {}) if sess else {}
+    if interaction_id in pending_q:
+        ok = sess.decide_question(interaction_id, (body or {}).get("answers") or {})
+    elif interaction_id in pending_a:
+        ok = sess.decide_approval(interaction_id,
+                                  (body or {}).get("decision") == "approved")
+    elif (body or {}).get("kind") == "question":
+        ok = False
+    else:
+        ok = False
+    return envelope({}, code=0 if ok else 40404,
+                    msg="" if ok else "interaction 不存在或已处理")
+
+
+# ---------- turns：按 user→assistant 往返聚合 ----------
+
+def _to_turn_item(entry: dict) -> dict:
+    """messages 条目（id/role/content/created_at）→ 2.7.0 turn item。"""
+    role = entry.get("role", "")
+    text_parts: list[str] = []
+    attachments: list[dict] = []
+    for b in entry.get("content") or []:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "text" and b.get("text"):
+            text_parts.append(b["text"])
+        elif b.get("type") == "image":
+            fid = (b.get("source") or {}).get("file_id", "")
+            if fid:
+                attachments.append({"kind": "image", "file_id": fid})
+    return {
+        "item_id": entry.get("id", ""),
+        "type": "user_message" if role == "user" else "assistant_message",
+        "text": "\n".join(text_parts),
+        "created_at": entry.get("created_at", ""),
+        "origin": {"kind": role},
+        "attachments": attachments,
+    }
+
+
+def aggregate_turns(items: list[dict]) -> list[dict]:
+    """时间序 messages → turn 列表（ordinal 从 1 起）。
+    每条 user 消息开新 turn；assistant 归入当前 turn；
+    开头无 user 的 assistant 归入首个 turn（历史截断兜底）。"""
+    turns: list[dict] = []
+    for entry in reversed(items):  # 最新在前 → 时间序
+        item = _to_turn_item(entry)
+        if entry.get("role") == "user" or not turns:
+            turns.append({"ordinal": len(turns) + 1, "items": []})
+        turns[-1]["items"].append(item)
+    return turns
+
+
+async def _read_history(session_id: str) -> list[dict]:
+    """get_messages 同款三后端分派，全量读取（不分页）。"""
+    if backend.is_codex():
+        items, _ = await backend.read_messages(session_id, _READ_LIMIT, None)
+        return items
+    if backend.is_kimi():
+        sess = _registry().get(session_id)
+        if hasattr(sess, "read_messages"):
+            items, _ = await sess.read_messages(_READ_LIMIT, "")
+        else:
+            from . import kimi_messages
+            items, _ = kimi_messages.read_messages(session_id, _READ_LIMIT, "")
+        return items
+    from . import jsonl_store
+    items, _ = jsonl_store.read_messages(session_id, _READ_LIMIT, None)
+    return items
+
+
+async def get_turns(session_id: str, page_size: int = Query(_PAGE_DEFAULT, ge=1),
+                    before_ordinal: int = Query(0, ge=0)):
+    """2.7.0 历史读取：data={turns:[{ordinal,items:[...]}], has_more}，
+    turns 最新在前、turn 内时间序；before_ordinal 取更旧一页。"""
+    items = await _read_history(session_id)
+    turns = aggregate_turns(items)
+    if before_ordinal > 0:
+        turns = [t for t in turns if t["ordinal"] < before_ordinal]
+    has_more = len(turns) > page_size
+    page = list(reversed(turns[-page_size:]))  # 最新在前
+    return envelope({"turns": page, "has_more": has_more})
+
+
+@router.get("/{session_id}/agents/main/turns")
+async def get_turns_agents(session_id: str, page_size: int = Query(_PAGE_DEFAULT, ge=1),
+                           before_ordinal: int = Query(0, ge=0)):
+    return await get_turns(session_id, page_size, before_ordinal)
+
+
+@router.get("/{session_id}/turns")
+async def get_turns_alias(session_id: str, page_size: int = Query(_PAGE_DEFAULT, ge=1),
+                          before_ordinal: int = Query(0, ge=0)):
+    return await get_turns(session_id, page_size, before_ordinal)
+
+
+# ---------- cancel：中断进行中的 turn（幂等） ----------
+
+@router.post("/{session_id}/cancel")
+async def cancel_turn(session_id: str):
+    sess = _registry().sessions.get(session_id)
+    if sess and getattr(sess, "busy", False):
+        await sess.interrupt()
+        return envelope({"ok": True})
+    return envelope({"ok": False})

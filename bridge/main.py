@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from fastapi import FastAPI, Request
 
-from . import api_devices, api_grants, api_interact, api_misc, api_sessions, authz, ws
+from . import api_devices, api_grants, api_interactions, api_interact, api_misc, api_sessions, authz, ws
 from .config import ensure_dirs, load_token
 from .mdns_discovery import advertiser
 from .registry import registry
@@ -96,4 +96,5 @@ app.include_router(api_devices.router)
 app.include_router(api_grants.router)
 app.include_router(api_sessions.router)
 app.include_router(api_interact.router)
+app.include_router(api_interactions.router)
 app.include_router(ws.router)
