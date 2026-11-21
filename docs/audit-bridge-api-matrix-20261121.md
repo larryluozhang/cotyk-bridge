@@ -55,3 +55,9 @@
 - 更正：先前报告所记 api_sessions.py:223 "死代码" 有误——_jsonl_active_after_delete 在 /sessions 过滤路径（:313）实际使用，未改动。
 - 复跑证据：tests/test_kimi_parity_fixes.py 9/9 OK；tests/test_kimi_steer.py 10/10 OK（2026-11-21 北京时间）。
 - 遗留大缺口（未修，见上表）：kimi usage 无数据源恒 (0,0)；kimi /models 借 claude settings env；二者需 CLI 侧数据通道，超出小修边界。
+
+## FIX-20261121-9（追加，2026-11-21）
+
+- 兼容性缺口：bridge/codex_backend.py 与 bridge/cli_config.py 模块级 import tomllib（py>=3.11 才有）、cli_config 顶层 import tomli_w，py<3.11 解释器上导致依赖链（api_misc → cli_config → …）导入即炸，test_kimi_listing 6 用例全灭。
+- 修复：新增 bridge/toml_compat.py（tomllib → tomli → 报错桩三级退化，TOMLDecodeError 继承 ValueError 保持调用方 except 语义）；codex_backend/cli_config 改从兼容层导入；tomli_w 可选化（缺失时 PATCH 回 serialize_failed，GET/读取不受影响）。
+- 验证：mac py3.9 复跑 test_kimi_listing 6/6 OK、test_kimi_parity_fixes 9/9 OK、test_kimi_steer 10/10 OK；146（py3.14）import-ok + 两套测试 OK。
