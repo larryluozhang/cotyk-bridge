@@ -145,6 +145,8 @@ class KimiSession:
                     return "queue_full"
                 self.queue.append({"prompt_id": uuid.uuid4().hex,
                                    "content": content, "model": model,
+                                   "created_at": datetime.now(
+                                       timezone.utc).isoformat(),
                                    "plan_mode": plan_mode,
                                    "permission_mode": permission_mode})
                 return "queued"
@@ -188,6 +190,16 @@ class KimiSession:
             else:
                 self.busy = False
                 await self.hub.work_changed(self.session_id, False)
+
+    def queue_state(self) -> dict:
+        """FIX-20261121-5：补齐 kimi queue_state（对齐 codex/claude 形状）。
+
+        此前 GET /sessions/{id}/prompts?status=queued 在 kimi 会话已入队时
+        调 sess.queue_state() 直接 AttributeError → 500（同 codex 先例）。"""
+        return {"queued": [{"prompt_id": q["prompt_id"], "content": q["content"],
+                            "created_at": q.get("created_at", "")}
+                           for q in self.queue],
+                "active": self.active}
 
     async def steer(self, prompt_ids: list[str]) -> tuple[list[str], str]:
         """排队注入 steering（对齐 claude/codex 返回契约 (steered_ids, msg)）。

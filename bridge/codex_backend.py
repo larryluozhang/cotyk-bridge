@@ -9,7 +9,7 @@ import asyncio
 import json
 import logging
 import time
-import tomllib
+from .toml_compat import tomllib  # py<3.11 兼容
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path

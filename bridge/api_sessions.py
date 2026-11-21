@@ -153,6 +153,63 @@ async def _search_codex(query: str, page_size: int, scope: str = "all") -> list[
     return out[:page_size]
 
 
+def _search_kimi(query: str, page_size: int, scope: str = "all") -> list[dict]:
+    """FIX-20261121-6：kimi 会话搜索——标题（session_meta）+ 桥存消息档内容。
+
+    此前 kimi 落入 _search_claude 扫 claude jsonl，kimi 会话（ACP 自存、
+    桥侧只有 session_meta + BRIDGE_DIR/messages 消息档）永远搜不到。"""
+    from .config import BRIDGE_DIR
+    q = query.lower()
+    out: list[dict] = []
+    seen: set[str] = set()
+    metas = [m for m in session_meta.list_all() if not m["deleted"]]
+
+    def emit(m: dict, snippet: str):
+        if m["session_id"] in seen or len(out) >= page_size:
+            return
+        seen.add(m["session_id"])
+        out.append({
+            "session_id": m["session_id"],
+            "session_title": m["title"] or "（未命名会话）",
+            "workspace_id": ("__agent_dispatch__" if m["owner_agent_id"]
+                             else m["workspace_id"] or ""),
+            "snippet": snippet,
+            "updated_at": datetime.fromtimestamp(
+                m["_mtime"] or m["created_at"] or time.time(),
+                timezone.utc).isoformat(),
+        })
+
+    # 1) 标题命中优先
+    for m in metas:
+        if sn := _snippet(m["title"] or "", query):
+            emit(m, sn)
+    # 2) 内容搜索：BRIDGE_DIR/messages/{sid}.jsonl 逐行扫（桥存消息档）
+    if scope != "title" and len(out) < page_size:
+        msg_dir = BRIDGE_DIR / "messages"
+        for m in metas:
+            if len(out) >= page_size or m["session_id"] in seen:
+                continue
+            path = msg_dir / f"{m['session_id']}.jsonl"
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if q not in line.lower():
+                            continue
+                        try:
+                            d = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        text = "\n".join(
+                            b.get("text", "") for b in (d.get("content") or [])
+                            if isinstance(b, dict) and b.get("type") == "text")
+                        if sn := _snippet(text, query):
+                            emit(m, sn)
+                        break
+            except OSError:
+                continue
+    return out[:page_size]
+
+
 @router.post("/search")
 async def search(body: dict):
     """kimi 原生 /search 的 bridge 版：标题 + 内容子串搜索（app 依赖此端点跨主机搜索）。
@@ -164,6 +221,8 @@ async def search(body: dict):
         return envelope({"items": []})
     if backend.is_codex():
         items = await _search_codex(query, page_size, scope)
+    elif backend.is_kimi():
+        items = await asyncio.to_thread(_search_kimi, query, page_size, scope)
     else:
         items = await asyncio.to_thread(_search_claude, query, page_size, scope)
     return envelope({"items": items, "total": len(items)})
@@ -573,6 +632,10 @@ async def fork_session(session_id: str):
         return envelope({"id": new_id, "new_session_id": new_id},
                         code=0 if new_id else 40404,
                         msg="" if new_id else "fork 失败")
+    if backend.is_kimi():
+        # FIX-20261121-7：显式拒绝，替代落入 claude jsonl 路径返回的
+        # 误导性 40404"会话不存在"（对齐 undo 的 kimi 先例）
+        return envelope({}, code=40911, msg="kimi 会话不支持 fork")
     sess = _registry().sessions.get(session_id)
     if sess and sess.busy:
         return envelope({}, code=40912, msg="会话忙碌中，稍后再分叉")
@@ -598,6 +661,10 @@ async def compact_session(session_id: str):
     if backend.is_codex():
         await backend.compact(session_id)
         return envelope({})
+    if backend.is_kimi():
+        # FIX-20261121-7：显式拒绝，替代落入 claude headless 路径返回的
+        # 误导性 40910"空历史无法 compact"（kimi 会话无 claude jsonl）
+        return envelope({}, code=40911, msg="kimi 会话不支持 compact")
     if not jsonl_store.find_session_file(session_id):
         return envelope({}, code=40910, msg="空历史无法 compact")
     proc = await asyncio.create_subprocess_exec(

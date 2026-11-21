@@ -12,10 +12,13 @@ from __future__ import annotations
 import re
 import threading
 import time
-import tomllib
+from .toml_compat import tomllib  # py<3.11 兼容
 from pathlib import Path
 
-import tomli_w
+try:
+    import tomli_w
+except ImportError:  # py<3.11 环境缺 tomli_w：PATCH 序列化不可用，读取/GET 不受影响
+    tomli_w = None
 
 from .config import DATA_DIR, ensure_dirs
 
@@ -92,6 +95,8 @@ def patch(updates: dict) -> tuple[dict, str]:
         if not isinstance(v, PATCH_WHITELIST[k]):
             return {}, f"bad_type:{k}"
 
+    if tomli_w is None:
+        return {}, "serialize_failed"
     current = _load_config()
     current.update(updates)
     serialized = tomli_w.dumps(current)

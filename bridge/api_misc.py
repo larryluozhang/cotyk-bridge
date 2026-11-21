@@ -228,12 +228,17 @@ async def list_workspaces():
             continue
         if s["cwd"]:
             counter[s["cwd"]] += 1
-    # meta 全扫兜底：kimi 等后端没有 jsonl，owner 会话只存在于 SESSIONS_META_DIR
+    # meta 全扫兜底：kimi 等后端没有 jsonl，owner 会话聚合到调度虚拟区；
+    # FIX-20261121-8：非 owner 的 meta 会话（kimi 无 jsonl）cwd 也计入聚合，
+    # 否则 kimi 桥 /workspaces 永远空列表（此前只扫 claude jsonl 的 cwd）
     for f in session_meta.SESSIONS_META_DIR.glob("*.json"):
         if f.stem in jsonl_ids:
             continue
-        if session_meta.get(f.stem).get("owner_agent_id"):
+        m = session_meta.get(f.stem)
+        if m.get("owner_agent_id"):
             agent_n += 1
+        elif m.get("cwd"):
+            counter[m["cwd"]] += 1
     items = [
         {
             "id": jsonl_store.workspace_id_of(cwd),
