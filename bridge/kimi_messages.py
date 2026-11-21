@@ -22,19 +22,30 @@ _TZ8 = timezone(timedelta(hours=8))  # 展示时间统一北京时间
 _TRUNC = 120
 
 
-def find_wire(meta_ws_id: str) -> Path | None:
-    """按桥 meta 的 ws_id 找 CLI 侧 wire.jsonl；多个取 mtime 最新；找不到返 None。"""
-    if not meta_ws_id:
-        return None
-    try:
-        candidates = sorted(
-            SESSIONS_ROOT.glob(f"wd_{meta_ws_id}_*/session_*/agents/main/wire.jsonl"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-    except OSError:
-        return None
-    return candidates[0] if candidates else None
+def find_wire(meta_ws_id: str, session_id: str = "") -> Path | None:
+    """按桥 meta 的 ws_id 找 CLI 侧 wire.jsonl；多个取 mtime 最新；找不到返 None。
+    FIX-20261121-12：桥外创建的会话（原生 CLI 直建，无桥 meta/ws_id）此前直接
+    None → 历史恒空 → 界面只剩 WS 实时帧（用户报"前后混在一起"根因）。现无
+    ws_id 时按会话 id 直扫兜底。"""
+    pats = []
+    if meta_ws_id:
+        pats.append(f"wd_{meta_ws_id}_*/session_*/agents/main/wire.jsonl")
+    elif session_id:
+        sid = session_id.removeprefix("session_")
+        pats.append(f"*/session_{sid}/agents/main/wire.jsonl")
+        pats.append(f"*/session_{session_id}/agents/main/wire.jsonl")
+    for pat in pats:
+        try:
+            candidates = sorted(
+                SESSIONS_ROOT.glob(pat),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            continue
+        if candidates:
+            return candidates[0]
+    return None
 
 
 def _iso(ms: object) -> str:
@@ -211,7 +222,7 @@ def read_messages(session_id: str, page_size: int = 100,
         ws_id = session_meta.get(session_id).get("ws_id", "")
     except Exception:
         return [], 0
-    path = find_wire(ws_id)
+    path = find_wire(ws_id, session_id)
     if path is None:
         return [], 0
     return read_page(parse_wire(path), page_size, before_id)
