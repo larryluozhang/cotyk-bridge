@@ -61,6 +61,7 @@ API 契约：`contracts/openapi.yaml`（v1，骨架，待精化）。
 - **部署（不自动重启）**：本单改动为纯增量（新模块 + api_sessions 追加端点 +
   契约/文档），无 schema 迁移；上线时在 146 上 `git pull` 后重启桥服务
   （deploy/systemd/ 模板）即可生效。测试：`python3 -m pytest tests/test_delivery_report.py`。
+
 ## 部署：API27 端点（2026-11-21，/interactions /turns /cancel）
 
 kimi code 2.7.0 客户端新增依赖（API27-A）：`GET /api/v1/sessions/{id}/interactions?status=pending`、
