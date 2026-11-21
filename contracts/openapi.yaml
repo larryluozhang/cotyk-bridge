@@ -81,16 +81,6 @@ paths:
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Envelope"}
-  /api/v1/server-info:
-    get:
-      tags: [misc]
-      summary: 桥实例信息 + capability_auth 能力广播（REALM-P1-6）
-      responses:
-        "200":
-          description: "data={bridge_id, version, api_version, capability_auth:{supported,audience,static_token_accepted}}"
-          content:
-            application/json:
-              schema: {$ref: "#/components/schemas/Envelope"}
   /api/v1/version:
     get:
       tags: [misc]
