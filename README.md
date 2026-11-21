@@ -48,3 +48,16 @@ API 契约：`contracts/openapi.yaml`（v1，骨架，待精化）。
 ```bash
 .venv/bin/pytest tests/ -v
 ```
+
+## RC-02 交付报告提取（ADR-RECOVERY-v1 §3 第二层）
+
+- 模块：`bridge/delivery_report.py`（纯函数解析 + 桥侧存储）；端点：
+  `GET /api/v1/sessions/{session_id}/turns/{turn_id}/delivery-report`
+  （turn_id 为起始 user 消息 id 或 `latest`），契约见 `contracts/openapi.yaml`。
+- 结果落盘 `CLAUDE_BRIDGE_DIR/delivery_reports/{session_id}.{turn_id}.json`，
+  调度器（146）可重复拉取；parse_status 六态与 raw_excerpt（PARSE_FAILED 保留
+  前 2KB 供 RC-06 二次提取）语义见模块 docstring。
+- 标记串与 ledger/delivery_protocol.py（RC-01）逐字对齐，改一侧必改另一侧。
+- **部署（不自动重启）**：本单改动为纯增量（新模块 + api_sessions 追加端点 +
+  契约/文档），无 schema 迁移；上线时在 146 上 `git pull` 后重启桥服务
+  （deploy/systemd/ 模板）即可生效。测试：`python3 -m pytest tests/test_delivery_report.py`。
