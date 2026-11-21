@@ -47,3 +47,11 @@
 2. kimi `/models` 借用 claude settings env：同机共享 settings 时可用，独立部署 kimi 桥时需按 kimi CLI 实际模型配 env。
 3. `api_sessions.list_sessions` 中第 223 行起的第二个 `if backend.is_kimi():` 为不可达死代码（192 行已 return），行为以彼为准，建议后续清理。
 4. 本机（macOS py3.9）跑 `tests/test_kimi_listing.py` 因 `tomllib`（py3.11+）ImportError，属环境问题非本次改动引入（stash 验证原样失败）；目标运行环境（Linux 服务 py3.11+）不受影响。
+
+## 验收附录（2026-11-21 复核）
+
+- 交付 commit：09d1b17（分支 bridge/2c159aa6ee4d4a7ea9c859f6c75616ba，已推中心仓 origin）。
+- 环境事实：合同路径 /mnt/存储/claude-bridge-worktrees/… 在本机（macOS，无 /mnt 挂载、无 sudo）不存在；实际 worktree 建于 ~/claude-bridge-worktrees/2c159aa6ee4d4a7ea9c859f6c75616ba，与中心仓同一 origin。
+- 更正：先前报告所记 api_sessions.py:223 "死代码" 有误——_jsonl_active_after_delete 在 /sessions 过滤路径（:313）实际使用，未改动。
+- 复跑证据：tests/test_kimi_parity_fixes.py 9/9 OK；tests/test_kimi_steer.py 10/10 OK（2026-11-21 北京时间）。
+- 遗留大缺口（未修，见上表）：kimi usage 无数据源恒 (0,0)；kimi /models 借 claude settings env；二者需 CLI 侧数据通道，超出小修边界。
