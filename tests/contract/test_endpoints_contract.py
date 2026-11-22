@@ -140,7 +140,8 @@ def test_files_download_404(client):
 
 def test_pairing_start(client):
     data = _ok(client.post("/api/v1/pairing/start", headers=AUTH))
-    assert set(data.keys()) == {"pairing_id", "secret", "bridge_pubkey",
+    assert set(data.keys()) == {"pairing_id", "secret", "intended_role",
+                                "intended_hosts", "bridge_pubkey",
                                 "bridge_pubkey_fingerprint", "expires_in", "qr_payload"}
 
 

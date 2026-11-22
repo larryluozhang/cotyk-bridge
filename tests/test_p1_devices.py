@@ -20,8 +20,13 @@ def _reset_devices():
     devices._pairings.clear()
 
 
-def _pair(owner=True):
-    r = client.post("/api/v1/pairing/start", json={}, headers=_AUTH)
+def _pair(intended_role=None, intended_hosts=None):
+    body = {}
+    if intended_role:
+        body["intended_role"] = intended_role
+    if intended_hosts is not None:
+        body["intended_hosts"] = intended_hosts
+    r = client.post("/api/v1/pairing/start", json=body, headers=_AUTH)
     assert r.status_code == 200
     return r.json()["data"]
 
@@ -92,8 +97,8 @@ def test_pairing_wrong_secret_rejected_and_single_attempt():
 
 
 def test_device_token_auth_and_viewer_readonly():
-    data = _pair()
-    d = _complete(data, "viewer-tab", role="viewer").json()["data"]
+    data = _pair(intended_role="viewer")
+    d = _complete(data, "viewer-tab").json()["data"]
     vh = {"X-Device-Key": d["device_token"], "Host": "localhost:9199"}
     r = client.get("/api/v1/sessions", headers=vh)
     assert r.status_code == 200
@@ -107,8 +112,8 @@ def test_device_token_auth_and_viewer_readonly():
 
 
 def test_operator_write_config_403_but_session_ops_allowed():
-    data = _pair()
-    d = _complete(data, "operator-tab", role="operator").json()["data"]
+    data = _pair(intended_role="operator")
+    d = _complete(data, "operator-tab").json()["data"]
     oh = {"X-Device-Key": d["device_token"], "Host": "localhost:9199"}
     # config 写是 Owner 专属
     r = client.patch("/api/v1/config", json={"refresh_interval": 5}, headers=oh)
@@ -121,8 +126,8 @@ def test_operator_write_config_403_but_session_ops_allowed():
 
 
 def test_owner_device_can_manage():
-    data = _pair()
-    d = _complete(data, "owner-tab", role="owner").json()["data"]
+    data = _pair(intended_role="owner")
+    d = _complete(data, "owner-tab").json()["data"]
     oh = {"X-Device-Key": d["device_token"], "Host": "localhost:9199"}
     r = client.patch("/api/v1/config", json={"refresh_interval": 7}, headers=oh)
     assert r.status_code == 200
@@ -131,8 +136,8 @@ def test_owner_device_can_manage():
 
 
 def test_revoke_device_token_immediately_401():
-    data = _pair()
-    d = _complete(data, "doomed", role="operator").json()["data"]
+    data = _pair(intended_role="operator")
+    d = _complete(data, "doomed").json()["data"]
     dh = {"X-Device-Key": d["device_token"], "Host": "localhost:9199"}
     assert client.get("/api/v1/sessions", headers=dh).status_code == 200
 

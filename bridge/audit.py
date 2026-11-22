@@ -16,7 +16,7 @@ _lock = threading.Lock()
 
 def log_event(event: str, *, actor: str = "", role: str = "",
               endpoint: str = "", summary: str = "", status: int = 0,
-              **extra) -> dict:
+              user: str = "", **extra) -> dict:
     entry = {
         "ts": time.time(),
         "event": event,
@@ -25,6 +25,8 @@ def log_event(event: str, *, actor: str = "", role: str = "",
         "endpoint": endpoint,
         "summary": summary[:500],
         "status": status,
+        # REALM-P2 身份层预留：无 user 概念时写 owner-implicit（团队版/SSO 启用后填实）
+        "user": user or "owner-implicit",
     }
     entry.update(extra)
     ensure_dirs()
