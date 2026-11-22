@@ -33,8 +33,18 @@ python3.11 -m venv .venv
 ## 联邦接入
 
 1. 桥首次启动在 `CLAUDE_BRIDGE_DIR/bridge_id` 生成独立身份（Ed25519 指纹用于设备配对 P1b）。
-2. 设备配对：`POST /api/v1/pairing/start` → 二维码 → `POST /api/v1/pairing/complete`。
-3. 注册到联邦注册表（deck:9400）：见 `bridge/registry.py`；授权管理 `GET/POST/DELETE /api/v1/grants`。
+2. 设备配对（REALM-P2 意图锁定）：Owner 调 `POST /api/v1/pairing/start`，请求体可带
+   `intended_role`（缺省 viewer）与 `intended_hosts`（"host:backend" 清单，如
+   `["mac:kimi","146:codex"]`；缺省空 = 按角色默认），生成 5 分钟一次性配对码；
+   设备调 `POST /api/v1/pairing/complete` 完成注册——**角色与主机清单强制采用配对
+   记录里的意图值**，complete 请求体传的 `role` 一律忽略（兼容期接受但记告警审计）。
+   首台设备强制 Owner。设备记录含 `allowed_hosts`（可见主机清单）、`granted_by`
+   （批准配对的 Owner 设备 id）与 `user_id`（身份层预留，团队版/SSO 启用后填）。
+3. 主机授权矩阵：设备 token 访问 `allowed_hosts` 清单外的 host:backend 一律 403+审计；
+   空清单 = 按角色默认（本桥放行，写权限仍由三角色 ACL 管住）。App 端经
+   `GET /api/v1/server-info` 获取本桥 `host_backend` 标识与该设备 `visible_hosts`
+   可见主机清单；`GET /api/v1/devices` 输出各设备 `allowed_hosts`。
+4. 注册到联邦注册表（deck:9400）：见 `bridge/registry.py`；授权管理 `GET/POST/DELETE /api/v1/grants`。
 
 ## 版本
 

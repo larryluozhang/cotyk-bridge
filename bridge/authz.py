@@ -244,6 +244,12 @@ def check_permission(request: Request) -> JSONResponse | None:
         if role.rank >= need.rank:
             return None
         return _deny(request, actor, role, f"requires {need.value} role")
+    # REALM-P2 主机授权矩阵：非 Owner 设备 token 访问 allowed_hosts 清单外主机 → 403
+    from . import devices as devices_mod
+    hb = devices_mod.this_host_backend()
+    if not devices_mod.host_allowed_for_device(dev, hb):
+        return _deny(request, actor, role,
+                     f"host {hb!r} not in device allowed_hosts")
     # 非 Owner 设备：走 grant 裁决
     from . import grants as grants_mod
     az = grants_mod.effective_authz(dev["device_id"], current_backend())

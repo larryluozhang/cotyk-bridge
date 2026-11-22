@@ -27,14 +27,13 @@ def _reset():
 
 def _pair_device(name: str, role: str | None = None) -> dict:
     """走完整配对流水线注册一台设备，返回 {device_id, token, role}。"""
-    r = client.post("/api/v1/pairing/start", json={}, headers=_AUTH)
+    body = {"intended_role": role} if role else {}
+    r = client.post("/api/v1/pairing/start", json=body, headers=_AUTH)
     assert r.status_code == 200
     data = r.json()["data"]
-    body = {"pairing_id": data["pairing_id"], "secret": data["secret"],
-            "device_name": name, "device_pubkey": "testpubkey-" + name}
-    if role:
-        body["role"] = role
-    r = client.post("/api/v1/pairing/complete", json=body,
+    r = client.post("/api/v1/pairing/complete",
+                    json={"pairing_id": data["pairing_id"], "secret": data["secret"],
+                          "device_name": name, "device_pubkey": "testpubkey-" + name},
                     headers={"Host": "localhost:9199"})
     assert r.status_code == 200, r.text
     return r.json()["data"]

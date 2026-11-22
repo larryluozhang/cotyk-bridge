@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import socket
 import secrets
 import tempfile
 import threading
@@ -86,8 +87,17 @@ def find_device(device_id: str) -> dict | None:
     return None
 
 
-def create_pairing() -> dict:
-    """生成一次性配对：128-bit secret + 5 分钟过期，返回 qr_payload 所需字段。"""
+def create_pairing(intended_role: str = "viewer",
+                   intended_hosts: list[str] | None = None,
+                   granted_by: str = "") -> dict:
+    """生成一次性配对：128-bit secret + 5 分钟过期，返回 qr_payload 所需字段。
+
+    REALM-P2：intended_role / intended_hosts 在 start（Owner 鉴权）时锁定进
+    配对记录，complete 强制使用——完成方不得自由声明角色。
+    """
+    intended_role = (intended_role or "viewer").lower()
+    if intended_role not in _ROLES:
+        raise ValueError(f"invalid role: {intended_role}")
     secret = secrets.token_urlsafe(16)  # 16 字节 = 128-bit
     pairing_id = uuid.uuid4().hex
     with _LOCK:
@@ -95,11 +105,16 @@ def create_pairing() -> dict:
         _pairings[pairing_id] = {
             "secret_hash": token_hash(secret),
             "expires_at": _now() + PAIRING_TTL_SECONDS,
+            "intended_role": intended_role,
+            "intended_hosts": [h for h in (intended_hosts or []) if h],
+            "granted_by": granted_by,
         }
     pub_b64, fingerprint = bridge_pubkey_fingerprint()
     return {
         "pairing_id": pairing_id,
         "secret": secret,
+        "intended_role": intended_role,
+        "intended_hosts": _pairings[pairing_id]["intended_hosts"],
         "bridge_pubkey": pub_b64,
         "bridge_pubkey_fingerprint": fingerprint,
         "expires_in": PAIRING_TTL_SECONDS,
@@ -112,22 +127,34 @@ def _purge_expired_pairings() -> None:
         del _pairings[pid]
 
 
-def consume_pairing(pairing_id: str, secret: str) -> bool:
-    """校验并单次消费 secret：过期/不存在/secret 不符一律失败（消费即删，防重放）。"""
+def consume_pairing(pairing_id: str, secret: str) -> dict | None:
+    """校验并单次消费 secret：成功返回配对意图（intended_role/intended_hosts/
+    granted_by），失败返回 None。消费即删，防重放。"""
     with _LOCK:
         _purge_expired_pairings()
         entry = _pairings.get(pairing_id)
         if entry is None:
-            return False
+            return None
         del _pairings[pairing_id]  # 无论 secret 对错都删除——单次尝试
         if not secrets.compare_digest(entry["secret_hash"], token_hash(secret)):
-            return False
-        return True
+            return None
+        return {
+            "intended_role": entry["intended_role"],
+            "intended_hosts": entry["intended_hosts"],
+            "granted_by": entry["granted_by"],
+        }
 
 
 def register_device(device_name: str, device_pubkey: str,
-                    role: str | None = None) -> tuple[dict, str]:
-    """录入设备并签发专属 token（只存哈希）。首台设备强制 Owner。"""
+                    role: str | None = None,
+                    allowed_hosts: list[str] | None = None,
+                    granted_by: str = "", user_id: str = "") -> tuple[dict, str]:
+    """录入设备并签发专属 token（只存哈希）。首台设备强制 Owner。
+
+    REALM-P2：role 只能来自配对意图（complete 请求体的 role 不被采信）；
+    allowed_hosts 为 "host:backend" 清单（空 = 按角色默认）；granted_by 记
+    批准配对的 Owner 设备 id；user_id 为身份层预留（团队版启用后填）。
+    """
     devices = load_devices()
     first = not devices
     role = (role or "viewer").lower()
@@ -147,10 +174,36 @@ def register_device(device_name: str, device_pubkey: str,
         "last_seen_at": _iso(now),
         "revoked_at": None,
         "token_hash": token_hash(token),
+        "allowed_hosts": [h for h in (allowed_hosts or []) if h],
+        "granted_by": granted_by,
+        "user_id": user_id,
     }
     devices.append(dev)
     save_devices(devices)
     return dev, token
+
+
+def this_host_backend() -> str:
+    """本桥的 "host:backend" 标识（主机授权矩阵键，如 "mac:kimi"）。"""
+    from . import backend
+    return f"{socket.gethostname().lower()}:{backend.BACKEND}"
+
+
+def visible_hosts(dev: dict) -> list[str]:
+    """该设备可见主机清单：显式 allowed_hosts 优先；空 = 按角色默认
+    （本桥放行，写权限仍由三角色 ACL 管住）。"""
+    allowed = dev.get("allowed_hosts") or []
+    if allowed:
+        return allowed
+    return [this_host_backend()]
+
+
+def host_allowed_for_device(dev: dict, host_backend: str) -> bool:
+    """设备 token 访问 host:backend 的授权判定：显式清单外一律拒绝。"""
+    allowed = dev.get("allowed_hosts") or []
+    if not allowed:
+        return True  # 空 = 按角色默认（角色 ACL 照常生效）
+    return host_backend in allowed
 
 
 def revoke_device(device_id: str) -> dict | None:
