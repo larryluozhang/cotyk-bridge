@@ -88,3 +88,16 @@ systemctl --user restart claude-bridge.service codex-bridge.service
 
 注意：重启后调度器会留 `STALE_SCHEDULER` 尾巴（已知现象），由巡逻清 session_blocks 即可。
 mac 9102（kimi）桥已自带该端点，无需操作。
+
+## kimi 桥归一（2026-11-24）
+
+app 侧 kimi 会话统一走 **mac:9102**（cotyk-bridge 门面，
+`BRIDGE_BACKEND=kimi`）；native kimi code 自带 HTTP API（如
+`100.73.220.23:58627`）随 CLI 保留但 **app 不再直连、不占桥配置**。
+桥会话与 native 存量同落 `~/.kimi-code/sessions/`，会话列表按
+`origin`（bridge/native）双视图端出。
+
+- 迁移流程 / 会话锁冲突处理 / 回退预案 / :58627 说明：
+  `docs/kimi-bridge-unify-sop.md`
+- 三桥能力对照与 `KIMI_CLI_ADAPTER` 回退开关：`docs/kimi-sdk-bridge.md`
+- 变更记录：`CHANGELOG.md`
