@@ -1,5 +1,11 @@
 """后端分发：BRIDGE_BACKEND=claude（默认）| codex。
 
+kimi 灰度：BRIDGE_BACKEND=kimi 时默认走 kimi-agent-sdk 官方 SDK 适配
+（bridge/kimi_sdk_backend.py，in-process：steer=mid-turn、cancel=事件、
+wire 直读历史）。KIMI_CLI_ADAPTER=acp（环境变量优先，其次
+config.json 的 kimi_cli_adapter 字段）回落旧 ACP 子进程适配
+（bridge/kimi_backend.py），防回退无路。
+
 api_* 只调本模块；claude 走 jsonl_store+registry（自管进程），
 codex 走 codex_backend（app-server JSON-RPC）。
 
@@ -45,9 +51,29 @@ def is_kimi() -> bool:
     return provider_cls().name == "kimi"
 
 
+def _kimi_adapter() -> str:
+    """kimi 适配器选择：acp=旧 ACP 子进程；缺省=sdk（SDK 不可用时自动回落）。"""
+    adapter = os.environ.get("KIMI_CLI_ADAPTER", "").strip().lower()
+    if not adapter:
+        try:
+            from .runtime_config import get_masked as _rc_get
+            adapter = str(_rc_get().get("kimi_cli_adapter", "") or "")
+        except Exception:
+            adapter = ""
+    return adapter
+
+
 def registry():
     """返回有 get/busy/sessions 的注册表对象。"""
     if BACKEND == "kimi":
+        if _kimi_adapter() == "acp":
+            from .kimi_backend import registry as kr
+            return kr
+        from . import kimi_sdk_backend as _ks
+        if _ks.SDK_AVAILABLE:
+            return _ks.registry
+        print(f"[kimi] kimi-agent-sdk 不可用（{_ks._SDK_IMPORT_ERROR}），"
+              "回落 ACP 适配器（KIMI_CLI_ADAPTER=acp 可显式指定）", flush=True)
         from .kimi_backend import registry as kr
         return kr
     if is_codex():
