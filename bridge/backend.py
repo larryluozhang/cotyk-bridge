@@ -15,9 +15,29 @@ provider 文件+注册，api 层的端点级分支按 capabilities 逐端点消�
 """
 from __future__ import annotations
 
+import logging
 import os
 
 BACKEND = os.environ.get("BRIDGE_BACKEND", "claude")
+
+_log = logging.getLogger("uvicorn")
+
+# 引擎明示（kimi-bridge-unify 段二，2026-11-25）：桥启动即打一条当前
+# kimi 适配器引擎日志，杜绝"SDK import 失败静默回落 ACP 无人知"的
+# 黑盒（2026-11-25 凌晨实证：mac 9102 因桥 venv=py3.11 静默回落 ACP，
+# native 会话"能列不能聊"）。_ENGINE_LOGGED 防 registry() 高频调用
+# 刷屏——每条引擎结论只打一次。
+_ENGINE_LOGGED: set[str] = set()
+
+
+def _log_engine(engine: str, detail: str = "") -> None:
+    if engine in _ENGINE_LOGGED:
+        return
+    _ENGINE_LOGGED.add(engine)
+    msg = f"[kimi] 适配器引擎={engine}"
+    if detail:
+        msg += f"（{detail}）"
+    _log.warning(msg)
 
 if BACKEND == "codex":
     from . import codex_backend as _b
@@ -67,13 +87,14 @@ def registry():
     """返回有 get/busy/sessions 的注册表对象。"""
     if BACKEND == "kimi":
         if _kimi_adapter() == "acp":
+            _log_engine("ACP", "KIMI_CLI_ADAPTER=acp 显式指定")
             from .kimi_backend import registry as kr
             return kr
         from . import kimi_sdk_backend as _ks
         if _ks.SDK_AVAILABLE:
+            _log_engine("SDK", "kimi-agent-sdk in-process")
             return _ks.registry
-        print(f"[kimi] kimi-agent-sdk 不可用（{_ks._SDK_IMPORT_ERROR}），"
-              "回落 ACP 适配器（KIMI_CLI_ADAPTER=acp 可显式指定）", flush=True)
+        _log_engine("ACP", f"SDK 不可用自动回落：{_ks._SDK_IMPORT_ERROR}")
         from .kimi_backend import registry as kr
         return kr
     if is_codex():
