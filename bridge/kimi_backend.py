@@ -1,4 +1,8 @@
-"""kimi 后端（E2 第三 provider）：ACP 子进程会话的最小可用后端。
+"""[DEPRECATED] kimi 后端（E2 第三 provider）：ACP 子进程会话的最小可用后端。
+
+DEPRECATED 2026-11-24：SDK 适配器（kimi_sdk_backend.py）已灰度默认，本模块
+仅作 KIMI_CLI_ADAPTER=acp / SDK 不可用时的回退路径保留，新功能不再投放；
+连续两个发布周期无 acp 流量后删除（验收文档 docs/kimi-sdk-bridge.md §4）。
 
 复用 claude api 路径（jsonl_store 找不到 transcript 时全部优雅降级）：
 列表/删除/归档/元数据走 session_meta；消息历史 v1 为空（kimi 侧自存，
