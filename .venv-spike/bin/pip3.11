@@ -1,6 +1,0 @@
-#!/Users/cherrot/.claude-bridge/worktrees/bbaf3ba14bce44948cab8b7a3392addf/.venv-spike/bin/python3.11
-import sys
-from pip._internal.cli.main import cli
-if __name__ == '__main__':
-    sys.argv[0] = sys.argv[0].removesuffix('.exe')
-    sys.exit(cli())
