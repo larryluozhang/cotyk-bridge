@@ -257,6 +257,16 @@ class ClaudeSession:
                 self.active = nxt
             else:
                 self.busy = False
+                # Managed Exec：turn 收尾检查未完成 awaited executions，
+                # 有 → 上报 turn_completed_with_running_execution，会话进等待态
+                try:
+                    from . import execution_registry
+                    verdict = await execution_registry.registry.on_turn_done(
+                        self.session_id)
+                    if verdict.get("awaited"):
+                        self._awaiting_exec = verdict["awaited"]
+                except Exception:
+                    pass
                 await self.hub.work_changed(self.session_id, False)
 
     def queue_state(self) -> dict:

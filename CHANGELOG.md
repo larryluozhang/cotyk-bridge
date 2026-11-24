@@ -4,6 +4,40 @@
 
 ## Unreleased
 
+### Managed Exec（2026-11-24）
+
+- **execution 注册表**：`bridge/execution_registry.py`——executions 表（文件持久化）：
+  execution_id（幂等键）、attempt/turn 归属、command 指纹、
+  status（queued/running/completed/failed/cancelled/lost）、pid/进程引用、
+  started_at/last_output_at/finished_at/exit_code/result_ref、
+  超时（max_runtime_s）与无输出超时（no_output_timeout_s）策略、
+  awaited（显式阻塞 turn 完成）、events（退出事件只发一次）。
+- **受管后台执行通道**：worker 经桥启动长命令（`POST /api/v1/executions`，
+  幂等重试），桥监控生命周期、退出时采集结果落盘
+  `execution_results/{execution_id}.json`；worker 裸用 `&`/`nohup` 的逃逸在桥侧
+  可见即标记（codex `item/commandExecution` 带异步标记 → unmanaged_bg 上报，
+  不强行杀）。
+- **Turn Ended 钩子**：claude/codex/kimi 三后端 `_turn_done` 均调用
+  `on_turn_done`——该会话有未完成 awaited executions 时上报
+  `turn_completed_with_running_execution`（{task,attempt,turn,execution}），
+  会话进等待态而非"完成"；无 awaited 残留进程 → 允许完成
+  （残留非 awaited 进程不阻止完成，解决"残留进程卡任务"反向坑）。
+- **超时哨兵**：卡死进程（no_output_timeout_s 无输出）→ 先告警
+  （execution_no_output_timeout），告警后再等仍不结束 → 判 stall 解除
+  awaited（execution_no_output_stall），不无限等；整体超时（max_runtime_s）
+  → 标记 timeout 解除 awaited，不杀进程。
+- **桥重启恢复**：`recover()` 把 running 且 pid 存活的执行 relink（继续监控），
+  pid 已死且无法采集的显式标 lost（bridge_restart_lost）。
+- **API**：`bridge/api_executions.py`——POST/GET /executions、
+  GET /executions/{eid}/result、POST /executions/{eid}/cancel、
+  GET /executions/waiting-sessions。
+- **幂等**：上报/退出事件用 events 标记去重（只发一次）；execution 启动
+  支持调用方指定 execution_id（Idempotency-Key），重试返回已有记录。
+- **单测**：`tests/test_execution_registry.py`（10 例）、
+  `tests/test_api_executions.py`（4 例）、`tests/test_managed_exec_hooks.py`
+  （8 例）——后台 pytest→完成→结果交接、卡死→超时告警不无限等、残留非
+  awaited 进程→不阻止完成、桥重启→找回或显式标丢失、幂等去重。
+
 ### kimi 桥归一（2026-11-24）
 
 - **同店双视图**：SDK/ACP 桥会话与 native kimi-code 会话同落

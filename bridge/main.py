@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from fastapi import FastAPI, Request
 
-from . import api_devices, api_grants, api_interactions, api_interact, api_misc, api_sessions, authz, ws
+from . import api_devices, api_executions, api_grants, api_interactions, api_interact, api_misc, api_sessions, authz, ws
 from .config import ensure_dirs, load_token
 from .mdns_discovery import advertiser
 from .registry import registry
@@ -47,6 +47,10 @@ async def write_audit(request: Request, call_next):
 @app.on_event("startup")
 async def _startup():
     registry.start_reaper()
+    # Managed Exec：桥重启恢复（running → relink / lost）+ 无输出超时哨兵
+    from . import execution_registry
+    execution_registry.registry.recover()
+    execution_registry.registry.start_reaper()
     # 联邦 P4：mDNS 局域网发现广播（默认关；config 显式开启才广播，纯发现零授权权力）
     advertiser.start()
     # 后台预热会话扫描缓存：首次启动/大量变更后，首个 /sessions /workspaces 请求
@@ -91,6 +95,7 @@ async def auth_middleware(request: Request, call_next):
     return await call_next(request)
 
 
+app.include_router(api_executions.router)
 app.include_router(api_misc.router)
 app.include_router(api_devices.router)
 app.include_router(api_grants.router)

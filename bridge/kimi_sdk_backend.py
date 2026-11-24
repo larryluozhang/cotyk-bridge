@@ -435,6 +435,15 @@ class KimiSdkSession:
                             "error": f"kimi turn 失败: {e}"}}])
             self.busy = False
             self._task = None
+            # Managed Exec：turn 收尾检查未完成 awaited executions（同 claude 路径）
+            try:
+                from . import execution_registry
+                verdict = await execution_registry.registry.on_turn_done(
+                    self.session_id)
+                if verdict.get("awaited"):
+                    self._awaiting_exec = verdict["awaited"]
+            except Exception:
+                pass
             await self.hub.work_changed(self.session_id, False)
 
     # ---------- 审批：manual 出 app 审批卡；放权（yolo）SDK 自动 approve ----------
