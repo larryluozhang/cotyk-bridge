@@ -45,6 +45,12 @@ _DEFAULTS = {
     "backend": "",
     # P0：建会话时自动记录所在桥（联邦方案 Bridge 决定执行边界的关联键）
     "bridge_id": "",
+    # 会话来源（同店双视图去重：app 可按此字段合并/过滤桥 spawn 会话）。
+    # bridge_owned=1 表示本会话由 cotyk-bridge 创建并拥有——kimi 后端下
+    # SDK/ACP 会话落在 ~/.kimi-code（与 native kimi-code 同一档案库），
+    # native :58627 整店端出时同 ID 会话会同时出现在两处；native 列表
+    # 应过滤 bridge_owned=1，或 app 侧跨档案按会话 ID 合并展示。
+    "origin": "",
 }
 
 
