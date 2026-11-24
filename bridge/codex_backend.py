@@ -213,6 +213,15 @@ class CodexSession:
                                        nxt.get("permission_mode", "manual"))
             else:
                 self.busy = False
+                # Managed Exec：turn 收尾检查未完成 awaited executions（同 claude 路径）
+                try:
+                    from . import execution_registry
+                    verdict = await execution_registry.registry.on_turn_done(
+                        self.thread_id)
+                    if verdict.get("awaited"):
+                        self._awaiting_exec = verdict["awaited"]
+                except Exception:
+                    pass
                 await hub.work_changed(self.thread_id, False)
 
     async def steer(self, prompt_ids: list[str]) -> tuple[list[str], str]:
@@ -372,6 +381,20 @@ async def _on_notification(method: str, params: dict) -> None:
         return
     sess = registry.get(tid)
     sess._turn_events += 1  # FIX-10 看门狗：turn 存活信号
+    # Managed Exec：codex item/commandExecution 生命周期 → worker 裸用 &/nohup
+    # 的逃逸在桥侧可见即标记（不强行杀，unmanaged_bg 上报）。
+    if method == "item/started":
+        item = (params.get("item") or {})
+        if item.get("type") == "commandExecution":
+            cmd = str(item.get("command", "") or "")
+            from .execution_registry import ASYNC_ESCAPE_MARKERS
+            if any(m in cmd for m in ASYNC_ESCAPE_MARKERS):
+                try:
+                    from . import execution_registry
+                    await execution_registry.registry.report_unmanaged(
+                        tid, 0, cmd, reason="async_escape_codex_item")
+                except Exception:
+                    pass
     ops, metas, turn_done = sess.translator.handle(method, params)
     if ops:
         await hub.broadcast_ops(tid, ops)
