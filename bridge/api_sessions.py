@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Query
 
 from . import backend, jsonl_store, session_meta
+from . import kimi_native_listing
 
 _WEEK = 7 * 86400
 
@@ -228,6 +229,20 @@ async def search(body: dict):
     return envelope({"items": items, "total": len(items)})
 
 
+# ---------- kimi 同店双视图：native 存量进列表（origin=native/bridge） ----------
+
+def _origin_of(m: dict, sid: str) -> str:
+    """桥自建（bridge_meta 有档，meta.origin 打标 bridge_owned）→ bridge；
+    其余 native 存量 → native。"""
+    if m.get("origin") == "bridge_owned":
+        return "bridge"
+    if m.get("origin"):
+        return m["origin"]
+    if (m.get("kimi_adapter") or "").startswith("kimi-agent-sdk"):
+        return "bridge"
+    return "native"
+
+
 @router.get("/sessions")
 async def list_sessions(
     page_size: int = Query(50),
@@ -252,10 +267,14 @@ async def list_sessions(
         # kimi ACP 会话只存在于 session_meta + 内存 registry（不落 claude jsonl），
         # 列表全量走 meta（修复：此前落入 claude jsonl 扫描分支，返回的是 9100 的会话表）
         items = []
+        reg = _registry()
         for m in session_meta.list_all():
             if not _filter(m["archived"], m["deleted"]):
                 continue
             sid = m["session_id"]
+            origin = _origin_of(m, sid)
+            if origin == "native" and sid in getattr(reg, "sessions", {}):
+                origin = "bridge"
             items.append(
                 {
                     "id": sid,
@@ -264,15 +283,43 @@ async def list_sessions(
                     "updated_at": datetime.fromtimestamp(
                         m["_mtime"] or m["created_at"] or time.time(), timezone.utc
                     ).isoformat(),
-                    "busy": _registry().busy(sid),
+                    "busy": reg.busy(sid),
                     "workspace_id": (
                         "__agent_dispatch__" if m["owner_agent_id"]
                         else m["workspace_id"] or ""
                     ),
                     "dispatch_id": m["dispatch_id"],
-                    "pending_interaction": _registry().pending_interaction(sid),
+                    "pending_interaction": reg.pending_interaction(sid),
+                    "origin": origin,
                 }
             )
+        # 同店双视图（2026-11-24）：SDK 会话与 native 同落 ~/.kimi-code，
+        # native 存量不在 bridge_meta——扫 ~/.kimi-code 档案求并集。
+        # 同 ID 去重 meta 优先（信息更全：workspace_id/dispatch/title 覆盖）；
+        # meta 未打标 origin 且已注册 SDK 会话 → bridge（native 列表整店
+        # 端出时同 ID 双出现，靠 origin 供 app 合并）。
+        seen_ids = {i["id"] for i in items}
+        for n in kimi_native_listing.scan():
+            if n["id"] in seen_ids:
+                continue
+            meta = session_meta.get(n["id"])
+            origin = _origin_of(meta, n["id"])
+            if origin == "native" and n["id"] in getattr(reg, "sessions", {}):
+                origin = "bridge"
+            if origin == "native" and not _filter(n["archived"], False):
+                continue
+            items.append({
+                "id": n["id"],
+                "title": n["title"] or "（未命名会话）",
+                "last_prompt": n["last_prompt"],
+                "updated_at": datetime.fromtimestamp(
+                    n["updated_at"] or time.time(), timezone.utc).isoformat(),
+                "busy": reg.busy(n["id"]),
+                "workspace_id": "",
+                "dispatch_id": "",
+                "pending_interaction": reg.pending_interaction(n["id"]),
+                "origin": origin,
+            })
         items.sort(key=lambda x: x["updated_at"], reverse=True)
         return envelope({"items": items[:page_size], "total": len(items)})
     if backend.is_codex():
@@ -330,6 +377,7 @@ async def list_sessions(
                 ),
                 "dispatch_id": session_meta.get(s["id"])["dispatch_id"],
                 "pending_interaction": _registry().pending_interaction(s["id"]),
+                "origin": _origin_of(session_meta.get(s["id"]), s["id"]),
             }
         )
     # bridge 侧新建但尚无 jsonl 的会话（M2 才有内容）；按当前查询模式同样过滤 archived/deleted
@@ -355,6 +403,7 @@ async def list_sessions(
                 ),
                 "dispatch_id": m["dispatch_id"],
                 "pending_interaction": _registry().pending_interaction(sid),
+                "origin": _origin_of(m, sid),
             }
         )
     items = items[:page_size]

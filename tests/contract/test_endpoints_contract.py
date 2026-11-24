@@ -192,8 +192,16 @@ def test_sessions_list(client):
     data = _ok(client.get("/api/v1/sessions", headers=AUTH))
     assert set(data.keys()) == {"items", "total"}
     for s in data["items"]:
-        assert set(s.keys()) == {"id", "title", "last_prompt", "updated_at", "busy",
-                                 "workspace_id", "dispatch_id", "pending_interaction"}
+        # codex 后端（本测试环境默认）经 codex_backend.list_sessions 取数，
+        # 不含 origin/dispatch_id；kimi/claude 桥自管分支带 origin
+        expected = {"id", "title", "last_prompt", "updated_at", "busy",
+                    "workspace_id", "pending_interaction"}
+        if "dispatch_id" in s:
+            expected.add("dispatch_id")
+        if "origin" in s:
+            expected.add("origin")
+            assert s["origin"] in ("bridge", "native")
+        assert set(s.keys()) == expected
 
 
 def test_session_lifecycle(client):
