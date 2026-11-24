@@ -44,6 +44,12 @@ def _offpeak_model() -> str:
     weekend = (wd == 4 and h >= 23) or wd in (5, 6) or (wd == 0 and h < 9)
     nightly = h >= 23 or h < 9
     if weekend or nightly:
+        # GLM grant 健康开关：probe 文件存在 = zcode 上游 grant 为空
+        # （与 146 桥 e93746f 同案：grant 空时工人开局即 shim error 白派单）。
+        # 降级 kimi-for-coding（同池实测可用），grant 恢复后删文件即回 GLM。
+        from pathlib import Path
+        if Path.home().joinpath(".cotyk-bridge/glm_grant_broken").exists():
+            return "kimi-for-coding"
         return "zcode-glm-5.3-flash"
     return ""
 
