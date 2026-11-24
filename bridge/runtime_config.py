@@ -23,6 +23,7 @@ EDITABLE_FIELDS = {
     "extra_hosts": [],          # Host 白名单追加域（如本机 tailscale 域名）
     "mdns_discovery": False,    # 联邦 P4：mDNS 局域网发现广播（写后重启生效，默认关）
     "worktree_base_ref": "origin/main",  # worktree 创建基点（防本地分叉；配 "HEAD" 回退旧行为）
+    "kimi_cli_adapter": "sdk",  # kimi 灰度：sdk=官方 SDK（默认）/ acp=旧 ACP 子进程适配
 }
 _SECRET_MARKERS = ("key", "token", "secret", "password")
 

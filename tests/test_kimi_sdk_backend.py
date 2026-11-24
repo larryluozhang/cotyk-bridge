@@ -1,0 +1,454 @@
+"""kimi SDK 适配层单测：mock SDK 句柄覆盖生命周期/审批/历史/steer/cancel。
+
+不依赖 kimi-agent-sdk 真实安装（bridge venv 是 py3.11，SDK 需 py3.12）：
+_SdkHandle 被假句柄替换，_handle_approval 的假 ApprovalRequest 只需
+resolve()/description/sender/action/tool_call_id 形状。灰度分发
+（backend.registry() 选 SDK/ACP）单独用 env 验证。
+
+pytest + anyio（asyncio backend）：python3 -m pytest tests/test_kimi_sdk_backend.py
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import bridge.kimi_sdk_backend as ksb
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+# ---------- 假 SDK 句柄 ----------
+
+class FakeApproval:
+    def __init__(self, description="run shell: ls", sender="shell",
+                 action="execute"):
+        self.id = uuid.uuid4().hex[:12]
+        self.tool_call_id = "tc1"
+        self.sender = sender
+        self.action = action
+        self.description = description
+        self.resolved_with = None
+        self.feedback = ""
+
+    def resolve(self, response, feedback=""):
+        self.resolved_with = response
+        self.feedback = feedback
+
+
+def FakeWireMsg(name: str, **attrs):
+    """以真实类名模拟 SDK WireMessage 分发（_MessageAggregator.feed 按
+    type(msg).__name__ 与 isinstance 分支，故必须造出独立类型）。"""
+
+    def model_dump(self):
+        return {"type": name,
+                **{k: v for k, v in self.__dict__.items()
+                   if not k.startswith("_")}}
+
+    attrs.setdefault("model_dump", model_dump)
+    cls = type(name, (), {"__init__": lambda self, **kw: self.__dict__.update(kw),
+                          **{k: v for k, v in attrs.items()
+                             if not callable(v)}})
+    obj = cls()
+    obj.__dict__.update({k: v for k, v in attrs.items() if callable(v)})
+    # 把方法绑回去
+    for k, v in attrs.items():
+        if callable(v):
+            obj.__dict__[k] = v
+    return obj
+
+
+class TextPartMsg:
+    def __init__(self, text):
+        self._text = text
+
+    def model_dump(self):
+        return {"type": "text", "text": self._text}
+
+
+class ThinkPartMsg:
+    def __init__(self, think):
+        self._think = think
+
+    def model_dump(self):
+        return {"type": "think", "think": self._think}
+
+
+class FakeSoul:
+    def __init__(self):
+        self.steered: list = []
+
+    def steer(self, content):
+        self.steered.append(content)
+
+
+class FakeCli:
+    def __init__(self, with_steer=True):
+        self.soul = FakeSoul() if with_steer else type("S", (), {})()
+
+
+class FakeSdkSession:
+    def __init__(self, with_steer=True):
+        self._cli = FakeCli(with_steer)
+        self.id = "session_" + uuid.uuid4().hex
+        self.cancelled = False
+        self._gone = False
+
+    def prompt(self, content):
+        async def gen():
+            if False:
+                yield
+        return gen()
+
+    def cancel(self):
+        self.cancelled = True
+
+    async def close(self):
+        pass
+
+
+class FakeHandle:
+    """替换 _SdkHandle：记录 ensure/run/steer/cancel，喂入 wire 脚本。"""
+
+    def __init__(self, wire_script=None, with_steer=True):
+        self.session = None
+        self.cfg = None
+        self.with_steer = with_steer
+        self.wire_script = wire_script or []
+        self.ensure_calls: list[tuple] = []
+        self.runs = 0
+        self.closed = False
+
+    async def ensure(self, session_id, cwd, model, permission_mode):
+        self.ensure_calls.append((session_id, cwd, model, permission_mode))
+        if self.session is None or getattr(self.session, "_gone", False):
+            self.session = FakeSdkSession(self.with_steer)
+            self.session.id = session_id
+
+    def run(self, content):
+        self.runs += 1
+        script = list(self.wire_script)
+
+        async def gen():
+            for msg in script:
+                yield msg
+        return gen()
+
+    def steer(self, content):
+        if not self.with_steer:
+            return "sdk steer 不可用"
+        if self.session is None:
+            return "session 未创建"
+        self.session._cli.soul.steer(content)
+        return ""
+
+    def cancel(self):
+        if self.session:
+            self.session.cancel()
+
+    def sdk_id(self):
+        return getattr(self.session, "id", "") or ""
+
+    async def close(self):
+        self.closed = True
+        if self.session is not None:
+            self.session._gone = True   # ensure() 下次重建（对齐 _SdkHandle.close）
+        self.session = None
+
+
+class FakeHub:
+    def __init__(self):
+        self.ops: list[dict] = []
+        self.work: list[tuple] = []
+
+    async def broadcast_ops(self, session_id, ops):
+        self.ops.extend(ops)
+
+    async def work_changed(self, session_id, busy):
+        self.work.append((session_id, busy))
+
+
+def make_session(handle=None, monkeypatch=None, tmp_path=None):
+    sess = ksb.KimiSdkSession.__new__(ksb.KimiSdkSession)   # 跳过 hub 单例
+    sess.session_id = "s1"
+    sess.hub = FakeHub()
+    sess.busy = False
+    sess.last_touch = 0.0
+    sess.queue = []
+    sess.active = None
+    sess.pending_approvals = {}
+    sess.pending_questions = {}
+    sess._lock = asyncio.Lock()
+    sess._handle = handle or FakeHandle()
+    sess._mode = "manual"
+    sess._task = None
+    sess._steer_seq = 0
+    if monkeypatch is not None and tmp_path is not None:
+        monkeypatch.setattr(ksb, "_MSG_DIR", tmp_path / "messages")
+        monkeypatch.setattr(ksb.session_meta, "get",
+                            lambda sid: {"worktree_state": "", "cwd": "/tmp",
+                                         "worktree_path": "", "title": "t",
+                                         "kimi_adapter": "",
+                                         "kimi_capabilities": "",
+                                         "kimi_sdk_session_id": ""})
+        monkeypatch.setattr(ksb.session_meta, "update", lambda sid, **kw: None)
+    return sess
+
+
+async def _drain(sess, timeout=2.0):
+    """等 turn task 收尾（send/steer 里 create_task 的 _turn）。"""
+    if sess._task is None:
+        return
+    await asyncio.wait_for(asyncio.shield(sess._task), timeout)
+    for _ in range(20):                 # 让 task 内最后的 broadcast 落地
+        await asyncio.sleep(0.01)
+        if sess._task is None or sess._task.done():
+            break
+
+
+# ---------- 生命周期 ----------
+
+async def test_send_spawns_and_runs_turn(monkeypatch, tmp_path, anyio_backend):
+    handle = FakeHandle(wire_script=[
+        FakeWireMsg("TurnBegin"),
+        ThinkPartMsg("thinking..."),
+        TextPartMsg("你好"),
+        TextPartMsg("世界"),
+        FakeWireMsg("TurnEnd"),
+    ])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    status = await sess.send([{"type": "text", "text": "hi"}],
+                             model="", plan_mode=False,
+                             permission_mode="manual")
+    assert status == "running"
+    await _drain(sess)
+    assert handle.runs == 1
+    assert sess.busy is False                       # turn 已结束
+    kinds = [op.get("op") for op in sess.hub.ops]
+    assert "turn.upsert" in kinds and "frame.upsert" in kinds
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert states == ["running", "completed"]
+    frames = [op["frame"]["text"] for op in sess.hub.ops
+              if op.get("op") == "frame.upsert"]
+    assert any("你好世界" in f for f in frames)      # text 帧拼接
+    assert any("thinking" in f for f in frames)      # think 帧
+    lines = (tmp_path / "messages" / "s1.jsonl").read_text(encoding="utf-8")
+    recs = [json.loads(l) for l in lines.splitlines()]
+    assert any(r.get("role") == "assistant" and "你好世界" in
+               r["content"][0]["text"] for r in recs)
+
+
+async def test_send_busy_queues(monkeypatch, tmp_path, anyio_backend):
+    handle = FakeHandle()
+    sess = make_session(handle, monkeypatch, tmp_path)
+    sess.busy = True
+    sess.active = {"content": []}
+    status = await sess.send([{"type": "text", "text": "q1"}], "", False,
+                             "manual")
+    assert status == "queued"
+    assert len(sess.queue) == 1 and sess.queue[0]["prompt_id"]
+
+
+async def test_ensure_proc_uses_worktree(monkeypatch, tmp_path, anyio_backend):
+    handle = FakeHandle()
+
+    def fake_get(sid):
+        return {"worktree_state": "ready", "worktree_path": "/wt/dir",
+                "cwd": "/orig", "title": "", "kimi_adapter": "",
+                "kimi_capabilities": "", "kimi_sdk_session_id": ""}
+
+    updates = []
+    monkeypatch.setattr(ksb.session_meta, "get", fake_get)
+    monkeypatch.setattr(ksb.session_meta, "update",
+                        lambda sid, **kw: updates.append((sid, kw)))
+    monkeypatch.setattr(ksb, "_MSG_DIR", tmp_path / "messages")
+    sess = make_session(handle, monkeypatch, tmp_path)
+    monkeypatch.setattr(ksb.session_meta, "get", fake_get)   # 覆盖 make_session 桩
+    monkeypatch.setattr(ksb.session_meta, "update",
+                        lambda sid, **kw: updates.append((sid, kw)))
+    await sess.ensure_proc(model="k3", permission_mode="auto")
+    assert handle.ensure_calls[0][1] == "/wt/dir"    # worktree 优先
+    assert handle.ensure_calls[0][3] == "auto"
+    assert updates and updates[0][1]["kimi_adapter"] == "kimi-agent-sdk"
+    assert "steer=midturn,cancel=event" in updates[0][1]["kimi_capabilities"]
+
+
+# ---------- 审批 ----------
+
+async def test_approval_manual_goes_through_bridge(monkeypatch, tmp_path,
+                                                   anyio_backend):
+    req = FakeApproval(description="execute: rm -rf /")
+    handle = FakeHandle(wire_script=[req, FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    sess._mode = "manual"
+    task = asyncio.ensure_future(sess._turn([{"type": "text", "text": "hi"}]))
+    await asyncio.sleep(0.05)
+    assert len(sess.pending_approvals) == 1
+    entry = next(iter(sess.pending_approvals.values()))
+    assert entry["tool_name"] == "shell"
+    assert "rm -rf" in entry["tool_input_display"]["summary"]
+    assert sess.decide_approval(entry["approval_id"], True) is True
+    await task
+    assert req.resolved_with == "approve_always"
+
+
+async def test_approval_auto_resolves_immediately(monkeypatch, tmp_path,
+                                                  anyio_backend):
+    req = FakeApproval()
+    handle = FakeHandle(wire_script=[req, FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    sess._mode = "auto"
+    await sess._turn([{"type": "text", "text": "hi"}])
+    assert req.resolved_with == "approve_for_session"
+    assert not sess.pending_approvals
+
+
+async def test_approval_reject_sends_feedback(monkeypatch, tmp_path,
+                                              anyio_backend):
+    req = FakeApproval()
+    handle = FakeHandle(wire_script=[req, FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    sess._mode = "manual"
+    task = asyncio.ensure_future(sess._turn([{"type": "text", "text": "hi"}]))
+    await asyncio.sleep(0.05)
+    entry = next(iter(sess.pending_approvals.values()))
+    assert sess.decide_approval(entry["approval_id"], False) is True
+    await task
+    assert req.resolved_with == "reject"
+    assert req.feedback == "用户拒绝"
+
+
+# ---------- cancel ----------
+
+async def test_interrupt_cancels_sdk_session(monkeypatch, tmp_path,
+                                             anyio_backend):
+    handle = FakeHandle()
+    sess = make_session(handle, monkeypatch, tmp_path)
+    sess.busy = True
+    sess.active = {"content": []}
+    sess.queue = [{"prompt_id": "p1", "content": []}]
+    await sess.interrupt()
+    assert sess.busy is False and sess.queue == [] and sess.active is None
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert states == ["cancelled"]
+
+
+# ---------- steer ----------
+
+async def test_steer_midturn_with_sdk_soul(monkeypatch, tmp_path, anyio_backend):
+    handle = FakeHandle(with_steer=True)
+    sess = make_session(handle, monkeypatch, tmp_path)
+    sess.busy = True
+    sess.active = {"content": []}
+    await sess.ensure_proc("", "manual")          # 先建 session 再 steer
+    entry = {"prompt_id": "p1", "content": [{"type": "text", "text": "补充"}],
+             "model": "", "plan_mode": False, "permission_mode": "manual",
+             "steered": False}
+    sess.queue = [entry]
+    steered, msg = await sess.steer(["p1"])
+    assert steered == ["p1"] and msg == ""
+    assert sess.queue == []                    # 已注入，出队
+    assert handle.session._cli.soul.steered    # 真到了 SDK soul
+
+
+async def test_steer_falls_back_to_queue_without_soul(monkeypatch, tmp_path,
+                                                      anyio_backend):
+    handle = FakeHandle(with_steer=False)
+    sess = make_session(handle, monkeypatch, tmp_path)
+    sess.busy = True
+    sess.active = {"content": []}
+    entry = {"prompt_id": "p1", "content": [{"type": "text", "text": "m"}],
+             "steered": False}
+    sess.queue = [entry]
+    steered, msg = await sess.steer(["p1"])
+    assert steered == ["p1"] and msg == ""
+    assert sess.queue[0] is entry and entry["steered"] is True   # 降级排队
+    assert sess.queue.index(entry) == 0
+
+
+async def test_steer_requires_active_turn(monkeypatch, tmp_path, anyio_backend):
+    sess = make_session(FakeHandle(), monkeypatch, tmp_path)
+    steered, msg = await sess.steer(["p1"])
+    assert steered == [] and "no active turn" in msg
+
+
+# ---------- wire 直读历史 ----------
+
+def test_sdk_history_from_wire(monkeypatch, tmp_path):
+    d = tmp_path / "wd_x" / "session_abc123" / "agents" / "main"
+    d.mkdir(parents=True)
+    (d / "wire.jsonl").write_text("\n".join([
+        json.dumps({"type": "user.message",
+                    "message": [{"type": "text", "text": "第一问"}]}),
+        json.dumps({"type": "assistant.message",
+                    "message": [{"type": "think", "think": "想"},
+                                {"type": "text", "text": "第一答"}]}),
+        json.dumps({"type": "event",
+                    "event": {"type": "steer.input",
+                              "user_input": [{"type": "text",
+                                              "text": "补充"}]}}),
+        "{bad json",
+        json.dumps({"type": "event",
+                    "event": {"type": "tool.call", "name": "shell",
+                              "args": {"cmd": "ls"}}}),
+    ]), encoding="utf-8")
+    monkeypatch.setattr(ksb, "_sdk_sessions_root", lambda: tmp_path)
+    items, total = ksb.sdk_history("abc123", page_size=10)
+    assert total == 4
+    roles = [it["role"] for it in items]         # 最新在前
+    assert roles == ["assistant", "user", "assistant", "user"]
+    assert items[-1]["content"][0]["text"] == "第一问"
+    steer_item = next(i for i in items if "补充" in i["content"][0]["text"])
+    assert steer_item["content"][0]["text"].startswith(ksb.STEER_MARK)
+    assert "[工具] shell" in items[0]["content"][0]["text"]
+
+
+async def test_read_messages_rebuilds_bridge_file(monkeypatch, tmp_path,
+                                                  anyio_backend):
+    d = tmp_path / "wd" / "session_s1" / "agents" / "main"
+    d.mkdir(parents=True)
+    (d / "wire.jsonl").write_text(json.dumps(
+        {"type": "user.message", "message": "hi"}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(ksb, "_sdk_sessions_root", lambda: tmp_path)
+    monkeypatch.setattr(ksb.session_meta, "get",
+                        lambda sid: {"worktree_state": "", "cwd": ""})
+    monkeypatch.setattr(ksb.session_meta, "update", lambda sid, **kw: None)
+    monkeypatch.setattr(ksb, "_MSG_DIR", tmp_path / "messages")
+    sess = make_session()
+    items, total = await sess.read_messages(10)
+    assert total == 1 and items[0]["role"] == "user"
+    assert (tmp_path / "messages" / "s1.jsonl").exists()
+
+
+# ---------- 灰度分发 ----------
+
+def test_registry_dispatch_env(monkeypatch):
+    import importlib
+    import bridge.backend as backend
+    from bridge import kimi_backend
+    monkeypatch.setenv("BRIDGE_BACKEND", "kimi")
+    monkeypatch.setenv("KIMI_CLI_ADAPTER", "acp")
+    importlib.reload(backend)
+    assert backend.registry() is kimi_backend.registry
+
+    monkeypatch.setenv("KIMI_CLI_ADAPTER", "sdk")
+    importlib.reload(backend)
+    monkeypatch.setattr(ksb, "SDK_AVAILABLE", True)
+    assert backend.registry() is ksb.registry
+
+    monkeypatch.setattr(ksb, "SDK_AVAILABLE", False)   # SDK 缺失回落 ACP
+    assert backend.registry() is kimi_backend.registry
+    importlib.reload(backend)
+    monkeypatch.delenv("KIMI_CLI_ADAPTER")
+    monkeypatch.delenv("BRIDGE_BACKEND")
