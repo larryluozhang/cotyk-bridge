@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Query
+from fastapi.responses import JSONResponse
 
 from . import backend, jsonl_store, session_meta
 from . import kimi_native_listing
@@ -613,6 +614,22 @@ async def send_prompt(session_id: str, body: dict):
                     continue
     if not content:
         return envelope({"status": "error"}, code=40000, msg="empty content")
+    # kimi-bridge-unify 段二（2026-11-25）：native 会话活跃锁检测。
+    # origin=native 的会话若正被 native kimi 进程（:58627）持有，SDK
+    # Session.resume 会造出与 native 并行的"空壳"上下文（消息落进空壳、
+    # 前文不可见，当日实测复现）。resume 前探活：活跃中 → HTTP 409 +
+    # 中文 msg，明确拒绝，不得建空壳。探针依据见 bridge/kimi_native_lock.py。
+    if backend.is_kimi():
+        from . import kimi_native_lock
+        holder = kimi_native_lock.native_holder(session_id)
+        if holder is not None:
+            return JSONResponse(
+                status_code=409,
+                content=envelope(
+                    {"status": "native_active",
+                     "holder_pid": holder.get("pid", 0)},
+                    code=40913,
+                    msg="会话在 Native 活跃中，请在那边用完"))
     # kimi 无 ai-title 机制：首条 prompt 自动命名（claude 由 jsonl ai-title 提供），
     # 否则桥会话永远"（未命名）"（2026-11-17 店小虾三单事故）
     if backend.is_kimi():
