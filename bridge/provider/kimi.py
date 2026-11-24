@@ -1,4 +1,7 @@
-"""Kimi provider：ACP 协议（kimi acp 子进程）↔ Provider 接口适配。
+"""[DEPRECATED] Kimi provider：ACP 协议（kimi acp 子进程）↔ Provider 接口适配。
+
+DEPRECATED 2026-11-24：随 kimi_backend.py 一并保留为 acp 回退路径，新 provider
+能力以 kimi_sdk_backend.py 为准；删除计划见 docs/kimi-sdk-bridge.md §4。
 
 ACP = Agent Client Protocol（JSON-RPC over stdio）。kimi CLI 原生支持
 `kimi acp`，无需代理层（此前 acpx 路线的 mac-kimi-acp-proxy 四层补丁
