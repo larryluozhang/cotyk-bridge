@@ -193,7 +193,9 @@ def test_sessions_list(client):
     assert set(data.keys()) == {"items", "total"}
     for s in data["items"]:
         assert set(s.keys()) == {"id", "title", "last_prompt", "updated_at", "busy",
-                                 "workspace_id", "dispatch_id", "pending_interaction"}
+                                 "workspace_id", "dispatch_id", "pending_interaction",
+                                 "origin"}
+        assert s["origin"] in ("bridge", "native")
 
 
 def test_session_lifecycle(client):

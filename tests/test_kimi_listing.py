@@ -57,7 +57,7 @@ def _ensure_api_importable():
 
 _ensure_api_importable()
 
-from bridge import api_sessions, backend, session_meta  # noqa: E402
+from bridge import api_sessions, backend, kimi_native_listing, session_meta  # noqa: E402
 
 
 class FakeRegistry:
@@ -78,8 +78,12 @@ class KimiListingTest(unittest.TestCase):
         self._old_dir = session_meta.SESSIONS_META_DIR
         self._old_backend = backend.BACKEND
         self._old_registry = api_sessions._registry
+        self._old_root = kimi_native_listing._root
         session_meta.SESSIONS_META_DIR = Path(self._tmp.name)
         backend.BACKEND = "kimi"
+        # 隔离 native 扫描：不读真实 ~/.kimi-code（避免本机存量会话混入断言）
+        kimi_native_listing._root = lambda: Path(self._tmp.name) / "kimi-code"
+        kimi_native_listing.invalidate()
         self.fake = FakeRegistry()
         api_sessions._registry = lambda: self.fake
         # 四条 meta：普通 / 派工 / 归档 / 软删除；mtime 错开保证 updated_at 排序确定
@@ -102,6 +106,8 @@ class KimiListingTest(unittest.TestCase):
         session_meta.SESSIONS_META_DIR = self._old_dir
         backend.BACKEND = self._old_backend
         api_sessions._registry = self._old_registry
+        kimi_native_listing._root = self._old_root
+        kimi_native_listing.invalidate()
         self._tmp.cleanup()
 
     def list(self, **kw):
