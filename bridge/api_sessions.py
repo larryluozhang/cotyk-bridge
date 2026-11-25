@@ -299,8 +299,20 @@ async def list_sessions(
         # 同 ID 去重 meta 优先（信息更全：workspace_id/dispatch/title 覆盖）；
         # meta 未打标 origin 且已注册 SDK 会话 → bridge（native 列表整店
         # 端出时同 ID 双出现，靠 origin 供 app 合并）。
+        native_by_id = {n["id"]: n for n in kimi_native_listing.scan()}
+        # HOTFIX 2026-11-25：meta 档 updated_at 也会过期——会话被 native
+        # 进程（:58627）续跑时桥看不见，meta._mtime 冻结在注册时刻，
+        # 活跃对话沉底（主控对话实证）。meta 命中 native 档案时取时间较大者。
+        for it in items:
+            n = native_by_id.get(it["id"])
+            if n and n["updated_at"]:
+                from datetime import datetime as _dt
+                cur = _dt.fromisoformat(it["updated_at"]).timestamp()
+                if n["updated_at"] > cur:
+                    it["updated_at"] = _dt.fromtimestamp(
+                        n["updated_at"], timezone.utc).isoformat()
         seen_ids = {i["id"] for i in items}
-        for n in kimi_native_listing.scan():
+        for n in native_by_id.values():
             if n["id"] in seen_ids:
                 continue
             meta = session_meta.get(n["id"])
