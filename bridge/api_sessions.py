@@ -594,15 +594,12 @@ async def get_messages(
         # wire_canonical.read_page 毫秒级且格式即 A 正典版。
         from . import wire_canonical as _wc
         _dir = _wc.find_session_dir(session_id)
-        if _dir is not None and (_dir / "agents" / "main" / "wire.jsonl").is_file():
+        _wire = _dir / "agents" / "main" / "wire.jsonl"
+        if _dir is not None and _wire.is_file():
             try:
-                recs, total = _wc.read_page(_dir, page_size=page_size or 100)
-                # before_id 游标（wire_canonical 返回最新在前）
-                if before_id:
-                    for _i, _m in enumerate(recs):
-                        if str(_m.get("id")) == str(before_id):
-                            recs = recs[_i + 1:]
-                            break
+                _records = _wc.parse_native_wire_cached(_wire)
+                recs, total = _wc.read_page(_records, page_size=page_size or 100,
+                                            before_id=before_id)
                 return envelope({"items": recs, "raw_count": total})
             except Exception:
                 pass  # 回落旧链

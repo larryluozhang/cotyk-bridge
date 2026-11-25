@@ -282,6 +282,27 @@ class _Assembler:
         return deduped
 
 
+# HOTFIX 2026-11-25：解析结果缓存——key=(路径,size,mtime)，wire 只追加，
+# 同 key 直接复用记录表（主控对话 102MB/12s 每次请求全量重解析，app 卡死根因）。
+_PARSE_CACHE: dict = {}
+
+
+def parse_native_wire_cached(path: Path) -> list[dict]:
+    try:
+        st = path.stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return parse_native_wire(path)
+    hit = _PARSE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    recs = parse_native_wire(path)
+    if len(_PARSE_CACHE) > 32:  # 上限防膨胀（多会话轮换）
+        _PARSE_CACHE.clear()
+    _PARSE_CACHE[key] = recs
+    return recs
+
+
 def parse_native_wire(path: Path) -> list[dict]:
     """native wire.jsonl → canonical 记录（旧→新）。坏行跳过，不抛错。"""
     asm = _Assembler()
