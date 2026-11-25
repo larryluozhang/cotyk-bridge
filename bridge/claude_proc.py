@@ -267,6 +267,12 @@ class ClaudeSession:
                         self._awaiting_exec = verdict["awaited"]
                 except Exception:
                     pass
+                # Turn-end 审计钩子：交付声明三对照（声称交付+零提交→自动追投）
+                try:
+                    from . import turn_end_audit
+                    await turn_end_audit.audit_turn_end(self.session_id)
+                except Exception:
+                    pass
                 await self.hub.work_changed(self.session_id, False)
 
     def queue_state(self) -> dict:
