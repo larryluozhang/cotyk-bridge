@@ -321,18 +321,17 @@ _RECORDS_TRIM = _RECORDS_MAX // 4  # 超限丢弃最旧 1/4
 _FINGERPRINT_LEN = 64
 
 
-def _fingerprint(path: Path) -> tuple[int, bytes]:
-    """(文件尺寸, 头 64 字节) 指纹：防同路径覆写/轮转后追加被误判为增量续扫。
+def _fingerprint(path: Path) -> bytes:
+    """文件头 64 字节指纹：防同路径覆写/轮转后追加被误判为增量续扫。
 
-    单看头 64 字节不够——覆写内容与原文前 64 字节恰好相同时无法区分，
-    混入尺寸兜底（尺寸不同的覆写必被捕获）。
+    仅在"尺寸未变"时比对——追加会使头指纹之后的内容偏移变化，但头 64
+    字节本身不变，故追加场景指纹稳定；同尺寸覆写（头变化）才被捕获。
     """
     try:
         with open(path, "rb") as f:
-            head = f.read(_FINGERPRINT_LEN)
-            return (f.seek(0, 2), head)
+            return f.read(_FINGERPRINT_LEN)
     except OSError:
-        return (-1, b"")
+        return b""
 
 
 _READ_CHUNK = 4 << 20  # 续扫/冷扫分块读大小
@@ -346,21 +345,24 @@ def _iter_lines_from(fd: int, offset: int):
     只扫新增字节。末尾无换行的残余半行不产出，由调用方记 offset 下轮重读。
     """
     buf = b""
+    buf_start = offset  # buf[0] 在文件中的绝对偏移
     pos = offset
     while True:
         chunk = os.pread(fd, _READ_CHUNK, pos)
         if not chunk:
             break
         buf += chunk
+        pos += len(chunk)
         start = 0
         while True:
             nl = buf.find(b"\n", start)
             if nl < 0:
                 break
-            pos += nl + 1 - start
-            yield buf[start:nl + 1], pos
+            end = buf_start + nl + 1  # 行结束（\n 之后）的绝对偏移
+            yield buf[start:nl + 1], end
             start = nl + 1
         buf = buf[start:]
+        buf_start += start
 
 
 def _feed_stream(asm: _Assembler, fd: int, offset: int,
@@ -430,12 +432,16 @@ def parse_native_wire_cached(path: Path) -> list[dict]:
             if st.st_size < entry["size"]:
                 # 截断/轮转 → 丢弃缓存全量重扫
                 _PARSE_CACHE.pop(key, None)
-            elif _fingerprint(path) != entry["fp"]:
-                # 头 64 字节变化（覆写写穿/同尺寸改写）→ 丢弃全量重扫
-                _PARSE_CACHE.pop(key, None)
             elif st.st_size == entry["size"]:
-                return entry["records"]  # 未变：零 I/O 直接命中
+                if _fingerprint(path) == entry["fp"]:
+                    return entry["records"]  # 未变：零 I/O 直接命中
+                # 同尺寸覆写（头 64 字节变化）→ 丢弃全量重扫
+                _PARSE_CACHE.pop(key, None)
+            elif _fingerprint(path) != entry["fp"]:
+                # size 变大但头指纹变了：先 append 撑大再整体覆写 → 全量重扫
+                _PARSE_CACHE.pop(key, None)
             else:
+                # size 变大且头指纹不变：追加场景，只从 offset 续扫新增行
                 asm: _Assembler = entry["asm"]
                 out_len = len(asm.out)
                 fd = os.open(path, os.O_RDONLY)

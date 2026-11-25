@@ -392,36 +392,45 @@ def test_cache_hit_unchanged_size_returns_same_object(tmp_path):
 
 def test_truncation_and_rewrite_invalidate(tmp_path):
     """size 变小（截断）→ 全量重扫；同尺寸覆写头指纹不同 → 全量重扫。"""
+    # --- 场景 1：截断重写为更短文件 ---
     p = _wire(tmp_path, [
         _msg_appended("user", [{"type": "text", "text": "旧内容"}],
                       meta={"promptId": "old", "source": "input"}),
     ])
     assert [r["id"] for r in wc.parse_native_wire_cached(p)] == ["old"]
-    # 截断重写为更短文件
     p.write_text(json.dumps(
         _msg_appended("user", [{"type": "text", "text": "新"}],
                       meta={"promptId": "n", "source": "input"}),
         ensure_ascii=False) + "\n", encoding="utf-8")
-    r = wc.parse_native_wire_cached(p)
-    assert [x["id"] for x in r] == ["n"]
-    # 同尺寸覆写（头 64 字节内容不同）：指纹兜底
-    orig_len = p.stat().st_size
-    head = json.dumps(_msg_appended(
-        "user", [{"type": "text", "text": "覆"}],
-        meta={"promptId": "rewrite", "source": "input"}), ensure_ascii=False)
-    hb = head.encode("utf-8")
-    if len(hb) + 1 > orig_len:  # 覆写内容更长时先补齐到可容尺寸
-        pad = b" " * (len(hb) + 1 - orig_len)
-        with open(p, "ab") as f:
-            f.write(pad)
-        orig_len = p.stat().st_size
-    pad = b" " * (orig_len - len(hb) - 1)
-    with open(p, "wb") as f:
-        f.write(hb + pad + b"\n")
-    assert p.stat().st_size == orig_len  # 尺寸不变、头部已换
-    r2 = wc.parse_native_wire_cached(p)
-    assert [x["id"] for x in r2] == ["rewrite"]
+    assert [x["id"] for x in wc.parse_native_wire_cached(p)] == ["n"]
 
+    # --- 场景 2：同尺寸覆写（头 64 字节不同）---
+    # 先让缓存记录当前文件（尺寸 S）
+    p2 = tmp_path / "wire2.jsonl"
+    line_a = json.dumps(
+        _msg_appended("user", [{"type": "text", "text": "原始"}],
+                      meta={"promptId": "orig", "source": "input"}),
+        ensure_ascii=False) + "\n"
+    p2.write_text(line_a, encoding="utf-8")
+    size_s = p2.stat().st_size
+    assert [x["id"] for x in wc.parse_native_wire_cached(p2)] == ["orig"]
+    # 构造同尺寸、但头 64 字节不同的内容（metadata 行开头）
+    head = json.dumps({"type": "metadata", "x": "覆写"}, ensure_ascii=False) + "\n"
+    body = json.dumps(
+        _msg_appended("user", [{"type": "text", "text": "新内容"}],
+                      meta={"promptId": "rewrite", "source": "input"}),
+        ensure_ascii=False) + "\n"
+    content = (head + body).encode("utf-8")
+    if len(content) > size_s:
+        # 新内容更长：先 append 撑大文件到 len(content)，再整体覆写
+        with open(p2, "ab") as f:
+            f.write(b" " * (len(content) - size_s))
+        size_s = len(content)
+    content += b" " * (size_s - len(content))  # 补齐到同尺寸
+    with open(p2, "wb") as f:
+        f.write(content)
+    assert p2.stat().st_size == size_s  # 尺寸与缓存记录一致
+    assert [x["id"] for x in wc.parse_native_wire_cached(p2)] == ["rewrite"]
 
 def test_records_guard_trim(tmp_path, monkeypatch, caplog):
     """内存护栏：records 超限丢最旧 1/4 并记 warn，剩余仍可读。"""
