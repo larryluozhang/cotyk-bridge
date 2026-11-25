@@ -1,0 +1,383 @@
+"""canonical wire 解析器：native kimi CLI wire.jsonl → 桥消息记录（唯一格式出口）。
+
+背景（2026-11-25 owner 拍板 A 正典版）：kimi 桥归一后全端走 9102 读消息，
+SDK 方言粗提取（kimi_sdk_backend._wire_line_to_msg）把 system-reminder/工具
+原始 JSON 全漏进显示流（Mac 端"乱七八糟"实证）。native kimi CLI 方言的成熟
+解析语义在桌面端 WireHistory.kt（/Users/cherrot/kimi-desktop/.../WireHistory.kt，
+安卓同款语义各自实现）。本模块把 WireHistory 的解析语义逐条移植为纯函数，
+桥出 canonical 消息 API，现端+未来 iOS/Win 都吃这一个，消灭"每端一个解析器"。
+
+输入：native wire.jsonl 的权威消息流（context.append_message 的 user 消息 +
+context.append_loop_event 的 content.part/tool.call/tool.result 内容块 +
+agent.message.appended 完整对话流），三源归一去重。
+过滤：system-reminder/内部元数据/工具原始 JSON 不进显示流。
+组装：assistant turn 的 think/text/tool 块按 WireHistory 折叠（工具调用压缩
+为单行摘要、结果回填卡片）；swarm 子代理 wire 只读 agents/main 主线
+（FIX-SUBAGENT-MIX 同款归组：子代理 wire 按时间归并会混入对话视图致混排）。
+分页语义与现 /messages 对齐（最新在前，before_id 游标）。
+
+SDK 方言行（user.message/assistant.message/event）继续兼容：native 会话走
+本模块；纯 SDK 方言的 wire 经 looks_native 判定为 False，仍走旧提取器。
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# 搜索根：测试 monkeypatch 此变量指向临时目录（对齐 kimi_messages 约定）
+SESSIONS_ROOT = Path.home() / ".kimi-code" / "sessions"
+
+_TZ8 = timezone(timedelta(hours=8))  # 展示时间统一北京时间
+TOOL_SUMMARY_MAX = 400  # 工具结果回填截断（WireHistory.TOOL_SUMMARY_MAX 同款）
+
+# system-reminder 注入文本特征：context.append_message 的 user 行实测 594 条
+# 以此前缀开头（swarm 模式说明/日期变更等内部指令）——桌面端 WireHistory 不收
+# 这些行进显示流，桥侧同样过滤。判定锚定文本起始（trim 后）：用户正文引用
+# 该字样（如讨论本功能）不算注入，不误伤。
+_REMINDER_MARK = "<system-reminder>"
+
+
+def _is_reminder_injection(text: str) -> bool:
+    return text.lstrip().startswith(_REMINDER_MARK)
+
+# looks_native 采样上限：扫前 N 个非空行即判定方言
+_SNIFF_LINES = 400
+
+
+def _iso(ms: object) -> str:
+    """wire 行 time 为 epoch 毫秒；异常时返空串（调用方按序兜底）。"""
+    try:
+        return datetime.fromtimestamp(float(ms) / 1000, _TZ8).isoformat()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+
+
+def _record(rid: str, role: str, blocks: list[dict], time_ms: object,
+            **extra) -> dict:
+    rec = {"id": rid, "role": role, "content": blocks,
+           "created_at": _iso(time_ms)}
+    rec.update(extra)
+    return rec
+
+
+def _text_block(text: str) -> dict:
+    return {"type": "text", "text": text}
+
+
+def _texts_of(content: object) -> str:
+    """content 块数组 → 文本（WireHistory.textBlocks 同款：text 块 \\n 拼接）。"""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for b in content:
+        if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
+            parts.append(str(b["text"]))
+    return "\n".join(parts)
+
+
+def _truncate(text: str, limit: int = TOOL_SUMMARY_MAX) -> str:
+    return text[:limit]
+
+
+def _tool_args_summary(call: dict) -> str:
+    """toolCalls 项 → 参数摘要（WireHistory.toolSummary：arguments 原文截断）。"""
+    args = call.get("arguments")
+    if args is None:
+        args = call.get("args")
+    if args is None:
+        return ""
+    if isinstance(args, str):
+        return _truncate(args)
+    try:
+        return _truncate(json.dumps(args, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return _truncate(str(args))
+
+
+class _Assembler:
+    """单文件 wire 行 → canonical 记录序列（WireHistory.SessionReader 移植）。
+
+    状态：out 记录列表 + pending_card_ids（挂起工具卡队列，tool 结果按序回填）。
+    """
+
+    def __init__(self) -> None:
+        self.out: list[dict] = []
+        self.pending_card_ids: list[str] = []
+        self._seen_ids: set[str] = set()
+
+    # ---------- 行分派 ----------
+    def feed_line(self, lineno: int, d: dict) -> None:
+        t = d.get("type", "")
+        if t == "context.append_loop_event":
+            self._feed_loop_event(lineno, d)
+        elif t == "context.append_message":
+            self._feed_append_message(lineno, d)
+        elif t == "agent.message.appended":
+            self._feed_appended(lineno, d)
+        # 其余（usage/interaction/metadata…）全部忽略（WireHistory 同款）
+
+    # ---------- context.append_message：部分 user 消息（含注入标记） ----------
+    def _feed_append_message(self, lineno: int, d: dict) -> None:
+        m = d.get("message") or {}
+        if isinstance(m.get("message"), dict):  # 双层包裹兼容（WireHistory 同款）
+            m = m["message"]
+        if m.get("role") != "user":
+            return  # assistant 不经此类型落盘（走 agent.message.appended）
+        text = _texts_of(m.get("content"))
+        if not text:
+            return
+        if _is_reminder_injection(text):
+            return  # system-reminder 注入不进显示流（owner 验收红线）
+        origin = m.get("origin") or {}
+        self.out.append(_record(
+            str(m.get("id") or f"w{lineno}"), "user", [_text_block(text)],
+            d.get("time"),
+            muted=origin.get("kind") == "injection"))  # 注入弱化显示（同款）
+
+    # ---------- agent.message.appended：完整对话流 ----------
+    def _feed_appended(self, lineno: int, d: dict) -> None:
+        wrap = d.get("message") or {}
+        m = wrap.get("message") if isinstance(wrap.get("message"), dict) else wrap
+        meta = wrap.get("meta") or {}
+        role = m.get("role", "")
+        time_ms = d.get("time")
+        if role == "user":
+            text = _texts_of(m.get("content"))
+            if not text:
+                return
+            self.out.append(_record(
+                str(meta.get("promptId") or f"w{lineno}"), "user",
+                [_text_block(text)], time_ms,
+                # notify/injection 来源（调度器注入、通知触发）弱化显示（同款）
+                muted=meta.get("source") not in ("input", "user", "")))
+        elif role == "assistant":
+            content = m.get("content") or []
+            think_parts, text_parts = [], []
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "think" and b.get("think"):
+                    think_parts.append(str(b["think"]))
+                elif b.get("type") == "text" and b.get("text"):
+                    text_parts.append(str(b["text"]))
+            if think_parts:
+                self.out.append(_record(f"w{lineno}t", "thinking",
+                                        [_text_block("".join(think_parts))],
+                                        time_ms))
+            if text_parts:
+                self.out.append(_record(f"w{lineno}", "assistant",
+                                        [_text_block("".join(text_parts))],
+                                        time_ms))
+            for i, c in enumerate(m.get("toolCalls") or []):
+                if not isinstance(c, dict):
+                    continue
+                call_id = str(c.get("id") or f"w{lineno}#c{i}")
+                if call_id in self.pending_card_ids:
+                    continue  # 同一调用双落盘（loop 事件先到），去重（同款）
+                self.out.append(_record(
+                    call_id, "tool", [_text_block(_tool_args_summary(c))],
+                    time_ms,
+                    tool_name=str(c.get("name") or "tool"), tool_done=False))
+                self.pending_card_ids.append(call_id)
+        elif role == "tool":
+            result = _texts_of(m.get("content"))
+            call_id = self.pending_card_ids.pop(0) if self.pending_card_ids else ""
+            if call_id:
+                idx = self._find(call_id)
+                if idx >= 0:
+                    blocks = ([_text_block(_truncate(result))]
+                              if result else self.out[idx]["content"])
+                    self.out[idx] = {**self.out[idx], "content": blocks,
+                                     "tool_done": True}
+            elif result:
+                # 页头孤儿工具结果（配对 assistant 在上一页）→ 弱化工具卡（同款）
+                self.out.append(_record(f"w{lineno}", "tool",
+                                        [_text_block(_truncate(result))],
+                                        time_ms, tool_name="tool",
+                                        tool_done=True, muted=True))
+
+    # ---------- context.append_loop_event：内容块事件流 ----------
+    def _feed_loop_event(self, lineno: int, d: dict) -> None:
+        ev = d.get("event") or {}
+        et = ev.get("type", "")
+        time_ms = d.get("time")
+        if et == "content.part":
+            part = ev.get("part") or {}
+            uuid = str(ev.get("uuid") or f"w{lineno}")
+            if part.get("type") == "text":
+                t = str(part.get("text") or "")
+                if t.strip():
+                    self.out.append(_record(uuid, "assistant",
+                                            [_text_block(t)], time_ms))
+            elif part.get("type") == "think":
+                t = str(part.get("think") or "")
+                if t.strip():
+                    self.out.append(_record(f"{uuid}t", "thinking",
+                                            [_text_block(t)], time_ms))
+        elif et == "tool.call":
+            call_id = str(ev.get("toolCallId") or f"w{lineno}#c{len(self.out)}")
+            if call_id in self.pending_card_ids:
+                return  # 同一调用双落盘（toolCalls + loop 事件），去重（同款）
+            args = ev.get("args")
+            desc = ""
+            if isinstance(args, dict):
+                desc = str(args.get("description") or "")
+            self.out.append(_record(
+                call_id, "tool", [_text_block(_truncate(desc))], time_ms,
+                tool_name=str(ev.get("name") or "tool"), tool_done=False))
+            self.pending_card_ids.append(call_id)
+        elif et == "tool.result":
+            call_id = str(ev.get("toolCallId") or "")
+            result = ev.get("result")
+            if not isinstance(result, str):
+                try:
+                    result = json.dumps(result, ensure_ascii=False)
+                except (TypeError, ValueError):
+                    result = str(result or "")
+            idx = self._find(call_id)
+            if idx >= 0:
+                blocks = ([_text_block(_truncate(result))]
+                          if result else self.out[idx]["content"])
+                self.out[idx] = {**self.out[idx], "content": blocks,
+                                 "tool_done": True}
+            elif call_id in self.pending_card_ids:
+                # 卡片在本页之前：弱孤儿卡（同款）
+                self.pending_card_ids.remove(call_id)
+                self.out.append(_record(f"w{lineno}", "tool",
+                                        [_text_block(_truncate(result))],
+                                        time_ms, tool_name="tool",
+                                        tool_done=True, muted=True))
+
+    def _find(self, rid: str) -> int:
+        for i in range(len(self.out) - 1, -1, -1):
+            if self.out[i]["id"] == rid:
+                return i
+        return -1
+
+    # ---------- 收尾 ----------
+    def finish(self) -> list[dict]:
+        # 文件尾仍挂起（会话中断在工具调用上）→ 以参数摘要收尾，不再等结果（同款）
+        for call_id in self.pending_card_ids:
+            idx = self._find(call_id)
+            if idx >= 0:
+                self.out[idx] = {**self.out[idx], "tool_done": True}
+        self.pending_card_ids.clear()
+        # 去重（WireHistory.readRange 同款）：按 id（append_message 与 appended
+        # 双份落盘）+ 按 (role,text) 近邻（跨文件/跨 id 体系同文双份兜底）
+        deduped: list[dict] = []
+        seen_ids: set[str] = set()
+        for m in self.out:
+            dup_by_id = m["id"] in seen_ids
+            seen_ids.add(m["id"])
+            dup_by_text = (
+                m["role"] in ("user", "assistant")
+                and deduped
+                and deduped[-1]["role"] == m["role"]
+                and deduped[-1]["content"] == m["content"])
+            if not (dup_by_id or dup_by_text):
+                deduped.append(m)
+        return deduped
+
+
+def parse_native_wire(path: Path) -> list[dict]:
+    """native wire.jsonl → canonical 记录（旧→新）。坏行跳过，不抛错。"""
+    asm = _Assembler()
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for lineno, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(d, dict):
+                    asm.feed_line(lineno, d)
+    except OSError:
+        return []
+    return asm.finish()
+
+
+def looks_native(path: Path, sniff: int = _SNIFF_LINES) -> bool:
+    """方言判定：前 sniff 个非空行内出现 native 三类型之一即 native wire。
+
+    native kimi CLI 会话的 wire 以 context.append_message /
+    context.append_loop_event / agent.message.appended 为权威流；SDK 方言
+    wire 只有 user.message/assistant.message/event 行。判定失败（文件不可读/
+    全坏行）按 False 回落旧提取器，行为与历史一致。
+    """
+    native_types = ("context.append_message", "context.append_loop_event",
+                    "agent.message.appended")
+    seen = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                seen += 1
+                if seen > sniff:
+                    break
+                if any(f'"type": "{t}"' in line or f'"type":"{t}"' in line
+                       for t in native_types):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def find_session_dir(session_id: str) -> Path | None:
+    """按会话 id 定位 ~/.kimi-code 会话目录（session_<id> 或 ses_<id>）。"""
+    sid = session_id.removeprefix("session_")
+    wants = {sid, f"session_{sid}", f"ses_{sid}"}
+    try:
+        wd_dirs = [d for d in SESSIONS_ROOT.iterdir() if d.is_dir()]
+    except OSError:
+        return None
+    for wd in wd_dirs:
+        try:
+            for sd in wd.iterdir():
+                if sd.is_dir() and sd.name in wants:
+                    return sd
+        except OSError:
+            continue
+    return None
+
+
+def locate_main_wire(session_id: str) -> Path | None:
+    """定位主线 wire：agents/main/wire.jsonl 优先（FIX-SUBAGENT-MIX 同款——
+    子代理 wire 按时间归并会混入对话视图致混排，无 main 才回退全部按名排序首项）。"""
+    sd = find_session_dir(session_id)
+    if sd is None:
+        return None
+    agents = sd / "agents"
+    main_wire = agents / "main" / "wire.jsonl"
+    if main_wire.is_file():
+        return main_wire
+    try:
+        wires = sorted(
+            (w for w in agents.iterdir()
+             if w.is_dir() and (w / "wire.jsonl").is_file()),
+            key=lambda w: w.name)
+    except OSError:
+        return None
+    return (wires[0] / "wire.jsonl") if wires else None
+
+
+def read_page(records: list[dict], page_size: int = 100,
+              before_id: str | None = None) -> tuple[list[dict], int]:
+    """分页：返回 (最新在前的一页, 原始条数)，语义对齐 jsonl_store.read_messages。
+
+    before_id 为记录 id：取它之前（更旧）的一页；缺省取最新一页。
+    """
+    items = records[::-1]
+    if before_id:
+        for i, m in enumerate(items):
+            if m.get("id") == str(before_id):
+                items = items[i + 1:]
+                break
+    return items[:page_size], len(records)

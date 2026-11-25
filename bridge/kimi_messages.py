@@ -8,12 +8,21 @@ context.append_loop_event(tool.call 等) / usage.record 等。
 本模块只读翻译：提取可见消息序列（user/assistant），工具调用与结果折叠为
 单行摘要；分页语义与 jsonl_store.read_messages 一致（最新在前 + 原始条数）。
 单行坏 JSON 跳过，不抛错。
+
+canonical 归一（2026-11-25 A 正典版）：native 方言 wire 统一走
+bridge/wire_canonical（WireHistory.kt 语义移植，桥侧唯一 canonical
+格式出口）；本模块只服务 SDK 方言行（SDK 桥会话 wire 的兼容路径）。
 """
 from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+try:
+    from . import wire_canonical as _wire_canonical
+except ImportError:  # 裸模块导入（tests/test_kimi_messages.py sys.path 直插 bridge/）
+    import wire_canonical as _wire_canonical
 
 # 搜索根：测试 monkeypatch 此变量指向临时目录
 SESSIONS_ROOT = Path.home() / ".kimi-code" / "sessions"
@@ -225,4 +234,8 @@ def read_messages(session_id: str, page_size: int = 100,
     path = find_wire(ws_id, session_id)
     if path is None:
         return [], 0
+    if _wire_canonical.looks_native(path):
+        # native 方言：canonical 解析（WireHistory 语义），记录结构不变
+        return _wire_canonical.read_page(
+            _wire_canonical.parse_native_wire(path), page_size, before_id)
     return read_page(parse_wire(path), page_size, before_id)
