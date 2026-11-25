@@ -207,6 +207,13 @@ class CodexSession:
         async with self._lock:
             self.active = None
             self.active_turn_id = None
+            # Turn-end 审计钩子（发队列前）：交付声明三对照——声称交付+零提交
+            # 时追投消息入队，由下面的 queue.pop 在同会话内立即续发，不新建会话
+            try:
+                from . import turn_end_audit
+                await turn_end_audit.audit_turn_end(self.thread_id)
+            except Exception:
+                pass
             if self.queue:
                 nxt = self.queue.pop(0)
                 await self._start_turn(nxt["content"], nxt.get("model", ""),
