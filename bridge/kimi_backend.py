@@ -53,6 +53,14 @@ class KimiSession:
                "created_at": datetime.now(timezone.utc).isoformat()}
         with self._msg_path().open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        # 活性信号：桥自存 wire（ACP 模式 CLI 不落 wire.jsonl，见
+        # provider/kimi.py FIX-9102C）追加即上报，供账本 session_activity 消费
+        try:
+            from . import wire_activity
+            wire_activity.notify(self.session_id, self._msg_path(),
+                                 turn_hint="running")
+        except Exception:
+            pass
 
     def _record_assistant(self, text: str) -> None:
         try:
