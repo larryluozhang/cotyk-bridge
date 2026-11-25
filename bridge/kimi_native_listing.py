@@ -73,8 +73,16 @@ def scan(ttl: float = _TTL) -> list[dict]:
                 dir_mtime = sd.stat().st_mtime
             except OSError:
                 dir_mtime = 0.0
+            # HOTFIX 2026-11-25：updated_at 取三者最新——state.json 的
+            # updatedAt 字段在活跃会话里会滞后（实测差 24h，正在运行的
+            # 对话沉底找不到）；活跃真相 = max(字段, 目录 mtime, wire mtime)
+            try:
+                wire_mtime = wire_path.stat().st_mtime
+            except OSError:
+                wire_mtime = 0.0
             updated_ms = st.get("updatedAt") or 0
             created_ms = st.get("createdAt") or 0
+            updated_at = max(updated_ms / 1000.0, dir_mtime, wire_mtime)
             out.append({
                 "id": st.get("id") or sd.name,
                 "title": st.get("title") or "",
@@ -82,7 +90,7 @@ def scan(ttl: float = _TTL) -> list[dict]:
                 "archived": bool(st.get("archived")),
                 "last_prompt": (st.get("lastPrompt") or "")[:200],
                 "created_at": created_ms / 1000.0 if created_ms else 0.0,
-                "updated_at": (updated_ms / 1000.0) if updated_ms else dir_mtime,
+                "updated_at": updated_at,
                 "dir_mtime": dir_mtime,
             })
     out.sort(key=lambda x: x["updated_at"], reverse=True)
