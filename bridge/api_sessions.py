@@ -594,7 +594,7 @@ async def get_messages(
         # wire_canonical.read_page 毫秒级且格式即 A 正典版。
         from . import wire_canonical as _wc
         _dir = _wc.find_session_dir(session_id)
-        if _dir is not None and _wc.locate_main_wire(_dir):
+        if _dir is not None and (_dir / "agents" / "main" / "wire.jsonl").is_file():
             try:
                 recs, total = _wc.read_page(_dir, page_size=page_size or 100)
                 # before_id 游标（wire_canonical 返回最新在前）
