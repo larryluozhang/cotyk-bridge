@@ -588,6 +588,24 @@ async def get_messages(
         items, raw = await backend.read_messages(session_id, page_size, before_id)
         return envelope({"items": items, "raw_count": raw})
     if backend.is_kimi():
+        # HOTFIX 2026-11-25：native 档案在 ~/.kimi-code 的会话走 canonical
+        # 快路径——旧链 KimiSdkSession.read_messages→sdk_history 每次全量
+        # 解析 102MB wire（11-14s/请求，事件循环全阻塞，app"经常卡死"实证）。
+        # wire_canonical.read_page 毫秒级且格式即 A 正典版。
+        from . import wire_canonical as _wc
+        _dir = _wc.find_session_dir(session_id)
+        if _dir is not None and _wc.locate_main_wire(_dir):
+            try:
+                recs, total = _wc.read_page(_dir, page_size=page_size or 100)
+                # before_id 游标（wire_canonical 返回最新在前）
+                if before_id:
+                    for _i, _m in enumerate(recs):
+                        if str(_m.get("id")) == str(before_id):
+                            recs = recs[_i + 1:]
+                            break
+                return envelope({"items": recs, "raw_count": total})
+            except Exception:
+                pass  # 回落旧链
         # FIX-9102C：ACP 消息档（桥自存，见 KimiSession.read_messages）优先，
         # 老会话无档回落 wire.jsonl 翻译。
         sess = _registry().get(session_id)
