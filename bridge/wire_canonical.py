@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -261,12 +262,22 @@ class _Assembler:
                 return i
         return -1
 
+    # 挂起卡必在表尾附近（工具调用产生后很快有后续行）；有界反查防 O(n²)
+    _FIND_TAIL_WINDOW = 5000
+
+    def _find_tail(self, rid: str) -> int:
+        lo = max(0, len(self.out) - self._FIND_TAIL_WINDOW)
+        for i in range(len(self.out) - 1, lo - 1, -1):
+            if self.out[i]["id"] == rid:
+                return i
+        return self._find(rid)
+
     # ---------- 收尾 ----------
     def finalize(self) -> None:
         """收尾挂起工具卡（不污染 assembler 状态，增量续扫可继续回填）。"""
         # 文件尾仍挂起（会话中断在工具调用上）→ 以参数摘要收尾，不再等结果（同款）
         for call_id in self.pending_card_ids:
-            idx = self._find(call_id)
+            idx = self._find_tail(call_id)
             if idx >= 0:
                 self.out[idx]["tool_done"] = True
 
@@ -310,16 +321,49 @@ _RECORDS_TRIM = _RECORDS_MAX // 4  # 超限丢弃最旧 1/4
 _FINGERPRINT_LEN = 64
 
 
-def _fingerprint(path: Path) -> bytes:
-    """文件头 64 字节指纹：防同路径覆写/轮转后追加被误判为增量续扫。"""
+def _fingerprint(path: Path) -> tuple[int, bytes]:
+    """(文件尺寸, 头 64 字节) 指纹：防同路径覆写/轮转后追加被误判为增量续扫。
+
+    单看头 64 字节不够——覆写内容与原文前 64 字节恰好相同时无法区分，
+    混入尺寸兜底（尺寸不同的覆写必被捕获）。
+    """
     try:
         with open(path, "rb") as f:
-            return f.read(_FINGERPRINT_LEN)
+            head = f.read(_FINGERPRINT_LEN)
+            return (f.seek(0, 2), head)
     except OSError:
-        return b""
+        return (-1, b"")
 
 
-def _feed_stream(asm: _Assembler, f, offset: int,
+_READ_CHUNK = 4 << 20  # 续扫/冷扫分块读大小
+
+
+def _iter_lines_from(fd: int, offset: int):
+    """从 fd 的 offset 起按行产出 (行字节, 行结束偏移)，无缓冲精确定位。
+
+    不用 BufferedReader.seek——大文件上 Python 3.11 的 seek 会触发全缓冲
+    重扫（实测 103MB 增量续扫 2.9s，seek 占 2.1s）。os.pread 按偏移直读，
+    只扫新增字节。末尾无换行的残余半行不产出，由调用方记 offset 下轮重读。
+    """
+    buf = b""
+    pos = offset
+    while True:
+        chunk = os.pread(fd, _READ_CHUNK, pos)
+        if not chunk:
+            break
+        buf += chunk
+        start = 0
+        while True:
+            nl = buf.find(b"\n", start)
+            if nl < 0:
+                break
+            pos += nl + 1 - start
+            yield buf[start:nl + 1], pos
+            start = nl + 1
+        buf = buf[start:]
+
+
+def _feed_stream(asm: _Assembler, fd: int, offset: int,
                  start_lineno: int) -> tuple[int, int]:
     """从 offset 起按行喂 assembler（坏行跳过），返回 (结束偏移, 结束行号)。
 
@@ -327,13 +371,10 @@ def _feed_stream(asm: _Assembler, f, offset: int,
     不计 lineno，offset 停在半行前——下次续扫重读拼接，保证行号 id
     （w<lineno>）与全量解析一致。
     """
-    f.seek(offset)
     lineno = start_lineno
     pos = offset
-    for raw in f:
-        if not raw.endswith(b"\n"):
-            break
-        pos = f.tell()
+    for raw, end in _iter_lines_from(fd, offset):
+        pos = end
         lineno += 1
         try:
             d = json.loads(raw.decode("utf-8", "replace"))
@@ -397,9 +438,12 @@ def parse_native_wire_cached(path: Path) -> list[dict]:
             else:
                 asm: _Assembler = entry["asm"]
                 out_len = len(asm.out)
-                with open(path, "rb") as f:
+                fd = os.open(path, os.O_RDONLY)
+                try:
                     entry["offset"], entry["lineno"] = _feed_stream(
-                        asm, f, entry["offset"], entry["lineno"])
+                        asm, fd, entry["offset"], entry["lineno"])
+                finally:
+                    os.close(fd)
                 if len(asm.out) == out_len and asm.pending_card_ids:
                     # 新行只触发了既有记录的就地 replace（tool.result 回填）
                     # ——records 持旧 dict 引用无法同步，降级全量重扫保正确性
@@ -419,8 +463,11 @@ def parse_native_wire_cached(path: Path) -> list[dict]:
 def _full_parse_entry(path: Path, key: str, st) -> dict:
     """全量冷扫建缓存项：assembler 保持存活供增量续扫复用。"""
     asm = _Assembler()
-    with open(path, "rb") as f:
-        offset, lineno = _feed_stream(asm, f, 0, 0)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        offset, lineno = _feed_stream(asm, fd, 0, 0)
+    finally:
+        os.close(fd)
     entry = {"path": key, "asm": asm, "records": [], "offset": offset,
              "size": st.st_size, "mtime_ns": st.st_mtime_ns,
              "fp": _fingerprint(path), "lineno": lineno,

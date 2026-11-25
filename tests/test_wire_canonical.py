@@ -409,10 +409,15 @@ def test_truncation_and_rewrite_invalidate(tmp_path):
     head = json.dumps(_msg_appended(
         "user", [{"type": "text", "text": "覆"}],
         meta={"promptId": "rewrite", "source": "input"}), ensure_ascii=False)
-    pad = b" " * (orig_len - len(head.encode("utf-8")) - 1)
-    assert len(pad) >= 0
+    hb = head.encode("utf-8")
+    if len(hb) + 1 > orig_len:  # 覆写内容更长时先补齐到可容尺寸
+        pad = b" " * (len(hb) + 1 - orig_len)
+        with open(p, "ab") as f:
+            f.write(pad)
+        orig_len = p.stat().st_size
+    pad = b" " * (orig_len - len(hb) - 1)
     with open(p, "wb") as f:
-        f.write(head.encode("utf-8") + pad + b"\n")
+        f.write(hb + pad + b"\n")
     assert p.stat().st_size == orig_len  # 尺寸不变、头部已换
     r2 = wc.parse_native_wire_cached(p)
     assert [x["id"] for x in r2] == ["rewrite"]
