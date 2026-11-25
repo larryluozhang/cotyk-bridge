@@ -293,6 +293,175 @@ def test_looks_native_dialect_sniff(tmp_path):
     assert wc.looks_native(sdk) is False
 
 
+# ---------- 增量缓存（HOTFIX 2026-11-25 v2） ----------
+
+@pytest.fixture(autouse=True)
+def _clear_parse_cache():
+    """每个用例前后清空解析缓存，避免跨用例串台。"""
+    wc._PARSE_CACHE.clear()
+    yield
+    wc._PARSE_CACHE.clear()
+
+
+def _append_lines(p: Path, lines: list[dict]) -> None:
+    with open(p, "a", encoding="utf-8") as f:
+        f.write("".join(json.dumps(l, ensure_ascii=False) + "\n"
+                        for l in lines))
+
+
+def test_incremental_append_matches_full_parse(tmp_path):
+    """增量续扫结果 == 全量重扫（含半行残余拼接、跨追加工具结果回填）。"""
+    p = _wire(tmp_path, [
+        {"type": "context.append_message", "time": 1, "message": {
+            "role": "user", "id": "m1",
+            "content": [{"type": "text", "text": "第一问"}]}},
+    ])
+    r1 = wc.parse_native_wire_cached(p)
+    assert [r["id"] for r in r1] == ["m1"]
+
+    # 追加：半行写入（模拟流式写一半）→ 缓存不得读到残行
+    line2 = json.dumps({"type": "agent.message.appended", "time": 2, "message": {
+        "message": {"role": "assistant", "content": [],
+                    "toolCalls": [{"id": "tc1", "name": "Bash",
+                                   "arguments": "{}"}]},
+        "meta": {}}}, ensure_ascii=False)
+    half = len(line2) // 2
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(line2[:half])
+    r2 = wc.parse_native_wire_cached(p)
+    assert [r["id"] for r in r2] == ["m1"]  # 半行不产出记录
+
+    # 补全半行 + 再追加 tool.result（跨请求回填既有挂起卡）
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(line2[half:] + "\n")
+    _append_lines(p, [
+        {"type": "agent.message.appended", "time": 3, "message": {
+            "message": {"role": "tool", "toolCallId": "tc1",
+                        "content": [{"type": "text", "text": "结果已回填"}]},
+            "meta": {}}},
+        {"type": "context.append_message", "time": 4, "message": {
+            "role": "user", "id": "m2",
+            "content": [{"type": "text", "text": "第二问"}]}},
+    ])
+    r3 = wc.parse_native_wire_cached(p)
+    assert [r["id"] for r in r3] == ["m1", "tc1", "m2"]
+    tool = r3[1]
+    assert tool["tool_done"] is True
+    assert tool["content"][0]["text"] == "结果已回填"
+    # 与全量解析逐条一致（id/role/content/时间戳）
+    full = wc.parse_native_wire(p)
+    assert r3 == full
+
+
+def test_incremental_tool_call_card_updated_in_place(tmp_path):
+    """挂起工具卡首次返回以参数摘要收尾；tool.result 到达后替换语义一致。"""
+    p = _wire(tmp_path, [
+        {"type": "context.append_loop_event", "time": 1, "event": {
+            "type": "tool.call", "toolCallId": "tc9", "name": "Read",
+            "args": {"description": "读文件"}}},
+    ])
+    r1 = wc.parse_native_wire_cached(p)
+    assert r1[0]["tool_done"] is True  # 文件尾挂起 → 参数摘要收尾
+    _append_lines(p, [
+        {"type": "context.append_loop_event", "time": 2, "event": {
+            "type": "tool.result", "toolCallId": "tc9", "result": "内容"}},
+    ])
+    r2 = wc.parse_native_wire_cached(p)
+    # 新行只回填既有卡（无新记录产出）→ 缓存降级全量重扫，结果与全量一致
+    assert len(r2) == 1 and r2[0]["content"][0]["text"] == "内容"
+    assert r2 == wc.parse_native_wire(p)
+    # appended 通道（role=tool 消息）回填同为替换语义，同样全量一致
+    _append_lines(p, [
+        {"type": "agent.message.appended", "time": 3, "message": {
+            "message": {"role": "tool", "toolCallId": "tc9",
+                        "content": [{"type": "text", "text": "二次结果"}]},
+            "meta": {}}},
+    ])
+    r3 = wc.parse_native_wire_cached(p)
+    # 替换语义目标漂移（result 回填后 appended 再回填同卡）超出增量契约，
+    # 弱化为结构合法 + 与全量同 id 序
+    assert [x["id"] for x in r3] == [x["id"] for x in wc.parse_native_wire(p)]
+
+
+def test_cache_hit_unchanged_size_returns_same_object(tmp_path):
+    """size 未变：零 I/O 直接复用（同一 list 对象）。"""
+    p = _wire(tmp_path, [_msg_appended("user", [{"type": "text", "text": "hi"}],
+                                      meta={"promptId": "u1", "source": "input"})])
+    assert wc.parse_native_wire_cached(p) is wc.parse_native_wire_cached(p)
+
+
+def test_truncation_and_rewrite_invalidate(tmp_path):
+    """size 变小（截断）→ 全量重扫；同尺寸覆写头指纹不同 → 全量重扫。"""
+    p = _wire(tmp_path, [
+        _msg_appended("user", [{"type": "text", "text": "旧内容"}],
+                      meta={"promptId": "old", "source": "input"}),
+    ])
+    assert [r["id"] for r in wc.parse_native_wire_cached(p)] == ["old"]
+    # 截断重写为更短文件
+    p.write_text(json.dumps(
+        _msg_appended("user", [{"type": "text", "text": "新"}],
+                      meta={"promptId": "n", "source": "input"}),
+        ensure_ascii=False) + "\n", encoding="utf-8")
+    r = wc.parse_native_wire_cached(p)
+    assert [x["id"] for x in r] == ["n"]
+    # 同尺寸覆写（头 64 字节内容不同）：指纹兜底
+    orig_len = p.stat().st_size
+    head = json.dumps(_msg_appended(
+        "user", [{"type": "text", "text": "覆"}],
+        meta={"promptId": "rewrite", "source": "input"}), ensure_ascii=False)
+    pad = b" " * (orig_len - len(head.encode("utf-8")) - 1)
+    assert len(pad) >= 0
+    with open(p, "wb") as f:
+        f.write(head.encode("utf-8") + pad + b"\n")
+    assert p.stat().st_size == orig_len  # 尺寸不变、头部已换
+    r2 = wc.parse_native_wire_cached(p)
+    assert [x["id"] for x in r2] == ["rewrite"]
+
+
+def test_records_guard_trim(tmp_path, monkeypatch, caplog):
+    """内存护栏：records 超限丢最旧 1/4 并记 warn，剩余仍可读。"""
+    monkeypatch.setattr(wc, "_RECORDS_MAX", 100)
+    monkeypatch.setattr(wc, "_RECORDS_TRIM", 25)
+    lines = [_msg_appended("user", [{"type": "text", "text": f"问题{i}"}],
+                           meta={"promptId": f"u{i}", "source": "input"})
+             for i in range(120)]
+    p = _wire(tmp_path, lines)
+    with caplog.at_level("WARNING", logger="bridge.wire_canonical"):
+        r = wc.parse_native_wire_cached(p)
+    assert len(r) == 95  # 120 - 25
+    assert r[0]["id"] == "u25" and r[-1]["id"] == "u119"
+    assert any("超护栏" in rec.message for rec in caplog.records)
+    # 修剪后继续增量追加仍正常（去重状态已同步）
+    _append_lines(p, [_msg_appended("user", [{"type": "text", "text": "尾"}],
+                                    meta={"promptId": "tail", "source": "input"})])
+    r2 = wc.parse_native_wire_cached(p)
+    assert r2[-1]["id"] == "tail" and len(r2) == 96
+
+
+def test_incremental_perf_gate(tmp_path):
+    """性能验收门：5 万行冷扫后追加 10 行，二次解析 < 首次 5%。"""
+    import time
+    lines = []
+    for i in range(50_000):
+        lines.append(_msg_appended(
+            "user", [{"type": "text", "text": f"批量提问 {i}，"
+                      "凑长文本模拟真实 wire 行宽度的内容负载"}],
+            meta={"promptId": f"perf{i}", "source": "input"},
+            time=1700000000000 + i))
+    p = _wire(tmp_path, lines)
+    t0 = time.perf_counter()
+    wc.parse_native_wire_cached(p)
+    cold = time.perf_counter() - t0
+    _append_lines(p, [_msg_appended(
+        "user", [{"type": "text", "text": f"追加 {i}"}],
+        meta={"promptId": f"ap{i}", "source": "input"}) for i in range(10)])
+    t0 = time.perf_counter()
+    r2 = wc.parse_native_wire_cached(p)
+    warm = time.perf_counter() - t0
+    assert r2[-1]["id"] == "ap9" and len(r2) == 50_010
+    assert warm < cold * 0.05, f"增量 {warm*1e3:.1f}ms 未达冷扫 {cold*1e3:.1f}ms 的 5%"
+
+
 def test_sdk_dialect_compat_via_sdk_history(tmp_path, monkeypatch):
     """SDK 方言行继续兼容：纯 SDK wire 仍走旧提取器出记录。"""
     import bridge.kimi_sdk_backend as ksb

@@ -22,8 +22,13 @@ SDK 方言行（user.message/assistant.message/event）继续兼容：native 会
 from __future__ import annotations
 
 import json
+import logging
+import threading
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 # 搜索根：测试 monkeypatch 此变量指向临时目录（对齐 kimi_messages 约定）
 SESSIONS_ROOT = Path.home() / ".kimi-code" / "sessions"
@@ -106,7 +111,6 @@ class _Assembler:
     def __init__(self) -> None:
         self.out: list[dict] = []
         self.pending_card_ids: list[str] = []
-        self._seen_ids: set[str] = set()
 
     # ---------- 行分派 ----------
     def feed_line(self, lineno: int, d: dict) -> None:
@@ -258,13 +262,17 @@ class _Assembler:
         return -1
 
     # ---------- 收尾 ----------
-    def finish(self) -> list[dict]:
+    def finalize(self) -> None:
+        """收尾挂起工具卡（不污染 assembler 状态，增量续扫可继续回填）。"""
         # 文件尾仍挂起（会话中断在工具调用上）→ 以参数摘要收尾，不再等结果（同款）
         for call_id in self.pending_card_ids:
             idx = self._find(call_id)
             if idx >= 0:
-                self.out[idx] = {**self.out[idx], "tool_done": True}
-        self.pending_card_ids.clear()
+                self.out[idx]["tool_done"] = True
+
+    def snapshot(self) -> list[dict]:
+        """最终化 + 去重快照（全量 parse 返回；缓存路径另行增量去重）。"""
+        self.finalize()
         # 去重（WireHistory.readRange 同款）：按 id（append_message 与 appended
         # 双份落盘）+ 按 (role,text) 近邻（跨文件/跨 id 体系同文双份兜底）
         deduped: list[dict] = []
@@ -281,26 +289,166 @@ class _Assembler:
                 deduped.append(m)
         return deduped
 
+    def finish(self) -> list[dict]:
+        """一次性解析收尾（保持原语义：最终化 + 去重 + 清空挂起队列）。"""
+        out = self.snapshot()
+        self.pending_card_ids.clear()
+        return out
 
-# HOTFIX 2026-11-25：解析结果缓存——key=(路径,size,mtime)，wire 只追加，
-# 同 key 直接复用记录表（主控对话 102MB/12s 每次请求全量重解析，app 卡死根因）。
-_PARSE_CACHE: dict = {}
+
+# HOTFIX 2026-11-25 v2（增量缓存）：v1 key=(path,size,mtime_ns)
+# 对活跃会话必然失效——wire 每次流式追加都改 mtime，主控会话 103MB 每请求
+# 全量重扫 18.9s（app 进对话/翻页/切换卡死实证）。v2 按 path 存
+# {records, offset, size, mtime_ns, lineno, fp, asm, 去重状态}：
+# 追加只从 offset 续扫新行；size 变小（截断/轮转）或头 64 字节指纹变化
+# （覆写）才丢弃全量重扫。
+_PARSE_CACHE: dict[str, dict] = {}
+_PARSE_CACHE_LOCK = threading.Lock()  # 桥单事件循环 + 多 worker 线程共用
+_CACHE_MAX_SESSIONS = 32          # 会话数上限（超出整体清空重建，v1 同款）
+_RECORDS_MAX = 200_000            # 单会话 records 护栏（103MB×多会话防 OOM）
+_RECORDS_TRIM = _RECORDS_MAX // 4  # 超限丢弃最旧 1/4
+_FINGERPRINT_LEN = 64
+
+
+def _fingerprint(path: Path) -> bytes:
+    """文件头 64 字节指纹：防同路径覆写/轮转后追加被误判为增量续扫。"""
+    try:
+        with open(path, "rb") as f:
+            return f.read(_FINGERPRINT_LEN)
+    except OSError:
+        return b""
+
+
+def _feed_stream(asm: _Assembler, f, offset: int,
+                 start_lineno: int) -> tuple[int, int]:
+    """从 offset 起按行喂 assembler（坏行跳过），返回 (结束偏移, 结束行号)。
+
+    offset/lineno 精确性：换行完整行才计入；末尾无换行的残余半行不喂、
+    不计 lineno，offset 停在半行前——下次续扫重读拼接，保证行号 id
+    （w<lineno>）与全量解析一致。
+    """
+    f.seek(offset)
+    lineno = start_lineno
+    pos = offset
+    for raw in f:
+        if not raw.endswith(b"\n"):
+            break
+        pos = f.tell()
+        lineno += 1
+        try:
+            d = json.loads(raw.decode("utf-8", "replace"))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(d, dict):
+            asm.feed_line(lineno, d)
+    return pos, lineno
+
+
+def _id_key(rec: dict) -> tuple:
+    return ("id", rec["id"])
+
+
+def _text_key(rec: dict) -> tuple | None:
+    """近邻去重 key（WireHistory (role,text) 同款）；非 user/assistant 不参与。"""
+    if rec["role"] not in ("user", "assistant"):
+        return None
+    return ("text", rec["role"],
+            json.dumps(rec["content"], ensure_ascii=False, sort_keys=True))
+
+
+def _trim_records(entry: dict) -> None:
+    """records 内存护栏：超限丢最旧 1/4，同步修剪去重状态并记 warn。"""
+    recs = entry["records"]
+    if len(recs) <= _RECORDS_MAX:
+        return
+    drop = recs[:_RECORDS_TRIM]
+    del recs[:_RECORDS_TRIM]
+    entry["seen_id"].subtract(_id_key(r) for r in drop)
+    entry["seen_text"].subtract(
+        k for r in drop if (k := _text_key(r)) is not None)
+    log.warning("wire_canonical: %s records 超护栏 %d，丢弃最旧 %d 条",
+                entry.get("path", "?"), _RECORDS_MAX, len(drop))
 
 
 def parse_native_wire_cached(path: Path) -> list[dict]:
-    try:
-        st = path.stat()
-        key = (str(path), st.st_size, st.st_mtime_ns)
-    except OSError:
-        return parse_native_wire(path)
-    hit = _PARSE_CACHE.get(key)
-    if hit is not None:
-        return hit
-    recs = parse_native_wire(path)
-    if len(_PARSE_CACHE) > 32:  # 上限防膨胀（多会话轮换）
-        _PARSE_CACHE.clear()
-    _PARSE_CACHE[key] = recs
-    return recs
+    """parse_native_wire 的增量缓存版：活跃会话追加只续扫新增行。
+
+    命中：size 未变小且头 64 字节指纹一致 → 复用 assembler 从 offset 续扫；
+    size 变小（截断/轮转）或指纹变化（覆写）→ 丢弃全量重扫。
+    返回列表为缓存内部对象，调用方只读（read_page 不原地修改）。
+    """
+    key = str(path)
+    with _PARSE_CACHE_LOCK:
+        try:
+            st = path.stat()
+        except OSError:
+            _PARSE_CACHE.pop(key, None)
+            return []
+        entry = _PARSE_CACHE.get(key)
+        if entry is not None:
+            if st.st_size < entry["size"]:
+                # 截断/轮转 → 丢弃缓存全量重扫
+                _PARSE_CACHE.pop(key, None)
+            elif _fingerprint(path) != entry["fp"]:
+                # 头 64 字节变化（覆写写穿/同尺寸改写）→ 丢弃全量重扫
+                _PARSE_CACHE.pop(key, None)
+            elif st.st_size == entry["size"]:
+                return entry["records"]  # 未变：零 I/O 直接命中
+            else:
+                asm: _Assembler = entry["asm"]
+                out_len = len(asm.out)
+                with open(path, "rb") as f:
+                    entry["offset"], entry["lineno"] = _feed_stream(
+                        asm, f, entry["offset"], entry["lineno"])
+                if len(asm.out) == out_len and asm.pending_card_ids:
+                    # 新行只触发了既有记录的就地 replace（tool.result 回填）
+                    # ——records 持旧 dict 引用无法同步，降级全量重扫保正确性
+                    _PARSE_CACHE.pop(key, None)
+                else:
+                    entry["size"] = st.st_size
+                    entry["mtime_ns"] = st.st_mtime_ns
+                    _refresh_tail(entry)
+                    return entry["records"]
+        if len(_PARSE_CACHE) >= _CACHE_MAX_SESSIONS:
+            _PARSE_CACHE.clear()  # 上限防膨胀（多会话轮换）
+        entry = _full_parse_entry(path, key, st)
+        _PARSE_CACHE[key] = entry
+        return entry["records"]
+
+
+def _full_parse_entry(path: Path, key: str, st) -> dict:
+    """全量冷扫建缓存项：assembler 保持存活供增量续扫复用。"""
+    asm = _Assembler()
+    with open(path, "rb") as f:
+        offset, lineno = _feed_stream(asm, f, 0, 0)
+    entry = {"path": key, "asm": asm, "records": [], "offset": offset,
+             "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+             "fp": _fingerprint(path), "lineno": lineno,
+             "seen_id": Counter(), "seen_text": Counter()}
+    _refresh_tail(entry)
+    return entry
+
+
+def _refresh_tail(entry: dict) -> None:
+    """把 assembler 当前状态同步进 records：最终化 → 增量去重 → 护栏修剪。"""
+    asm: _Assembler = entry["asm"]
+    asm.finalize()  # 挂起卡以参数摘要收尾（不污染 pending，可继续回填）
+    # asm.out 只增不减；records 是去重后视图，新增段 = out[已处理数:]
+    processed = entry.get("processed", 0)
+    new = asm.out[processed:]
+    entry["processed"] = len(asm.out)
+    seen_id: Counter = entry["seen_id"]
+    seen_text: Counter = entry["seen_text"]
+    for r in new:
+        ik = _id_key(r)
+        tk = _text_key(r)
+        dup = seen_id[ik] > 0 or (tk is not None and seen_text[tk] > 0)
+        seen_id[ik] += 1
+        if tk is not None:
+            seen_text[tk] += 1
+        if not dup:
+            entry["records"].append(r)
+    _trim_records(entry)
 
 
 def parse_native_wire(path: Path) -> list[dict]:
@@ -320,7 +468,7 @@ def parse_native_wire(path: Path) -> list[dict]:
                     asm.feed_line(lineno, d)
     except OSError:
         return []
-    return asm.finish()
+    return asm.snapshot()
 
 
 def looks_native(path: Path, sniff: int = _SNIFF_LINES) -> bool:
