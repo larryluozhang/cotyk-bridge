@@ -104,6 +104,17 @@ def _wire_line_to_msg(lineno: int, d: dict) -> dict | None:
     """SDK wire 事件行 → bridge messages jsonl 记录（None=不可见事件）。"""
     rec = {"id": str(lineno), "created_at": ""}
     t = d.get("type", "")
+    # HOTFIX 2026-11-25：native kimi CLI 自有 wire 方言（context.append_message
+    # 为权威消息流）——归一化为 user.message/assistant.message 走原解析，
+    # 修 9102 打开 native 活跃会话空内容（Mac app 实证；安卓直读 wire 正常）
+    if t == "context.append_message":
+        msg = d.get("message") or {}
+        role = msg.get("role", "")
+        if role in ("user", "assistant"):
+            # 下游 _text_of/_blocks_from_parts 期望的是 content（字符串/块数组），
+            # 不是整个 message dict——native 方言须剥到 content 层
+            d = {"type": f"{role}.message", "message": msg.get("content")}
+            t = d["type"]
     if t == "user.message":
         text = _text_of(d.get("message"))
         if not text:
