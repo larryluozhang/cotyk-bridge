@@ -112,8 +112,11 @@ class _Assembler:
     def __init__(self) -> None:
         self.out: list[dict] = []
         self.pending_card_ids: list[str] = []
+        # 批内回填原位替换标记：tool.result/role=tool 回填是替换式
+        # （out[idx] = 新 dict），records 持旧 dict 引用无法同步。
+        # 批级复位，增量缓存路径据此降级全量重扫（与全量解析严格等价）
+        self.replaced_inplace = False
 
-    # ---------- 行分派 ----------
     def feed_line(self, lineno: int, d: dict) -> None:
         t = d.get("type", "")
         if t == "context.append_loop_event":
@@ -197,6 +200,7 @@ class _Assembler:
                               if result else self.out[idx]["content"])
                     self.out[idx] = {**self.out[idx], "content": blocks,
                                      "tool_done": True}
+                    self.replaced_inplace = True
             elif result:
                 # 页头孤儿工具结果（配对 assistant 在上一页）→ 弱化工具卡（同款）
                 self.out.append(_record(f"w{lineno}", "tool",
@@ -248,6 +252,7 @@ class _Assembler:
                           if result else self.out[idx]["content"])
                 self.out[idx] = {**self.out[idx], "content": blocks,
                                  "tool_done": True}
+                self.replaced_inplace = True
             elif call_id in self.pending_card_ids:
                 # 卡片在本页之前：弱孤儿卡（同款）
                 self.pending_card_ids.remove(call_id)
