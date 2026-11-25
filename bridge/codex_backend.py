@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import logging
 import time
 from .toml_compat import tomllib  # py<3.11 兼容
@@ -61,6 +62,35 @@ _TURN_APPROVAL_POLICY = {"manual": "on-request", "auto": "never"}
 # CPU 空闲、无事件、无报错，人工补发才唤醒——2026-11-17/18 多起空挂事故）。
 # 启动后 N 秒内该 turn 一个事件都没流过即判定丢失：回收 busy 并自动重发一次。
 TURN_WATCHDOG_S = 45
+
+
+def _find_rollout_path(thread_id: str) -> Path | None:
+    """codex rollout 档路径：~/.codex/sessions/**/rollout-*-<thread_id>.jsonl。
+
+    wire 档由 codex CLI 自写（桥不直写），桥以 app-server 通知为活性信号；
+    找到档则事件携带真实 mtime/size，找不到退化为观测时刻。"""
+    try:
+        from . import wire_activity
+        base = Path(os.environ.get("CODEX_SESSIONS_DIR",
+                                        str(Path.home() / ".codex" / "sessions")))
+        if not base.is_dir():
+            return None
+        hits = sorted(base.glob(f"**/rollout-*{thread_id}*.jsonl"),
+                      key=lambda p: p.stat().st_mtime if p.exists() else 0,
+                      reverse=True)
+        return hits[0] if hits else None
+    except Exception:
+        return None
+
+
+def _notify_activity(thread_id: str, turn_hint: str = "running") -> None:
+    """codex 会话活性事件：节流/降级由 wire_activity 统一处理，绝不抛错。"""
+    try:
+        from . import wire_activity
+        wire_activity.notify(thread_id, _find_rollout_path(thread_id),
+                             turn_hint=turn_hint)
+    except Exception:
+        pass
 
 
 def _context_limit() -> int:
@@ -164,6 +194,9 @@ class CodexSession:
                        "created_at": datetime.now(timezone.utc).isoformat()}
         self.busy = True
         await hub.work_changed(self.thread_id, True)
+        # 活性信号：turn/start 成功即推送一次（session_activity 消费端据此
+        # 判 WAIT_MACHINE；节流见 wire_activity）
+        _notify_activity(self.thread_id, "running")
         # FIX-10：调度看门狗——N 秒内无事件流过即判定 turn 被静默丢弃
         self._turn_epoch += 1
         epoch = self._turn_epoch
@@ -388,6 +421,7 @@ async def _on_notification(method: str, params: dict) -> None:
         return
     sess = registry.get(tid)
     sess._turn_events += 1  # FIX-10 看门狗：turn 存活信号
+    _notify_activity(tid, "running")  # wire 活性事件（节流在 wire_activity）
     # Managed Exec：codex item/commandExecution 生命周期 → worker 裸用 &/nohup
     # 的逃逸在桥侧可见即标记（不强行杀，unmanaged_bg 上报）。
     if method == "item/started":
@@ -415,6 +449,7 @@ async def _on_notification(method: str, params: dict) -> None:
         await hub.work_changed(tid, b)
     sess.translator.busy_changed.clear()
     if turn_done:
+        _notify_activity(tid, "completed")
         await sess._turn_done()
 
 

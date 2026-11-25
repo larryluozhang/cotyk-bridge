@@ -621,12 +621,24 @@ class _MessageAggregator:
         if not ops:
             return
         await self._sess.hub.broadcast_ops(self._sess.session_id, ops)
+        wrote = False
         try:
             with self._sess._msg_path().open("a", encoding="utf-8") as f:
                 for op in ops:
                     if op.get("role"):      # 消息记录行
                         f.write(json.dumps(op, ensure_ascii=False) + "\n")
+                        wrote = True
         except OSError:
+            pass
+        # 活性信号：每帧 wire 事件都上报（节流 5s 在 wire_activity），写档
+        # 成功则以档为 wire 真源携带 mtime/size；CLI 自管 wire 时档缺省。
+        try:
+            from . import wire_activity
+            wire_activity.notify(
+                self._sess.session_id,
+                self._sess._msg_path() if wrote else None,
+                turn_hint="running")
+        except Exception:
             pass
 
     def feed(self, msg) -> list[dict]:
@@ -635,6 +647,12 @@ class _MessageAggregator:
             self._reset()
             return [{"op": "turn.upsert", "turn": {"state": "running"}}]
         if name == "TurnEnd":
+            try:
+                from . import wire_activity
+                wire_activity.notify(self._sess.session_id, None,
+                                     turn_hint="completed")
+            except Exception:
+                pass
             return self._flush()
         if name == "SteerInput":
             text = STEER_MARK + _text_of(getattr(msg, "user_input", ""))
