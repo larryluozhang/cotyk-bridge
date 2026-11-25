@@ -10,6 +10,9 @@ ed4be6b，0.0.6）提供 in-process Session.create/resume + WireMessage 流：
   :abort 端点对 kimi 会话真正生效（对齐 claude 桥）；
 - wire：SDK 会话目录在 ~/.kimi-code/sessions/.../wire.jsonl，会话历史
   直读复用 kimi_messages.parse_wire（ACP 时代已实现的翻译器）。
+- canonical（2026-11-25 A 正典版）：native 方言 wire 统一走
+  bridge/wire_canonical（WireHistory.kt 语义移植），SDK 方言行继续走
+  本模块旧提取器——方言由 wire_canonical.looks_native 嗅探分流。
 
 灰度开关：KIMI_CLI_ADAPTER=acp 时 backend.registry() 回落旧 ACP 适配器
 （bridge/kimi_backend.py），SDK 依赖未安装时自动回落并打日志。
@@ -31,6 +34,7 @@ from pathlib import Path
 
 from . import config as _config
 from . import session_meta
+from . import wire_canonical
 from .ws import hub
 
 try:
@@ -186,7 +190,14 @@ def _sdk_sessions_root() -> Path:
 
 
 def find_sdk_wire(session_id: str, work_dir: str = "") -> Path | None:
-    """按 SDK 会话 id 定位 ~/.kimi-code 下的 wire.jsonl；多候选取 mtime 最新。"""
+    """按 SDK 会话 id 定位 ~/.kimi-code 下的 wire.jsonl；多候选取 mtime 最新。
+
+    canonical 归一（2026-11-25）：主线定位复用 wire_canonical
+    （agents/main 优先的 swarm 归组同款语义 + ses_ 目录兼容）；旧 glob
+    路径保留为兜底（测试 monkeypatch _sdk_sessions_root 的场景）。"""
+    wire = wire_canonical.locate_main_wire(session_id)
+    if wire is not None:
+        return wire
     sid = session_id.removeprefix("session_")
     pats = [f"*/session_{sid}/agents/main/wire.jsonl",
             f"*/session_{session_id}/agents/main/wire.jsonl"]
@@ -201,13 +212,25 @@ def find_sdk_wire(session_id: str, work_dir: str = "") -> Path | None:
     return None
 
 
+def _wire_to_records(path: Path) -> list[dict]:
+    """wire 方言分流（canonical API 唯一出口）：
+
+    native kimi CLI 方言 → wire_canonical.parse_native_wire（WireHistory.kt
+    语义：system-reminder 过滤/工具卡折叠/swarm 主线归组）；
+    SDK 方言 → 本模块旧粗提取（兼容保留，SDK 桥会话 wire 为 SDK 自写格式）。
+    """
+    if wire_canonical.looks_native(path):
+        return wire_canonical.parse_native_wire(path)
+    return _sdk_wire_to_records(path)
+
+
 def sdk_history(session_id: str, page_size: int = 100,
                 before_id: str = "") -> tuple[list[dict], int]:
     """SDK 会话 wire 直读历史：分页语义对齐 jsonl_store（最新在前）。"""
     path = find_sdk_wire(session_id)
     if path is None:
         return [], 0
-    records = _sdk_wire_to_records(path)
+    records = _wire_to_records(path)
     if not records:
         return [], 0
     items = records[::-1]
@@ -349,7 +372,7 @@ class KimiSdkSession:
         path = find_sdk_wire(self.session_id)
         if path is None:
             return [], 0
-        records = _sdk_wire_to_records(path)
+        records = _wire_to_records(path)
         if not records:
             return [], 0
         try:
