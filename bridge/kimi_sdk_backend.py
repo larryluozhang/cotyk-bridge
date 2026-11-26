@@ -282,6 +282,22 @@ class _SdkHandle:
             await self.close()
         self.spawn_pending = True
         try:
+            # native-resume 接线（2026-11-27 owner 直修）：SDK 会话操作前
+            # 就位桥自有 share 目录（sessions 符号链接同店 + 过滤版
+            # config.toml），否则 SDK 读 ~/.kimi/config.toml 校验炸 /
+            # resume 落空壳。kimi_cli.share.get_share_dir 每次调用时读
+            # env，故此处设置（幂等）即对后续 SDK 调用生效。工人交付了
+            # kimi_sdk_config 模块但未接线（死代码实证），此处补上调用点。
+            # 容错：kimi_sdk_config 依赖 tomllib（py3.11+），旧解释器
+            # （如测试环境 py3.9）导入失败时跳过接线——SDK 生产路径本就
+            # 要求 py3.12 venv，不受影响。
+            try:
+                import os as _os
+                from . import kimi_sdk_config as _ksc
+                _os.environ["KIMI_SHARE_DIR"] = str(
+                    _ksc.ensure_sdk_share_dir())
+            except Exception:
+                pass
             yolo = permission_mode in ("auto", "yolo")
             m = (model or "").strip() or None
             resumed = await _sdk.Session.resume(
