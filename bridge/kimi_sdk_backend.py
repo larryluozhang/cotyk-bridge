@@ -280,6 +280,28 @@ class _SdkHandle:
             if self.cfg == cfg:
                 return
             await self.close()
+        # 空壳防御断言（kimi-native-proxy-01，2026-11-27 owner e2e 实证）：
+        # native 会话（native_holder 命中或 ~/.kimi-code 档案存在但桥
+        # meta 未标 bridge_owned）绝不允许走 SDK Session.create/resume——
+        # SDK 布局下 resume 找不到 native 会话会静默建 7 行空壳（零历史）。
+        # 正常路由下 native 会话在 api_sessions 已被代理分流，走到这里
+        # 说明路由失效，必须 loud fail 而非静默空壳。
+        from . import kimi_native_listing, kimi_native_lock
+        if kimi_native_lock.native_holder(session_id) is not None:
+            raise RuntimeError(
+                f"空壳防御：native 会话 {session_id} 正被原生进程持有，"
+                "禁止 SDK resume/create（应走 native 代理转发）")
+        meta = session_meta.get(session_id)
+        if meta.get("origin") != "bridge_owned":
+            archived = any(n["id"] == session_id
+                           for n in kimi_native_listing.scan())
+            if not archived:
+                # 扫描有 TTL 缓存且要求 state+wire 双全；直查目录兜底
+                archived = wire_canonical.find_session_dir(session_id) is not None
+            if archived:
+                raise RuntimeError(
+                    f"空壳防御：native 档案会话 {session_id} 禁止 SDK "
+                    "resume/create（应走 native 代理转发）")
         self.spawn_pending = True
         try:
             # native-resume 接线（2026-11-27 owner 直修）：SDK 会话操作前

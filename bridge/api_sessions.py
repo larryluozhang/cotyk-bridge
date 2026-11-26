@@ -617,6 +617,80 @@ async def get_messages(
     return envelope({"items": items, "raw_count": raw})
 
 
+# ---------- kimi-native-proxy-01：native 会话代理转发 ----------
+
+async def _route_native_prompt(session_id: str, content: list, body: dict):
+    """native 会话 → 代理转发原生服务；bridge/SDK 会话 → None（走原路径）。
+
+    路由判定（满足任一即 native）：
+    1. 活跃锁被 native 进程持有（kimi_native_lock 探针）——原生持有
+       = 原生能续，正因如此才走代理（替代旧 409 拒绝语义）；
+    2. origin=native：bridge_meta 打标 native，或 meta 未打标且
+       （~/.kimi-code 档案扫描命中 或 原生服务确认存在该会话）。
+
+    失败兜底：原生不可达/超时 → HTTP 503；原生 5xx → 同状态透传；
+    原生 4xx → HTTP 502 带原生 msg。任何失败都绝不回落 SDK（回落即
+    空壳，2026-11-27 实证）。
+    """
+    from . import kimi_native_lock, kimi_native_proxy
+    holder = kimi_native_lock.native_holder(session_id)
+    if holder is None:
+        meta = session_meta.get(session_id)
+        if _origin_of(meta, session_id) != "native":
+            return None
+        # meta 未打标的存量会话：SDK 注册表已接管（bridge 会话）则不走代理
+        if (not meta.get("origin")
+                and session_id in getattr(_registry(), "sessions", {})):
+            return None
+        known = (any(n["id"] == session_id
+                     for n in kimi_native_listing.scan())
+                 or kimi_native_proxy.get_session(session_id) is not None)
+        if not known:
+            return None
+    try:
+        _status, parsed = await asyncio.to_thread(
+            kimi_native_proxy.send_prompt,
+            session_id, content,
+            (body.get("model") or "").strip(),
+            body.get("permission_mode") or "manual")
+    except kimi_native_proxy.NativeProxyError as e:
+        log = logging.getLogger("uvicorn")
+        if e.status is None:
+            log.warning("native proxy unreachable for %s: %s",
+                        session_id, e.detail)
+            return JSONResponse(
+                status_code=503,
+                content=envelope(
+                    {"status": "native_unreachable"},
+                    code=50301,
+                    msg="原生 kimi 服务不可达，native 会话暂时无法续聊，"
+                        "请稍后重试（未走 SDK，避免空壳）"))
+        if e.status >= 500:
+            log.warning("native proxy %s for %s: %s",
+                        e.status, session_id, e.detail)
+            return JSONResponse(
+                status_code=e.status,
+                content=envelope(
+                    {"status": "native_error", "native_status": e.status},
+                    code=50201,
+                    msg=f"原生 kimi 服务错误（{e.status}），未走 SDK，避免空壳"))
+        # 原生 4xx（如 40001 参数校验）：透传原生 msg
+        native_msg = getattr(e, "parsed", {}).get("msg") or e.detail
+        return JSONResponse(
+            status_code=502,
+            content=envelope(
+                {"status": "native_rejected", "native_status": e.status},
+                code=50202,
+                msg=f"原生服务拒绝：{native_msg}"))
+    # 原生已受理（status: running/queued）：透传原生响应 data
+    data = parsed.get("data") if isinstance(parsed, dict) else None
+    if isinstance(data, dict):
+        data.setdefault("status", "running")
+        data["via"] = "native_proxy"
+        return envelope(data)
+    return envelope({"status": "running", "via": "native_proxy"})
+
+
 @router.post("/sessions/{session_id}/prompts")
 async def send_prompt(session_id: str, body: dict):
     """发送 prompt。busy 时入队；image 块 file_id → base64 注入。"""
@@ -641,22 +715,18 @@ async def send_prompt(session_id: str, body: dict):
                     continue
     if not content:
         return envelope({"status": "error"}, code=40000, msg="empty content")
-    # kimi-bridge-unify 段二（2026-11-25）：native 会话活跃锁检测。
-    # origin=native 的会话若正被 native kimi 进程（:58627）持有，SDK
-    # Session.resume 会造出与 native 并行的"空壳"上下文（消息落进空壳、
-    # 前文不可见，当日实测复现）。resume 前探活：活跃中 → HTTP 409 +
-    # 中文 msg，明确拒绝，不得建空壳。探针依据见 bridge/kimi_native_lock.py。
+    # kimi-native-proxy-01（2026-11-27 owner e2e 定案）：native 会话续聊
+    # 走代理转发原生服务。格式鸿沟实证：SDK 会话（context.jsonl）与
+    # native 会话（agents/main/wire.jsonl）不同构，Session.resume(native ID)
+    # 静默建 7 行空壳（零历史）。故：
+    # - origin=native（或活跃锁被 native 持有——原生持有=原生能续）→
+    #   代理转发原生服务（:58627 拥有会话与格式，续聊天经地义）；
+    # - 原生服务不可达/超时/5xx → 明确 503/409 报错，绝不回落 SDK 空壳；
+    # - origin=bridge 的 SDK 自建会话维持 SDK resume 现状不变。
     if backend.is_kimi():
-        from . import kimi_native_lock
-        holder = kimi_native_lock.native_holder(session_id)
-        if holder is not None:
-            return JSONResponse(
-                status_code=409,
-                content=envelope(
-                    {"status": "native_active",
-                     "holder_pid": holder.get("pid", 0)},
-                    code=40913,
-                    msg="会话在 Native 活跃中，请在那边用完"))
+        routed = await _route_native_prompt(session_id, content, body)
+        if routed is not None:
+            return routed
     # kimi 无 ai-title 机制：首条 prompt 自动命名（claude 由 jsonl ai-title 提供），
     # 否则桥会话永远"（未命名）"（2026-11-17 店小虾三单事故）
     if backend.is_kimi():
