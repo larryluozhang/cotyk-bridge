@@ -24,6 +24,9 @@ EDITABLE_FIELDS = {
     "mdns_discovery": False,    # 联邦 P4：mDNS 局域网发现广播（写后重启生效，默认关）
     "worktree_base_ref": "origin/main",  # worktree 创建基点（防本地分叉；配 "HEAD" 回退旧行为）
     "kimi_cli_adapter": "sdk",  # kimi 灰度：sdk=官方 SDK（默认）/ acp=旧 ACP 子进程适配
+    # wire 预热：startup 后台线程预扫最近 N 个 native 会话的解析缓存
+    # （2026-11-26：冷启动首载 12s → <1s）。0=关；缺省 50。
+    "wire_warmup_n": 50,
 }
 _SECRET_MARKERS = ("key", "token", "secret", "password")
 
