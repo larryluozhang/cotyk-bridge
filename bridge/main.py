@@ -58,6 +58,10 @@ async def _startup():
     import asyncio
     from . import jsonl_store, worktree
     asyncio.create_task(asyncio.to_thread(jsonl_store.list_sessions))
+    # native wire 解析缓存预热：后台线程按 wire mtime 倒序预扫最近 N 个
+    # 会话（磁盘持久化命中则免冷扫），桥重启后首个 /messages 不再 12s 冷扫
+    from . import wire_warmup
+    wire_warmup.start_background()
     # E1：worktree 三方对账（meta × git × 文件系统），崩溃窗口恢复，报告进日志
     def _recover():
         report = worktree.recover()

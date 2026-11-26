@@ -325,6 +325,23 @@ _RECORDS_MAX = 200_000            # 单会话 records 护栏（103MB×多会话�
 _RECORDS_TRIM = _RECORDS_MAX // 4  # 超限丢弃最旧 1/4
 _FINGERPRINT_LEN = 64
 
+# 观测指标（2026-11-26 预热配套）：hits=缓存直接复用/增量续扫，
+# misses=全量冷扫（含磁盘持久化命中——免去重扫仍属冷启动命中）；
+# persist_hits 单列供预热日志区分"内存冷扫"与"磁盘水合"。
+_METRICS = {"hits": 0, "misses": 0, "persist_hits": 0}
+
+
+def stats() -> dict:
+    """解析缓存观测快照（wire_warmup.stats / healthz 用）。"""
+    with _PARSE_CACHE_LOCK:
+        return {"hits": _METRICS["hits"], "misses": _METRICS["misses"],
+                "persist_hits": _METRICS["persist_hits"],
+                "sessions": len(_PARSE_CACHE)}
+
+
+def _metric(key: str) -> None:
+    _METRICS[key] += 1
+
 
 def _fingerprint(path: Path) -> bytes:
     """文件头 64 字节指纹：防同路径覆写/轮转后追加被误判为增量续扫。
@@ -439,6 +456,7 @@ def parse_native_wire_cached(path: Path) -> list[dict]:
                 _PARSE_CACHE.pop(key, None)
             elif st.st_size == entry["size"]:
                 if _fingerprint(path) == entry["fp"]:
+                    _metric("hits")
                     return entry["records"]  # 未变：零 I/O 直接命中
                 # 同尺寸覆写（头 64 字节变化）→ 丢弃全量重扫
                 _PARSE_CACHE.pop(key, None)
@@ -448,6 +466,7 @@ def parse_native_wire_cached(path: Path) -> list[dict]:
             else:
                 # size 变大且头指纹不变：追加场景，只从 offset 续扫新增行
                 asm: _Assembler = entry["asm"]
+                asm.replaced_inplace = False  # 批级复位（水合/上次残留）
                 out_len = len(asm.out)
                 fd = os.open(path, os.O_RDONLY)
                 try:
@@ -455,20 +474,65 @@ def parse_native_wire_cached(path: Path) -> list[dict]:
                         asm, fd, entry["offset"], entry["lineno"])
                 finally:
                     os.close(fd)
-                if len(asm.out) == out_len and asm.pending_card_ids:
-                    # 新行只触发了既有记录的就地 replace（tool.result 回填）
-                    # ——records 持旧 dict 引用无法同步，降级全量重扫保正确性
+                if asm.replaced_inplace or (
+                        len(asm.out) == out_len and asm.pending_card_ids):
+                    # 新行触发了既有记录的就地 replace（tool.result 回填）
+                    # ——records 持旧 dict 引用无法同步（水合场景连引用都
+                    # 不共享），降级全量重扫保正确性
                     _PARSE_CACHE.pop(key, None)
                 else:
                     entry["size"] = st.st_size
                     entry["mtime_ns"] = st.st_mtime_ns
                     _refresh_tail(entry)
+                    _metric("hits")
                     return entry["records"]
-        if len(_PARSE_CACHE) >= _CACHE_MAX_SESSIONS:
-            _PARSE_CACHE.clear()  # 上限防膨胀（多会话轮换）
-        entry = _full_parse_entry(path, key, st)
+        # 内存未命中 → 先试磁盘持久化水合（桥重启后免 12s 冷扫），
+        # 四元组校验失败才全量重扫
+        entry = _try_hydrate(path, key, st)
+        if entry is None:
+            _metric("misses")
+            if len(_PARSE_CACHE) >= _CACHE_MAX_SESSIONS:
+                _PARSE_CACHE.clear()  # 上限防膨胀（多会话轮换）
+            entry = _full_parse_entry(path, key, st)
+            _maybe_persist(entry)
         _PARSE_CACHE[key] = entry
         return entry["records"]
+
+
+def _try_hydrate(path: Path, key: str, st) -> dict | None:
+    """磁盘持久化命中 → 重建内存缓存项；任何不符返回 None 走冷扫。
+
+    落盘的是 assembler 完整状态（out + pending 挂起卡），水合后走与
+    全量解析相同的 _refresh_tail 去重收尾，records/去重计数/pending
+    与"刚冷扫完同一文件"严格等价——后续活跃会话追加的增量续扫语义
+    （含 tool.result 回填、挂起卡配对）因此与纯内存缓存路径一致。
+    """
+    from . import wire_warmup  # 延迟导入：避免模块级环
+    raw = wire_warmup.try_load_persisted(path, st)
+    if raw is None:
+        return None
+    asm = _Assembler()
+    asm.out = raw["out"]
+    asm.pending_card_ids = list(raw["pending"])
+    entry = {"path": key, "asm": asm, "records": [], "processed": 0,
+             "offset": raw["offset"], "size": st.st_size,
+             "mtime_ns": st.st_mtime_ns, "fp": raw["fp"],
+             "lineno": raw["lineno"],
+             "seen_id": Counter(), "seen_text": Counter()}
+    _refresh_tail(entry)  # finalize + 全量去重（asm.out 即已处理段）
+    _metric("persist_hits")
+    log.info("wire_canonical: %s 磁盘缓存命中（%d 条记录，免冷扫）",
+             key, len(entry["records"]))
+    return entry
+
+
+def _maybe_persist(entry: dict) -> None:
+    """全量冷扫完成后异步落盘（小文件同步也无感；失败不影响主链）。"""
+    from . import wire_warmup  # 延迟导入：避免模块级环
+    try:
+        wire_warmup.save_persisted(entry)
+    except Exception as e:
+        log.warning("wire_canonical: 持久化落盘失败：%s", e)
 
 
 def _full_parse_entry(path: Path, key: str, st) -> dict:
