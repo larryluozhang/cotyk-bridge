@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
+from . import filelock as _fl
 import json
 import os
 import socket
@@ -54,10 +54,10 @@ def _repo_lock(key: str):
     safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in key)[:120]
     f = open(LOCKS_DIR / f"{safe}.lock", "w")
     try:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        _fl.lock_exclusive_fd(f.fileno())
         yield
     finally:
-        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        _fl.unlock_fd(f.fileno())
         f.close()
 
 

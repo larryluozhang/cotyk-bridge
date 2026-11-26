@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-import fcntl
+from . import filelock as _fl
 import json
 import os
 import threading
@@ -136,7 +136,7 @@ def patch(updates: dict) -> tuple[dict, str]:
     LOCKS_DIR.mkdir(parents=True, exist_ok=True)
     lock_path = LOCKS_DIR / "config.lock"
     with _thread_lock, lock_path.open("w") as lockf:
-        fcntl.flock(lockf, fcntl.LOCK_EX)
+        _fl.lock_exclusive(lockf)
         try:
             current = _load_unlocked()
             if expected is not None and expected != current["version"]:
@@ -154,7 +154,7 @@ def patch(updates: dict) -> tuple[dict, str]:
             os.replace(tmp, CONFIG_FILE)
             return {k: _mask_value(k, v) for k, v in current.items()}, ""
         finally:
-            fcntl.flock(lockf, fcntl.LOCK_UN)
+            _fl.unlock(lockf)
 
 
 def set_flag(key: str, value: bool) -> None:
