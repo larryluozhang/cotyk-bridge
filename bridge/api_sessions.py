@@ -633,6 +633,8 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
     空壳，2026-11-27 实证）。
     """
     from . import kimi_native_lock, kimi_native_proxy
+    from . import wire_canonical as _wc
+    _wc_find_session_dir = _wc.find_session_dir
     holder = kimi_native_lock.native_holder(session_id)
     if holder is None:
         meta = session_meta.get(session_id)
@@ -644,7 +646,12 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
             return None
         known = (any(n["id"] == session_id
                      for n in kimi_native_listing.scan())
-                 or kimi_native_proxy.get_session(session_id) is not None)
+                 or kimi_native_proxy.get_session(session_id) is not None
+                 # HOTFIX 2026-11-27：与空壳防御同口径——档案目录存在即
+                 # native。scan() TTL 缓存/原生服务瞬时不可达曾致路由
+                 # 漏判回落 SDK 被防御 500（主控会话用户实证），权威
+                 # 判定（目录存在性）必须参与路由。
+                 or _wc_find_session_dir(session_id) is not None)
         if not known:
             return None
     try:
