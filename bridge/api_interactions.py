@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Query
 
 from . import backend
@@ -126,6 +128,17 @@ async def _read_history(session_id: str) -> list[dict]:
         items, _ = await backend.read_messages(session_id, _READ_LIMIT, None)
         return items
     if backend.is_kimi():
+        # HOTFIX 2026-11-28：native 档案走 wire_canonical 增量缓存快路径——
+        # 旧链 kimi_messages 每次全量重扫（109MB 主控会话 turns 端点
+        # 10-15s/次实证，app 进对话转圈半分钟）；与 get_messages 同源缓存，
+        # 同一解析器记录结构完全一致，稳态毫秒级。to_thread 防阻塞事件循环。
+        from . import wire_canonical as _wc
+        _dir = _wc.find_session_dir(session_id)
+        _wire = _dir / "agents" / "main" / "wire.jsonl" if _dir else None
+        if _wire is not None and _wire.is_file():
+            records = await asyncio.to_thread(
+                _wc.parse_native_wire_cached, _wire)
+            return records[::-1]  # 旧→新 反转=最新在前（read_messages 同款语义）
         sess = _registry().get(session_id)
         if hasattr(sess, "read_messages"):
             items, _ = await sess.read_messages(_READ_LIMIT, "")
