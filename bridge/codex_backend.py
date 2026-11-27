@@ -122,6 +122,9 @@ class CodexSession:
         self._turn_epoch = 0
         self._turn_events = 0
         self._drop_retries = 0
+        # 最近一次 turn 的用户 prompt 全文：网关冷却死亡（task_complete+503）
+        # 时 gateway_guard 据此自动 resume 续跑原 prompt（session/上下文全保留）
+        self.last_prompt = ""
 
     async def send(self, content: list[dict], model: str, plan_mode: bool,
                    permission_mode: str) -> str:
@@ -139,6 +142,8 @@ class CodexSession:
     async def _start_turn(self, content: list[dict], model: str, permission_mode: str) -> None:
         await rpc.start()
         text = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
+        if text.strip():
+            self.last_prompt = text
         wanted = APPROVAL_POLICY.get(permission_mode, "on-request")
         if not self._resumed:
             try:
@@ -245,6 +250,18 @@ class CodexSession:
             try:
                 from . import turn_end_audit
                 await turn_end_audit.audit_turn_end(self.thread_id)
+            except Exception:
+                pass
+            # 网关冷却守门（2026-11-28 夜间战役第二道防线）：rollout 尾行
+            # task_complete+503 → 退避后自动 resume 续跑原 prompt。
+            # 有排队消息时不起独立续跑（queue.pop 会继续推进会话），只复位计数。
+            try:
+                from . import gateway_guard
+                if self.queue:
+                    gateway_guard._consecutive.pop(self.thread_id, None)
+                else:
+                    await gateway_guard.on_turn_end(
+                        self.thread_id, self.last_prompt)
             except Exception:
                 pass
             if self.queue:
