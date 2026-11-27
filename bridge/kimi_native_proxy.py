@@ -204,6 +204,44 @@ def send_prompt(session_id: str, content: list, model: str = "",
     return status, parsed
 
 
+_states_cache: tuple[float, dict] = (0.0, {})
+_STATES_TTL = 2.0  # 秒；双端轮询列表时防抖，原生侧代价一次本地 HTTP
+
+
+def list_session_states() -> dict:
+    """原生服务全量会话的 {sid: {activity, pending_interaction}}。
+
+    背景（2026-11-27 owner 实证）：桥 registry 只看得见桥自己发起的
+    turn，native 会话的忙闲由原生服务持有——列表端点批量合并此表，
+    修复 app 对话列表"运行中"标识缺失（双端显示"空闲"）。
+    原生列表项实测含 activity("turn"/"idle") 与 pending_interaction。
+    失败（不可达/非 200/坏 JSON）回旧缓存，兜底空表——绝不拖垮列表。
+    """
+    global _states_cache
+    now = time.time()
+    if now - _states_cache[0] < _STATES_TTL:
+        return _states_cache[1]
+    try:
+        status, body = _request("GET", "/api/v1/sessions", timeout=5.0)
+    except NativeProxyError:
+        return _states_cache[1]
+    if status != 200:
+        return _states_cache[1]
+    try:
+        items = (json.loads(body).get("data") or {}).get("items") or []
+    except json.JSONDecodeError:
+        return _states_cache[1]
+    states = {
+        it["id"]: {
+            "activity": it.get("activity") or "",
+            "pending_interaction": it.get("pending_interaction") or "none",
+        }
+        for it in items if it.get("id")
+    }
+    _states_cache = (now, states)
+    return states
+
+
 def invalidate() -> None:
     """测试/调试用：清 base URL 缓存。"""
     global _base_cache

@@ -269,6 +269,26 @@ async def list_sessions(
         # 列表全量走 meta（修复：此前落入 claude jsonl 扫描分支，返回的是 9100 的会话表）
         items = []
         reg = _registry()
+        # NATIVE-BUSY 2026-11-27：native 会话忙闲/待交互由原生服务持有，
+        # 桥 registry 只看得见桥发起的 turn——批量合并原生状态表，修复
+        # 双端 app 列表"运行中"标识缺失（一直显示空闲）。失败回空表不拖垮列表。
+        from . import kimi_native_proxy as _knp
+        try:
+            native_states = await asyncio.to_thread(_knp.list_session_states)
+        except Exception:
+            native_states = {}
+
+        def _native_busy(sid: str) -> bool:
+            act = (native_states.get(sid) or {}).get("activity") or ""
+            return bool(act) and act != "idle"
+
+        def _merged_pending(sid: str) -> str:
+            p = reg.pending_interaction(sid)
+            if p != "none":
+                return p
+            np_ = (native_states.get(sid) or {}).get("pending_interaction") or "none"
+            return np_ if np_ in ("approval", "question") else "none"
+
         for m in session_meta.list_all():
             if not _filter(m["archived"], m["deleted"]):
                 continue
@@ -284,13 +304,13 @@ async def list_sessions(
                     "updated_at": datetime.fromtimestamp(
                         m["_mtime"] or m["created_at"] or time.time(), timezone.utc
                     ).isoformat(),
-                    "busy": reg.busy(sid),
+                    "busy": reg.busy(sid) or _native_busy(sid),
                     "workspace_id": (
                         "__agent_dispatch__" if m["owner_agent_id"]
                         else m["workspace_id"] or ""
                     ),
                     "dispatch_id": m["dispatch_id"],
-                    "pending_interaction": reg.pending_interaction(sid),
+                    "pending_interaction": _merged_pending(sid),
                     "origin": origin,
                 }
             )
@@ -327,10 +347,10 @@ async def list_sessions(
                 "last_prompt": n["last_prompt"],
                 "updated_at": datetime.fromtimestamp(
                     n["updated_at"] or time.time(), timezone.utc).isoformat(),
-                "busy": reg.busy(n["id"]),
+                "busy": reg.busy(n["id"]) or _native_busy(n["id"]),
                 "workspace_id": "",
                 "dispatch_id": "",
-                "pending_interaction": reg.pending_interaction(n["id"]),
+                "pending_interaction": _merged_pending(n["id"]),
                 "origin": origin,
             })
         items.sort(key=lambda x: x["updated_at"], reverse=True)
@@ -571,9 +591,19 @@ async def get_session(session_id: str):
     # busy：调度器监控/完成检测依赖此字段——曾缺失导致 session_info 永远
     # busy=False → 租约永不续期 + 完成翻转永不触发（2026-11-18 AUTO-1
     # lease_expired 异常根因）。claude 走统一注册表，与列表端点同源。
+    # NATIVE-BUSY 2026-11-27：kimi native 会话忙闲以原生服务为准（同列表端点）。
+    native_busy = False
+    if backend.is_kimi():
+        from . import kimi_native_proxy as _knp
+        try:
+            _st = (await asyncio.to_thread(_knp.list_session_states)).get(session_id) or {}
+            _act = _st.get("activity") or ""
+            native_busy = bool(_act) and _act != "idle"
+        except Exception:
+            native_busy = False
     return envelope(
         {"id": session_id, "backend": owned,
-         "busy": _registry().busy(session_id),
+         "busy": _registry().busy(session_id) or native_busy,
          "usage": {"context_tokens": tokens, "context_limit": limit}}
     )
 
