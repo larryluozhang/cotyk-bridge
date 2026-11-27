@@ -1,0 +1,210 @@
+"""native 会话续聊代理：转发到 kimi-code 原生 HTTP 服务（kimi-native-proxy-01）。
+
+背景（2026-11-27 owner e2e 实证定案）：SDK 会话与 native 会话格式不同构
+（SDK：share/sessions/<cwd哈希>/<sid>/context.jsonl；native：
+~/.kimi-code/sessions/wd_<哈希>_<随机>/<sid>/agents/main/wire.jsonl），
+Session.resume(native ID) 在 SDK 布局下找不到 → 静默创建 7 行空壳
+（零历史）。同店符号链接救不了格式鸿沟。结论：SDK resume 只适用于
+SDK 自建（origin=bridge）会话；native 会话续聊的正解是代理转发原生
+服务——原生服务拥有会话与格式，续聊天经地义。
+
+原生服务事实（2026-11-27 实测，kimi-code CLI 2.7.2）：
+- 实例登记：~/.kimi-code/server/instances/<id>.json 记录
+  {pid, host, port, product:"kimi-code-cli"}——服务绑定地址以登记为准
+  （本机实测绑 tailscale IP 100.73.220.23:58627，loopback 127.0.0.1
+  不监听），故 base URL 从实例登记解析，loopback 为兜底；
+- 鉴权：Authorization: Bearer <~/.kimi-code/server.token>（无 token
+  40101 Unauthorized，实测）；
+- 端点与桥同构：POST /api/v1/sessions/{sid}/prompts 收
+  {content:[...], model?:string(≥1字符), permission_mode?:
+  "manual"|"yolo"|"auto"}，成功回 {code:0, data:{prompt_id, status:
+  "running", ...}}；GET .../prompts、POST .../prompts:steer 同族存在；
+- 续聊效果实测：prompt 落 native 会话 agents/main/wire.jsonl 同文件
+  追加新 turn（含原生格式记录），不产生新目录/空壳。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+log = logging.getLogger("uvicorn")
+
+# 原生服务默认端口（kimi-code CLI 自带 HTTP API；实例登记缺失时兜底）
+DEFAULT_PORT = 58627
+# 转发超时：原生服务收到 prompt 即回（status:running，turn 异步跑），
+# 正常应秒回；20s 覆盖排队/慢盘，超时按 503 明确报错（绝不回落 SDK 空壳）
+TIMEOUT = float(os.environ.get("KIMI_NATIVE_PROXY_TIMEOUT", "20"))
+
+_base_cache: tuple[float, str] = (0.0, "")
+_BASE_TTL = 5.0  # 秒；实例重启换绑时尽快跟上
+
+
+class NativeProxyError(Exception):
+    """原生服务不可达/超时/5xx。status=None 表示连接层失败（未拿到 HTTP 响应）。"""
+
+    def __init__(self, status: int | None, body: bytes = b"", detail: str = ""):
+        self.status = status
+        self.body = body
+        self.detail = detail
+        super().__init__(detail or f"native proxy error status={status}")
+
+
+def _kimi_home() -> Path:
+    """延迟解析：测试可 monkeypatch。"""
+    return Path.home() / ".kimi-code"
+
+
+def _load_token() -> str:
+    """原生服务 Bearer token（依据：~/.kimi-code/server.token，0600，
+    2026-11-27 实测无 token 40101、带 token 200）。"""
+    try:
+        return (_kimi_home() / "server.token").read_text(
+            encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _instance_base() -> str:
+    """从 ~/.kimi-code/server/instances/*.json 解析存活实例的 base URL。
+
+    取 heartbeat_at 最新的存活实例（pid 存活）；无登记回默认 loopback。
+    """
+    inst_dir = _kimi_home() / "server" / "instances"
+    best: tuple[float, str] = (0.0, "")
+    try:
+        files = list(inst_dir.glob("*.json"))
+    except OSError:
+        files = []
+    for f in files:
+        try:
+            info = json.loads(f.read_text(encoding="utf-8", errors="replace"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if info.get("product") not in (None, "kimi-code-cli"):
+            continue
+        if not _pid_alive(int(info.get("pid") or 0)):
+            continue
+        host = str(info.get("host") or "127.0.0.1")
+        port = int(info.get("port") or DEFAULT_PORT)
+        hb = float(info.get("heartbeat_at") or 0)
+        if hb >= best[0]:
+            best = (hb, f"http://{host}:{port}")
+    return best[1] or f"http://127.0.0.1:{DEFAULT_PORT}"
+
+
+def base_url() -> str:
+    """原生服务 base URL：env KIMI_NATIVE_BASE_URL 优先，其次实例登记
+    （5s TTL 缓存），最后 loopback 兜底。"""
+    global _base_cache
+    env = os.environ.get("KIMI_NATIVE_BASE_URL", "").strip()
+    if env:
+        return env.rstrip("/")
+    now = time.time()
+    if now - _base_cache[0] < _BASE_TTL and _base_cache[1]:
+        return _base_cache[1]
+    base = _instance_base()
+    _base_cache = (now, base)
+    return base
+
+
+def _request(method: str, path: str, payload: dict | None = None,
+             timeout: float = TIMEOUT) -> tuple[int, bytes]:
+    """发原生服务请求。返回 (http_status, body)；连接层失败抛 NativeProxyError。"""
+    url = base_url() + path
+    headers = {"Accept": "application/json"}
+    token = _load_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        # HTTP 层错误（4xx/5xx）：拿到响应，状态透传给调用方判定
+        try:
+            body = e.read()
+        except OSError:
+            body = b""
+        return e.code, body
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        raise NativeProxyError(None, detail=f"原生服务不可达: {e}") from e
+
+
+def get_session(session_id: str) -> dict | None:
+    """原生服务上存在该会话 → 返回会话 dict；不存在/服务不可达 → None。
+
+    用于 origin 判定的补充证据（bridge_meta 未打标的原生存量会话，
+    native 档案扫描也找不到时，问原生服务本身）。
+    """
+    try:
+        status, body = _request("GET", f"/api/v1/sessions/{session_id}",
+                                timeout=5.0)
+    except NativeProxyError:
+        return None
+    if status != 200:
+        return None
+    try:
+        d = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    data = d.get("data")
+    return data if isinstance(data, dict) and data.get("id") else None
+
+
+def send_prompt(session_id: str, content: list, model: str = "",
+                permission_mode: str = "") -> tuple[int, dict]:
+    """转发 prompt 到原生服务。返回 (http_status, 原生响应 JSON dict)。
+
+    - 2xx：原生已受理（data.status=running/queued），原样回传；
+    - 原生 4xx/5xx、连接失败、超时：抛 NativeProxyError（调用方转 503/透传，
+      绝不静默回落 SDK——回落即空壳，2026-11-27 实证）。
+    """
+    payload: dict = {"content": content}
+    if model:  # 原生 schema：model 需 ≥1 字符，空串被 40001 拒（实测）
+        payload["model"] = model
+    if permission_mode:
+        payload["permission_mode"] = permission_mode
+    status, body = _request(
+        "POST", f"/api/v1/sessions/{session_id}/prompts", payload)
+    try:
+        parsed = json.loads(body) if body else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    if status >= 500:
+        raise NativeProxyError(status, body, f"原生服务 {status}")
+    if status >= 400:
+        # 原生 4xx（如 40001 参数校验）：包装后由调用方决定透传形态
+        err = NativeProxyError(status, body,
+                               parsed.get("msg") or f"原生服务 {status}")
+        err.parsed = parsed  # type: ignore[attr-defined]
+        raise err
+    return status, parsed
+
+
+def invalidate() -> None:
+    """测试/调试用：清 base URL 缓存。"""
+    global _base_cache
+    _base_cache = (0.0, "")
