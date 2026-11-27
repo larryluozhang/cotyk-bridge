@@ -328,7 +328,8 @@ _FINGERPRINT_LEN = 64
 # 观测指标（2026-11-26 预热配套）：hits=缓存直接复用/增量续扫，
 # misses=全量冷扫（含磁盘持久化命中——免去重扫仍属冷启动命中）；
 # persist_hits 单列供预热日志区分"内存冷扫"与"磁盘水合"。
-_METRICS = {"hits": 0, "misses": 0, "persist_hits": 0}
+_METRICS = {"hits": 0, "misses": 0, "persist_hits": 0,
+            "rebuilds": 0}
 
 
 def stats() -> dict:
@@ -477,9 +478,21 @@ def parse_native_wire_cached(path: Path) -> list[dict]:
                 if asm.replaced_inplace or (
                         len(asm.out) == out_len and asm.pending_card_ids):
                     # 新行触发了既有记录的就地 replace（tool.result 回填）
-                    # ——records 持旧 dict 引用无法同步（水合场景连引用都
-                    # 不共享），降级全量重扫保正确性
-                    _PARSE_CACHE.pop(key, None)
+                    # ——records 持旧 dict 引用无法增量同步。原实现降级全量
+                    # 重扫（23s/103MB）；工具密集会话（如主控）每轮都有回填
+                    # → 缓存被反复清空 → 每次进对话都全扫（19s 实证）。
+                    # HOTFIX 2026-11-27：改为【重放重建】——assembler.out 已
+                    # 含回填后的正确记录，重置去重视图后重放即可，O(records)
+                    # 毫秒级，正确性与全量解析等价（去重/修剪同一管线）。
+                    entry["records"] = []
+                    entry["processed"] = 0
+                    entry["seen_id"] = Counter()
+                    entry["seen_text"] = Counter()
+                    entry["size"] = st.st_size
+                    entry["mtime_ns"] = st.st_mtime_ns
+                    _refresh_tail(entry)
+                    _metric("rebuilds")
+                    return entry["records"]
                 else:
                     entry["size"] = st.st_size
                     entry["mtime_ns"] = st.st_mtime_ns
