@@ -640,9 +640,17 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
         meta = session_meta.get(session_id)
         if _origin_of(meta, session_id) != "native":
             return None
-        # meta 未打标的存量会话：SDK 注册表已接管（bridge 会话）则不走代理
+        # meta 未打标的存量会话：SDK 注册表已接管（bridge 会话）则不走代理。
+        # HOTFIX-2 2026-11-27：注册表存在性会被失败尝试"投毒"（首次漏判
+        # 建 SDK 对象后，后续请求全被本条短路回 SDK→防御 500，主控会话
+        # 实证）。真 native 会话有 agents/main/wire.jsonl（SDK 空壳只有
+        # context.jsonl）——有真 wire 档案时注册表存在不作数。
+        _d = _wc_find_session_dir(session_id)
+        _has_native_wire = bool(
+            _d and (_d / "agents" / "main" / "wire.jsonl").is_file())
         if (not meta.get("origin")
-                and session_id in getattr(_registry(), "sessions", {})):
+                and session_id in getattr(_registry(), "sessions", {})
+                and not _has_native_wire):
             return None
         known = (any(n["id"] == session_id
                      for n in kimi_native_listing.scan())
