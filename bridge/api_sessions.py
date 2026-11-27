@@ -950,7 +950,24 @@ def list_prompts(session_id: str, status: str = Query("")):
     if status != "queued":
         return envelope({"queued": [], "active": None})
     sess = _registry().sessions.get(session_id)
-    return envelope(sess.queue_state() if sess else {"queued": [], "active": None})
+    if sess:
+        return envelope(sess.queue_state())
+    # HOTFIX 2026-11-28：native 会话的 active/queued 由原生服务持有，桥
+    # registry 查不到时必须回落原生——app 靠 active 字段发现"外部启动的
+    # turn"（CLI/cron/他端发起）：active 恒 null 时 app 端 busy 永假，
+    # 打开的对话按空闲间隔慢刷，回复"看不到、切对话回来才有"（owner 实证）；
+    # 且 app 的 busy→闲判定会把列表带入的 busy 误清（徽章闪"空闲"）。
+    if backend.is_kimi():
+        from . import kimi_native_proxy as _knp
+        try:
+            code, parsed = _knp.get_prompts(session_id)
+            if code == 200 and isinstance(parsed, dict):
+                data = parsed.get("data") or {}
+                return envelope({"queued": data.get("queued") or [],
+                                 "active": data.get("active")})
+        except Exception:
+            pass  # 原生不可达不拖垮端点，回落空态
+    return envelope({"queued": [], "active": None})
 
 
 @router.get("/sessions/{session_id}/profile")

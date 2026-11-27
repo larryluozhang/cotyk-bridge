@@ -242,6 +242,19 @@ def list_session_states() -> dict:
     return states
 
 
+def get_prompts(session_id: str) -> tuple[int, dict]:
+    """原生服务的 prompt 队列状态（{active, queued}）。失败回 (0, {})。"""
+    try:
+        status, body = _request(
+            "GET", f"/api/v1/sessions/{session_id}/prompts", timeout=5.0)
+    except NativeProxyError:
+        return 0, {}
+    try:
+        return status, (json.loads(body) if body else {})
+    except json.JSONDecodeError:
+        return status, {}
+
+
 def invalidate() -> None:
     """测试/调试用：清 base URL 缓存。"""
     global _base_cache
