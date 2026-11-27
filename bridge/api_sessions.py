@@ -627,9 +627,14 @@ async def get_messages(
         _wire = _dir / "agents" / "main" / "wire.jsonl"
         if _dir is not None and _wire.is_file():
             try:
-                _records = _wc.parse_native_wire_cached(_wire)
-                recs, total = _wc.read_page(_records, page_size=page_size or 100,
-                                            before_id=before_id)
+                def _read_page_sync():
+                    _records = _wc.parse_native_wire_cached(_wire)
+                    return _wc.read_page(_records, page_size=page_size or 100,
+                                         before_id=before_id)
+                # 必须离开事件循环：冷扫/大批次解析可达 10-19s（103MB 主控
+                # 会话实证），同步执行会冻结全桥——prompts 发送排队 30s 超时
+                # （mac 端"发送失败"实证）、WS/健康检查全灭。
+                recs, total = await asyncio.to_thread(_read_page_sync)
                 return envelope({"items": recs, "raw_count": total})
             except Exception:
                 pass  # 回落旧链

@@ -198,9 +198,13 @@ class _Assembler:
                 if idx >= 0:
                     blocks = ([_text_block(_truncate(result))]
                               if result else self.out[idx]["content"])
-                    self.out[idx] = {**self.out[idx], "content": blocks,
-                                     "tool_done": True}
-                    self.replaced_inplace = True
+                    # 就地改值（不换新 dict）：records 缓存视图持同一引用
+                    # 自动同步，免去整表重放重建——重建对全量 content 做
+                    # json.dumps 去重键，103MB 主控会话 9.4s/次、turn 中
+                    # 每次轮询都触发→事件循环冻结→prompts 30s 超时（2026-11-27
+                    # 实证）。两键自建卡起恒存在，只改值不增键，迭代安全。
+                    self.out[idx]["content"] = blocks
+                    self.out[idx]["tool_done"] = True
             elif result:
                 # 页头孤儿工具结果（配对 assistant 在上一页）→ 弱化工具卡（同款）
                 self.out.append(_record(f"w{lineno}", "tool",
@@ -250,9 +254,10 @@ class _Assembler:
             if idx >= 0:
                 blocks = ([_text_block(_truncate(result))]
                           if result else self.out[idx]["content"])
-                self.out[idx] = {**self.out[idx], "content": blocks,
-                                 "tool_done": True}
-                self.replaced_inplace = True
+                # 就地改值（不换新 dict）：同上方 tool 角色回填注释——
+                # records 视图自动同步，免整表重建（9.4s/次实证）。
+                self.out[idx]["content"] = blocks
+                self.out[idx]["tool_done"] = True
             elif call_id in self.pending_card_ids:
                 # 卡片在本页之前：弱孤儿卡（同款）
                 self.pending_card_ids.remove(call_id)
@@ -320,7 +325,8 @@ class _Assembler:
 # （覆写）才丢弃全量重扫。
 _PARSE_CACHE: dict[str, dict] = {}
 _PARSE_CACHE_LOCK = threading.Lock()  # 桥单事件循环 + 多 worker 线程共用
-_CACHE_MAX_SESSIONS = 32          # 会话数上限（超出整体清空重建，v1 同款）
+_CACHE_MAX_SESSIONS = 64          # 会话数上限（超出整体清空重建）；须 >
+                                  # 预热 50——32 时首个 miss 即清空全部预热成果
 _RECORDS_MAX = 200_000            # 单会话 records 护栏（103MB×多会话防 OOM）
 _RECORDS_TRIM = _RECORDS_MAX // 4  # 超限丢弃最旧 1/4
 _FINGERPRINT_LEN = 64
@@ -467,38 +473,22 @@ def parse_native_wire_cached(path: Path) -> list[dict]:
             else:
                 # size 变大且头指纹不变：追加场景，只从 offset 续扫新增行
                 asm: _Assembler = entry["asm"]
-                asm.replaced_inplace = False  # 批级复位（水合/上次残留）
-                out_len = len(asm.out)
                 fd = os.open(path, os.O_RDONLY)
                 try:
                     entry["offset"], entry["lineno"] = _feed_stream(
                         asm, fd, entry["offset"], entry["lineno"])
                 finally:
                     os.close(fd)
-                if asm.replaced_inplace or (
-                        len(asm.out) == out_len and asm.pending_card_ids):
-                    # 新行触发了既有记录的就地 replace（tool.result 回填）
-                    # ——records 持旧 dict 引用无法增量同步。原实现降级全量
-                    # 重扫（23s/103MB）；工具密集会话（如主控）每轮都有回填
-                    # → 缓存被反复清空 → 每次进对话都全扫（19s 实证）。
-                    # HOTFIX 2026-11-27：改为【重放重建】——assembler.out 已
-                    # 含回填后的正确记录，重置去重视图后重放即可，O(records)
-                    # 毫秒级，正确性与全量解析等价（去重/修剪同一管线）。
-                    entry["records"] = []
-                    entry["processed"] = 0
-                    entry["seen_id"] = Counter()
-                    entry["seen_text"] = Counter()
-                    entry["size"] = st.st_size
-                    entry["mtime_ns"] = st.st_mtime_ns
-                    _refresh_tail(entry)
-                    _metric("rebuilds")
-                    return entry["records"]
-                else:
-                    entry["size"] = st.st_size
-                    entry["mtime_ns"] = st.st_mtime_ns
-                    _refresh_tail(entry)
-                    _metric("hits")
-                    return entry["records"]
+                # tool.result 回填已改就地 mutation（见 _feed_* 注释），
+                # records 视图随同一 dict 引用自动同步；finalize 与挂起卡
+                # 收尾由 _refresh_tail 幂等完成——任何追加批次同一路径，
+                # 不再有"整表重放重建"（其对全量 content json.dumps 求
+                # 去重键，103MB 会话 9.4s/次，2026-11-27 实证废除）。
+                entry["size"] = st.st_size
+                entry["mtime_ns"] = st.st_mtime_ns
+                _refresh_tail(entry)
+                _metric("hits")
+                return entry["records"]
         # 内存未命中 → 先试磁盘持久化水合（桥重启后免 12s 冷扫），
         # 四元组校验失败才全量重扫
         entry = _try_hydrate(path, key, st)
