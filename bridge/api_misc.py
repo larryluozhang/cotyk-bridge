@@ -23,8 +23,9 @@ def healthz():
     wire_warmup.stats() 聚合 wire_canonical 的 hits/misses/persist_hits；
     全进程只读 dict 无锁竞态，探活路径保持零 I/O。指标常驻 healthz
     （/metrics 端点不存在，不新增路由）。"""
-    from . import wire_warmup
-    return {"ok": True, "wire": wire_warmup.stats()}
+    from . import gateway_guard, wire_warmup
+    return {"ok": True, "wire": wire_warmup.stats(),
+            "gateway_guard": gateway_guard.stats()}
 
 
 @router.get("/version")
