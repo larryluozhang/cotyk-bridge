@@ -199,20 +199,29 @@ Write-Host "Start bridge:"
 Write-Host "  $verDir\.venv\Scripts\python.exe -m bridge.main"
 PSEOF
 
-# 打包
+# 打包 (zip: Windows Expand-Archive 原生支持, install-bridge.ps1 直接消费;
+# 附 sha256 sidecar 供安装脚本校验)
 mkdir -p "${OUTPUT_DIR}"
-TARBALL="${OUTPUT_DIR}/cotyk-bridge-uv-${VERSION}-win-amd64.tar.gz"
-tar czf "${TARBALL}" -C "${BUILD_DIR}" Bridge
+ZIPBALL="${OUTPUT_DIR}/cotyk-bridge-uv-${VERSION}-win-amd64.zip"
+mkdir -p "$(dirname "${ZIPBALL}")"
+ZIPBALL_ABS="$(cd "$(dirname "${ZIPBALL}")" && pwd)/$(basename "${ZIPBALL}")"
+rm -f "${ZIPBALL_ABS}" "${ZIPBALL_ABS}.sha256"
+# zip 根固定为 Bridge/ 前缀 (install-bridge.ps1 兼容有/无前缀)
+(cd "${BUILD_DIR}" && zip -q -r -X "${ZIPBALL_ABS}" Bridge)
+( cd "$(dirname "${ZIPBALL_ABS}")" && shasum -a 256 "$(basename "${ZIPBALL_ABS}")" > "$(basename "${ZIPBALL_ABS}").sha256" )
 echo ""
 echo "=== DONE ==="
-echo "  tarball : ${TARBALL} ($(du -sh "${TARBALL}" | cut -f1))"
+echo "  package : ${ZIPBALL} ($(du -sh "${ZIPBALL}" | cut -f1))"
+echo "  sha256  : ${ZIPBALL}.sha256"
 echo "  layout  :"
 find "${DIST_ROOT}" -maxdepth 3 -type f | sed "s|${DIST_ROOT}|  Bridge|" | head -30
 echo ""
-echo "  Deploy to Windows:"
-echo "    scp ${TARBALL} beelink-ts:C:/Users/<user>/"
-echo "    ssh beelink-ts 'tar xzf cotyk-bridge-uv-${VERSION}-win-amd64.tar.gz'"
-echo "    ssh beelink-ts 'powershell -ExecutionPolicy Bypass -File Bridge\\install.ps1'"
+echo "  GitHub release 上传 ${ZIPBALL} + ${ZIPBALL}.sha256 后, Windows 一键安装:"
+echo "    powershell -ExecutionPolicy Bypass -File install-bridge.ps1 -Version ${VERSION}"
+echo ""
+echo "  手工部署 (无 release):"
+echo "    scp ${ZIPBALL} ${ZIPBALL}.sha256 beelink-ts:C:/Users/<user>/"
+echo "    ssh beelink-ts 'powershell -ExecutionPolicy Bypass -File install-bridge.ps1 -PackagePath C:\\Users\\<user>\\$(basename "${ZIPBALL}")'"
 
 # 清理
 rm -rf "${BUILD_DIR}"

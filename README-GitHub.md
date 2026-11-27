@@ -4,10 +4,22 @@ COTYK 桥：把本机的代码 CLI（Claude Code / Codex / Kimi Code）包装为
 
 ## 5 分钟启动
 
+**Windows**（普通用户 PowerShell，一行命令）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install-bridge.ps1
+```
+
+自动下载签名发行包（内置 Python，无需装环境）→ 校验 → 安装 → 自启动 →
+防火墙放行 → 自检 → 显示 token。卸载用 `uninstall-bridge.ps1`。
+
+**macOS / Linux**：
+
 ```bash
 git clone https://github.com/larryluozhang/cotyk-bridge.git
 cd cotyk-bridge
-./install-bridge.sh        # 一键安装（依赖本机已装对应 CLI）
+python3.11 -m venv .venv && .venv/bin/pip install -e .
+.venv/bin/uvicorn bridge.main:app --host 0.0.0.0 --port 9100
 ```
 
 装完后在服务端管理台「添加桥」向导里登记地址与 token 即可。
