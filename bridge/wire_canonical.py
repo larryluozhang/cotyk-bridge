@@ -258,6 +258,10 @@ class _Assembler:
                 # records 视图自动同步，免整表重建（9.4s/次实证）。
                 self.out[idx]["content"] = blocks
                 self.out[idx]["tool_done"] = True
+                # 按 id 回填成功后从挂起队列除名——否则队列无界积压
+                # （6483 张实证），finalize 每轮全量遍历 10s/次。
+                if call_id in self.pending_card_ids:
+                    self.pending_card_ids.remove(call_id)
             elif call_id in self.pending_card_ids:
                 # 卡片在本页之前：弱孤儿卡（同款）
                 self.pending_card_ids.remove(call_id)
@@ -283,8 +287,22 @@ class _Assembler:
         return self._find(rid)
 
     # ---------- 收尾 ----------
+    _PENDING_KEEP = 500  # finalize 单次处理的挂起卡上限（防无界增长拖垮每轮刷新）
+
     def finalize(self) -> None:
         """收尾挂起工具卡（不污染 assembler 状态，增量续扫可继续回填）。"""
+        # 挂起队列有界化（2026-11-28 实证：109MB 主控会话积压 6483 张卡，
+        # finalize 逐卡 _find_tail 单次 10.4s——每次消息轮询都付一遍，
+        # app 连接池被 6.5s 轮询占满→发送 POST 排队 30s 超时）。
+        # 超帽裁剪：被裁的多是"结果早已按 id 回填但未除名"的陈旧卡，
+        # 单次 O(out) 补标 tool_done 后移出队列。
+        if len(self.pending_card_ids) > self._PENDING_KEEP:
+            drop = set(self.pending_card_ids[:-self._PENDING_KEEP])
+            self.pending_card_ids = self.pending_card_ids[-self._PENDING_KEEP:]
+            for rec in self.out:
+                if (rec.get("id") in drop and rec.get("role") == "tool"
+                        and not rec.get("tool_done")):
+                    rec["tool_done"] = True
         # 文件尾仍挂起（会话中断在工具调用上）→ 以参数摘要收尾，不再等结果（同款）
         for call_id in self.pending_card_ids:
             idx = self._find_tail(call_id)
