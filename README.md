@@ -6,6 +6,26 @@ COTYK Host Execution Service —— 多主机、多 CLI（Claude / Codex / Kimi�
 
 ## 安装
 
+### Windows（一行命令，推荐）
+
+普通用户 PowerShell 执行（无需管理员；防火墙步骤会弹一次 UAC，拒绝则仅 localhost 可用）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install-bridge.ps1
+```
+
+脚本自动完成：下载 GitHub release 签名发行包（内置 uv + Python 3.12 + 锁定依赖）→
+sha256 校验 → 装到 `%LOCALAPPDATA%\COTYK\Bridge` → 用户级自启动（Startup 文件夹
+vbs 静默方案）→ 防火墙精确放行（TCP 9100，仅 Tailscale 网段 100.64.0.0/10）→
+启动桥 → 连通性自检 → 显示配对 token。重复执行幂等（已下载跳过、已装版本跳过、
+规则先查后建）。卸载：`uninstall-bridge.ps1`（清规则/清目录/清自启，数据目录默认保留）。
+
+无 GitHub 可达时：手工下载 `cotyk-bridge-uv-<ver>-win-amd64.zip` 与 `.sha256`，
+用 `-PackagePath` 指定本地包；`-Version` 可钉版本。脚本与发行包构建见
+`scripts/install-bridge.ps1`、`scripts/dist-uv/build-dist.sh`、`docs/dist-uv/README.md`。
+
+### macOS / Linux（开发机手工流）
+
 ```bash
 python3.11 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
@@ -17,6 +37,7 @@ python3.11 -m venv .venv
 .venv/bin/uvicorn bridge.main:app --host 0.0.0.0 --port 9100
 ```
 
+Windows 由 Startup vbs 守护自动拉起（日志 `%LOCALAPPDATA%\COTYK\Bridge\logs\bridge.log`）。
 服务定义模板见 `deploy/launchd/`（macOS）与 `deploy/systemd/`（Linux）。
 
 ## 配置
