@@ -289,6 +289,7 @@ async def list_sessions(
             np_ = (native_states.get(sid) or {}).get("pending_interaction") or "none"
             return np_ if np_ in ("approval", "question") else "none"
 
+        native_by_id = {n["id"]: n for n in kimi_native_listing.scan()}
         for m in session_meta.list_all():
             if not _filter(m["archived"], m["deleted"]):
                 continue
@@ -296,10 +297,19 @@ async def list_sessions(
             origin = _origin_of(m, sid)
             if origin == "native" and sid in getattr(reg, "sessions", {}):
                 origin = "bridge"
+            title = m["title"]
+            if not title and not m["title_pinned"]:
+                # 标题首锁（2026-11-27）：meta 无标题的 native 会话回落
+                # native 当前值并播种——覆盖"先建 meta（空标题）后进列表"
+                # 的窗口，与 native 分支播种同口径。
+                n = native_by_id.get(sid)
+                if n and n["title"]:
+                    title = session_meta.seed_native_title(
+                        sid, n["title"])["title"]
             items.append(
                 {
                     "id": sid,
-                    "title": m["title"] or "（未命名会话）",
+                    "title": title or "（未命名会话）",
                     "last_prompt": "",  # kimi v1 转录自存于 kimi 侧，bridge 无 last_prompt
                     "updated_at": datetime.fromtimestamp(
                         m["_mtime"] or m["created_at"] or time.time(), timezone.utc
@@ -319,7 +329,6 @@ async def list_sessions(
         # 同 ID 去重 meta 优先（信息更全：workspace_id/dispatch/title 覆盖）；
         # meta 未打标 origin 且已注册 SDK 会话 → bridge（native 列表整店
         # 端出时同 ID 双出现，靠 origin 供 app 合并）。
-        native_by_id = {n["id"]: n for n in kimi_native_listing.scan()}
         # HOTFIX 2026-11-25：meta 档 updated_at 也会过期——会话被 native
         # 进程（:58627）续跑时桥看不见，meta._mtime 冻结在注册时刻，
         # 活跃对话沉底（主控对话实证）。meta 命中 native 档案时取时间较大者。
@@ -335,7 +344,11 @@ async def list_sessions(
         for n in native_by_id.values():
             if n["id"] in seen_ids:
                 continue
-            meta = session_meta.get(n["id"])
+            # 标题首锁（2026-11-27）：native 首次进列表时把当时的 native
+            # 标题播种进 meta；此后列表以 meta 为准——kimi CLI 周期性重写
+            # native 标题（state.json custom_title），桥不跟随。meta 无标题
+            # 时（空标题未播种成功/解锁后）才回落 native 当前值。
+            meta = session_meta.seed_native_title(n["id"], n["title"])
             origin = _origin_of(meta, n["id"])
             if origin == "native" and n["id"] in getattr(reg, "sessions", {}):
                 origin = "bridge"
@@ -343,7 +356,7 @@ async def list_sessions(
                 continue
             items.append({
                 "id": n["id"],
-                "title": n["title"] or "（未命名会话）",
+                "title": meta["title"] or n["title"] or "（未命名会话）",
                 "last_prompt": n["last_prompt"],
                 "updated_at": datetime.fromtimestamp(
                     n["updated_at"] or time.time(), timezone.utc).isoformat(),
@@ -780,8 +793,22 @@ async def send_prompt(session_id: str, body: dict):
     # kimi 无 ai-title 机制：首条 prompt 自动命名（claude 由 jsonl ai-title 提供），
     # 否则桥会话永远"（未命名）"（2026-11-17 店小虾三单事故）
     if backend.is_kimi():
+        # 防污染（2026-11-27）：仅桥自建（非 native）会话生效——native 走
+        # 代理后本不触发（上方已 return），此处加防御断言；且 title_pinned
+        # 的用户显式命名绝不被覆盖（空壳 bug 期间用户命令文本曾被写进
+        # meta 标题，数据污染前科）。
+        # 断言口径：meta 有档、判定为 native 且不在 SDK registry——即
+        # _route_native_prompt 本应代理却漏判到达此处的会话。bridge_owned
+        # 打标（同店档案存在也合法）与全新会话（meta 无档的新建场景）
+        # 均不算 native 证据。
         m = session_meta.get(session_id)
-        if not m.get("title"):
+        if session_meta.exists(session_id):
+            assert not (
+                _origin_of(m, session_id) == "native"
+                and session_id not in getattr(_registry(), "sessions", {})
+            ), \
+                f"auto-name must not run for native session {session_id}"
+        if not m.get("title") and not m.get("title_pinned"):
             first_txt = next((b.get("text", "") for b in content
                               if b.get("type") == "text" and b.get("text")), "")
             if first_txt:
@@ -942,6 +969,27 @@ def get_profile(session_id: str):
             "title": m["title"],
         }
     )
+
+
+# 兼容 shim：部分裸跑测试（stdlib unittest，无 fastapi）的 APIRouter
+# 桩未实现 patch 方法（与既有 get/post/websocket 同法补齐）
+if not hasattr(APIRouter, "patch"):
+    APIRouter.patch = APIRouter.post
+
+
+@router.patch("/sessions/{session_id}/title")
+def rename_session_title(session_id: str, body: dict):
+    """用户显式重命名（最高优先级，任何自动路径不得覆盖）。
+
+    body {"title": "..."}：写 meta.title 并置 title_pinned=true；
+    空 title（缺失/空串/空白）= 解除锁定，回落自动（native 会话下次
+    进列表时重新播种当时的 native 标题，桥自建会话走首条 prompt
+    自动命名）。
+    """
+    title = str(body.get("title") or "").strip()
+    m = session_meta.rename(session_id, title)
+    return envelope({"id": session_id, "title": m["title"],
+                     "title_pinned": m["title_pinned"]})
 
 
 @router.post("/sessions/{session_id}/profile")

@@ -14,6 +14,11 @@ from .config import SESSIONS_META_DIR, ensure_dirs, load_bridge_id
 
 _DEFAULTS = {
     "title": "",
+    # 标题锁定（2026-11-27 标题首锁）：false=自动路径可播种/更新；
+    # true=用户显式命名（PATCH /sessions/{id}/title 置位），任何自动
+    # 路径不得覆盖——kimi CLI 会周期性重写 native 标题（state.json
+    # custom_title），桥列表以 meta 为准不跟随（owner 主控对话被改名实证）
+    "title_pinned": False,
     "model": "",
     "plan_mode": False,
     "permission_mode": "manual",  # manual / auto / yolo
@@ -107,3 +112,28 @@ def update(session_id: str, **fields) -> dict:
     tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
     os.replace(tmp, _path(session_id))
     return meta
+
+
+def seed_native_title(session_id: str, native_title: str) -> dict:
+    """native 会话首次进桥列表时把当时的 native 标题播种进 meta。
+
+    只播种一次：meta 已有标题（含播种过的、用户显式命名的）或
+    title_pinned=True 时不动——此后 CLI 侧改名桥不跟随。
+    """
+    meta = get(session_id)
+    if meta["title_pinned"] or meta["title"] or not native_title:
+        return meta
+    return update(session_id, title=native_title)
+
+
+def rename(session_id: str, title: str) -> dict:
+    """用户显式重命名（PATCH /sessions/{id}/title）。
+
+    非空 title → 写入并置 title_pinned=True（最高优先级，任何自动路径
+    不得覆盖）；空 title → 清除标题并解除锁定（回落自动：下次列表
+    重新播种 native 当前标题，或走自动命名）。
+    """
+    title = title.strip()
+    if title:
+        return update(session_id, title=title, title_pinned=True)
+    return update(session_id, title="", title_pinned=False)
