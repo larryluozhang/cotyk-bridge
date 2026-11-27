@@ -20,12 +20,23 @@ from .jsonl_store import find_session_file, session_cwd
 from .translate import Translator, summarize_input
 
 def _default_claude_bin() -> str:
-    """VSCode 扩展内嵌 CLI，按版本目录取最新（扩展自动升级路径会变）。"""
+    """claude 可执行解析：VSCode 扩展内嵌 CLI（按版本目录取最新）→
+    原生安装器路径（~/.local/bin，Windows install.ps1 同款）→ PATH。
+    Windows 修正（2026-11-27 X1 首装实证 WinError 2）：二进制名须带
+    .exe，且 CreateProcess 不查 PATHEXT，裸 "claude" 必失败。"""
     import glob
+    import shutil
+    import sys
+    exe = "claude.exe" if sys.platform == "win32" else "claude"
     cands = sorted(glob.glob(str(
         Path.home() / ".vscode/extensions/anthropic.claude-code-*"
-        / "resources/native-binary/claude")))
-    return cands[-1] if cands else "claude"
+        / "resources/native-binary" / exe)))
+    if cands:
+        return cands[-1]
+    local = Path.home() / ".local" / "bin" / exe
+    if local.exists():
+        return str(local)
+    return shutil.which("claude") or "claude"
 
 
 CLAUDE_BIN = os.environ.get("CLAUDE_BIN", _default_claude_bin())
