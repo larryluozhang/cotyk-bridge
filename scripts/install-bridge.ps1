@@ -226,13 +226,15 @@ if (Test-Path $venvPy) {
 if ($venvOk) {
   Log "venv 已就绪, 跳过重建"
 } else {
-  Log "创建锁定 venv (uv sync  # 不带 --locked：发行包 pyproject 与 lock 存在已知漂移（step4 heredoc 遗留），锁更新在目标机完成（X1 实证 --locked 必炸） ) ..."
+  # 不带 --locked：发行包 pyproject 与 lock 存在已知漂移（step4 heredoc 遗留），
+  # 锁更新在目标机完成（X1 实证 --locked 必炸）
+  Log "创建 venv (uv sync) ..."
   Push-Location $verDir
   try {
     & $uvExe venv --python $pyExe .venv
     if ($LASTEXITCODE -ne 0) { Fail "uv venv 失败 (exit $LASTEXITCODE)" }
     # wheels/ 缓存存在时离线安装; 否则回退在线 (PyPI 可达即可)
-    $syncArgs = @("sync", "")
+    $syncArgs = @("sync")
     if (Test-Path "$verDir\wheels") { $syncArgs += @("--find-links", "$verDir\wheels", "--offline") }
     & $uvExe @syncArgs
     if ($LASTEXITCODE -ne 0) {
