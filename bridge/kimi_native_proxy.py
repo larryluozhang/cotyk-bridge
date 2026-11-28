@@ -242,6 +242,45 @@ def list_session_states() -> dict:
     return states
 
 
+def list_interactions(session_id: str) -> list:
+    """原生服务的 pending interactions（审批+问答）。失败回 []。
+
+    2026-11-28：native 会话待审批在 app 不可见根治——桥 interactions
+    端点只查 registry（native 会话无档恒空），原生持有的待审批/待选择
+    卡片双端 app 完全看不到（owner 实证 75a4a89e 审批卡死等）。
+    """
+    try:
+        status, body = _request(
+            "GET",
+            f"/api/v1/sessions/{session_id}/interactions?status=pending",
+            timeout=5.0)
+    except NativeProxyError:
+        return []
+    if status != 200:
+        return []
+    try:
+        return (json.loads(body).get("data") or {}).get("items") or []
+    except json.JSONDecodeError:
+        return []
+
+
+def respond_interaction(session_id: str, interaction_id: str,
+                        payload: dict) -> tuple[int, dict]:
+    """应答原生 pending interaction。返回 (http_status, resp_json)；
+    连接失败 (0, {...})。"""
+    try:
+        status, body = _request(
+            "POST",
+            f"/api/v1/sessions/{session_id}/interactions/{interaction_id}",
+            payload, timeout=10.0)
+    except NativeProxyError as e:
+        return 0, {"error": e.detail}
+    try:
+        return status, (json.loads(body) if body else {})
+    except json.JSONDecodeError:
+        return status, {}
+
+
 def get_prompts(session_id: str) -> tuple[int, dict]:
     """原生服务的 prompt 队列状态（{active, queued}）。失败回 (0, {})。"""
     try:

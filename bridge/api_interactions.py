@@ -38,12 +38,32 @@ def _clean(entry: dict, keys=_INTERNAL_KEYS) -> dict:
 
 # ---------- interactions：pending 审批+问答合并视图 ----------
 
+def _canon(session_id: str) -> str:
+    from .api_sessions import _canon_sid
+    return _canon_sid(session_id)
+
+
 @router.get("/{session_id}/interactions")
 def list_interactions(session_id: str, status: str = Query("")):
     if status != "pending":
         return envelope({"items": []})
+    session_id = _canon(session_id)
     sess = _registry().sessions.get(session_id)
     if not sess:
+        # HOTFIX 2026-11-28：native 会话的 pending interactions 由原生服务
+        # 持有——registry 无档时透传原生（此前恒空，native 审批/问答卡在
+        # app 完全不可见、无法选择，owner 75a4a89e 实证）。
+        if backend.is_kimi():
+            from . import kimi_native_proxy as _knp
+            items = []
+            for it in _knp.list_interactions(session_id):
+                items.append({
+                    "interaction_id": it.get("interaction_id", ""),
+                    "kind": it.get("kind", "approval"),
+                    "request": it.get("request") or {},
+                    "created_at": it.get("created_at", ""),
+                })
+            return envelope({"items": items})
         return envelope({"items": []})
     items = []
     for e in getattr(sess, "pending_approvals", {}).values():
@@ -67,6 +87,7 @@ def list_interactions(session_id: str, status: str = Query("")):
 def respond_interaction(session_id: str, interaction_id: str, body: dict):
     """2.7.0 统一响应入口：body 带 kind（approval/question），
     按 id 实际归属分派（kind 缺失时兜底）。"""
+    session_id = _canon(session_id)
     sess = _registry().sessions.get(session_id)
     pending_q = getattr(sess, "pending_questions", {}) if sess else {}
     pending_a = getattr(sess, "pending_approvals", {}) if sess else {}
@@ -75,6 +96,12 @@ def respond_interaction(session_id: str, interaction_id: str, body: dict):
     elif interaction_id in pending_a:
         ok = sess.decide_approval(interaction_id,
                                   (body or {}).get("decision") == "approved")
+    elif backend.is_kimi() and not sess:
+        # native 会话：应答透传原生（body 与原生 2.7.0 同构：kind+decision/answers）
+        from . import kimi_native_proxy as _knp
+        _st, _resp = _knp.respond_interaction(session_id, interaction_id,
+                                              body or {})
+        ok = _st == 200 and (_resp.get("code") in (0, None))
     elif (body or {}).get("kind") == "question":
         ok = False
     else:
