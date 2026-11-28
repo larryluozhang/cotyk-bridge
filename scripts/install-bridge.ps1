@@ -86,7 +86,7 @@ if (-not $Version -and $PackagePath) {
 }
 if (-not $Version) {
   try {
-    $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -TimeoutSec 30
+    $rel = (curl.exe -s -m 30 "https://api.github.com/repos/$Repo/releases/latest" | ConvertFrom-Json)
     $Version = $rel.tag_name -replace '^v', ''
   } catch {
     Fail "无法获取最新版本 (GitHub API 不可达): $_`n  请用 -Version <ver> 显式指定, 或 -PackagePath 指向本地包"
@@ -113,7 +113,7 @@ if ($PackagePath) {
   } else {
     # 无 sidecar: 尝试从 release 基地址补拉; 拉不到则拒绝安装 (sha256 校验不可跳过)
     try {
-      Invoke-WebRequest -Uri "$ReleaseBaseUrl/$pkgName.sha256" -OutFile $shaPath -TimeoutSec 30
+      curl.exe -s -m 30 -o $shaPath "$ReleaseBaseUrl/$pkgName.sha256"; if ($LASTEXITCODE -ne 0) { throw "sha256 下载失败(curl $LASTEXITCODE)" }
     } catch {
       Fail "本地包缺少 .sha256 校验文件且无法从 $ReleaseBaseUrl 补拉。`n  请将 $pkgName.sha256 放到包同目录, 或确认包来源可信后重跑"
     }
@@ -124,8 +124,8 @@ if ($PackagePath) {
 } else {
   Log "下载 $ReleaseBaseUrl/$pkgName ..."
   try {
-    Invoke-WebRequest -Uri "$ReleaseBaseUrl/$pkgName" -OutFile $zipPath -TimeoutSec 600
-    Invoke-WebRequest -Uri "$ReleaseBaseUrl/$pkgName.sha256" -OutFile $shaPath -TimeoutSec 60
+    curl.exe -s -m 600 -o $zipPath "$ReleaseBaseUrl/$pkgName"; if ($LASTEXITCODE -ne 0) { throw "发行包下载失败(curl $LASTEXITCODE)" }
+    curl.exe -s -m 60 -o $shaPath "$ReleaseBaseUrl/$pkgName.sha256"; if ($LASTEXITCODE -ne 0) { throw "sha256 下载失败(curl $LASTEXITCODE)" }
   } catch {
     Fail "下载失败: $_`n  GitHub 不可达时: 手工下载 $pkgName 与 .sha256 后用 -PackagePath 指定"
   }
@@ -436,8 +436,12 @@ if ($needRegister) {
     $cbHeaders = @{}
     if ($InstallToken) { $cbHeaders["X-Install-Token"] = $InstallToken }
     try {
-      Invoke-RestMethod -Uri $cbUrl -Method Post -Body $cbBody `
-        -ContentType "application/json" -Headers $cbHeaders -TimeoutSec 15 | Out-Null
+      # 回调走 curl.exe（同理绕目标机死代理）；X-Install-Token 经头传
+      $cbArgs = @('-s','-m','15','-X','POST','-H','Content-Type: application/json')
+      foreach ($k in $cbHeaders.Keys) { $cbArgs += @('-H', "$k`: $($cbHeaders[$k])") }
+      $cbArgs += @('-d', $cbBody, $cbUrl)
+      $cbOut = & curl.exe @cbArgs
+      if ($LASTEXITCODE -ne 0) { throw "registry callback curl failed ($LASTEXITCODE)" }
       Log "注册表回调成功: $cbUrl"
       $callbackDone = $true
     } catch {
