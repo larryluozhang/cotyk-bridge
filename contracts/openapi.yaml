@@ -329,7 +329,7 @@ paths:
         - {name: deleted_only, in: query, schema: {type: boolean, default: false}}
       responses:
         "200":
-          description: "data={items:[SessionSummary], total}（软删后仍有活动的 claude 会话自动恢复）"
+          description: "data={items:[SessionSummary], total}（软删后仍有活动的 claude 会话自动恢复）；每项含 permission_mode/model（session_meta 运行方式真源，空串=未知，客户端自行回落）"
           content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
         "401": {$ref: "#/components/responses/Envelope401"}
     post:
@@ -364,7 +364,7 @@ paths:
       parameters: [$ref: "#/components/parameters/SessionId"]
       responses:
         "200":
-          description: "data={id, backend, busy, usage:{context_tokens, context_limit}}；backend 为空表示 meta 无归属标记（调度器重派须以此校验归属）"
+          description: "data={id, backend, busy, usage:{context_tokens, context_limit}, permission_mode, model}；backend 为空表示 meta 无归属标记（调度器重派须以此校验归属）；permission_mode/model 取自 session_meta 真源，空串=未知"
           content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
         "401": {$ref: "#/components/responses/Envelope401"}
   /api/v1/sessions/{session_id}/messages:

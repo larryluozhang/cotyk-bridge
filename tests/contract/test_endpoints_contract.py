@@ -195,7 +195,9 @@ def test_sessions_list(client):
         # codex 后端（本测试环境默认）经 codex_backend.list_sessions 取数，
         # 不含 origin/dispatch_id；kimi/claude 桥自管分支带 origin
         expected = {"id", "title", "last_prompt", "updated_at", "busy",
-                    "workspace_id", "pending_interaction"}
+                    "workspace_id", "pending_interaction",
+                    # session-runtime-state-01：会话级运行方式真源下发
+                    "permission_mode", "model"}
         if "dispatch_id" in s:
             expected.add("dispatch_id")
         if "origin" in s:
@@ -212,7 +214,8 @@ def test_session_lifecycle(client):
     sid = created["id"]
 
     info = _ok(client.get(f"/api/v1/sessions/{sid}", headers=AUTH))
-    assert set(info.keys()) == {"id", "backend", "busy", "usage"}
+    assert set(info.keys()) == {"id", "backend", "busy", "usage",
+                                "permission_mode", "model"}
     assert set(info["usage"].keys()) == {"context_tokens", "context_limit"}
 
     msgs = _ok(client.get(f"/api/v1/sessions/{sid}/messages", headers=AUTH))
