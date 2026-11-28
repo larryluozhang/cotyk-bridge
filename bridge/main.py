@@ -70,10 +70,17 @@ async def _startup():
             logging.getLogger("uvicorn").warning(
                 "worktree recover: %s", "; ".join(report))
     asyncio.create_task(asyncio.to_thread(_recover))
+    # kimi-native-watcher-01：native 会话忙闲 watcher——原生 activity 翻面
+    # 合成与 claude 同款 WS work_changed 推送（app 目录徽章实时翻面）。
+    # 仅 backend.is_kimi() 时启动，其余后端零行为变化。
+    from . import kimi_native_watcher
+    kimi_native_watcher.start()
 
 
 @app.on_event("shutdown")
 async def _shutdown():
+    from . import kimi_native_watcher
+    await kimi_native_watcher.stop()
     advertiser.stop()
 
 
