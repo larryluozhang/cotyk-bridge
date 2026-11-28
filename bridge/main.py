@@ -9,6 +9,7 @@ token 在 ~/.claude-bridge/token（首启自动生成，600）。
 from __future__ import annotations
 
 from fastapi import FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
 
 from . import api_devices, api_executions, api_grants, api_interactions, api_interact, api_misc, api_sessions, authz, ws
 from .config import ensure_dirs, load_token
@@ -16,6 +17,9 @@ from .mdns_discovery import advertiser
 from .registry import registry
 
 app = FastAPI(title="claude-bridge")
+# 2026-11-29 手机端加载根治：turns 单页 2.9MB JSON，gzip 后 ~0.4MB——
+# tailscale 中继下手机 30s 读超时的直接解法（OkHttp/浏览器透明解压）
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 TOKEN = load_token()
 ensure_dirs()
