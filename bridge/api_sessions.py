@@ -37,6 +37,26 @@ def _registry():
 
 router = APIRouter(prefix="/api/v1")
 
+def _canon_sid(session_id: str) -> str:
+    """kimi 裸 uuid → session_ 前缀正典 id（2026-11-28 孪生会话黑洞根治）。
+
+    native 会话真身是 session_<uuid>；客户端某些路径用裸 uuid 访问时，
+    桥会为裸 id 建独立 meta（列表出现"（未命名会话）"孪生），发送被
+    _route_native_prompt 判成非 native → 落 SDK 空壳（200 但消息进黑洞，
+    owner 实证）。凡裸 id 能匹配到 native 档案目录即归一到正典 id。
+    """
+    if backend.is_kimi() and not session_id.startswith(("session_", "ses_")):
+        from . import wire_canonical as _wc
+        cand = "session_" + session_id
+        try:
+            if _wc.find_session_dir(cand):
+                return cand
+        except Exception:
+            pass
+    return session_id
+
+
+
 
 # ---------- 搜索（kimi 原生 /search 的 bridge 实现：标题 + 转录内容子串匹配） ----------
 
@@ -763,6 +783,7 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
 @router.post("/sessions/{session_id}/prompts")
 async def send_prompt(session_id: str, body: dict):
     """发送 prompt。busy 时入队；image 块 file_id → base64 注入。"""
+    session_id = _canon_sid(session_id)
     from . import filecache
     content = []
     for b in body.get("content") or []:
@@ -981,7 +1002,7 @@ def list_prompts(session_id: str, status: str = Query("")):
 
 @router.get("/sessions/{session_id}/profile")
 def get_profile(session_id: str):
-    m = session_meta.get(session_id)
+    m = session_meta.get(_canon_sid(session_id))
     return envelope(
         {
             "agent_config": {
@@ -1022,6 +1043,7 @@ def rename_session_title(session_id: str, body: dict):
 
 @router.post("/sessions/{session_id}/profile")
 def update_profile(session_id: str, body: dict):
+    session_id = _canon_sid(session_id)
     fields = {}
     if "title" in body:  # v0.7.0 约定：rename 走顶层 title
         fields["title"] = body["title"]
