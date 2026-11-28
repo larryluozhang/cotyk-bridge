@@ -30,6 +30,12 @@ param(
   [string]$Realm = ""                          # realm ID
 )
 $ErrorActionPreference = "Stop"
+# 目标机"系统代理启用但代理进程未运行"是国内家庭机常见态（X1 7890 实证）：
+# uv/reqwest 会走注册表代理 → 10061 全灭。安装全程直连 + PyPI 走清华镜像
+# （可用 UV_DEFAULT_INDEX 环境变量覆盖）。
+$env:HTTP_PROXY = $null; $env:HTTPS_PROXY = $null; $env:ALL_PROXY = $null
+$env:NO_PROXY = "*"
+if (-not $env:UV_DEFAULT_INDEX) { $env:UV_DEFAULT_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple" }
 $ProgressPreference = "SilentlyContinue"   # IWR 进度条拖慢大文件下载
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
