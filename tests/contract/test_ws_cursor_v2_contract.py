@@ -287,3 +287,92 @@ def test_replay_window_boundary(server, token):
         log.replay(oldest - 1)  # 不抛、不 None
         assert log.replay(oldest - 2) is None  # 再往前一位即超窗
     _run(go())
+
+
+def test_native_watcher_synthesizes_work_changed(server, token):
+    """kimi-native-watcher-01 端到端：假原生快照翻面 → 订阅客户端收到
+    与 claude 款逐字段一致的 work_changed 帧（v3 envelope + v2 旧帧双形态）。
+
+    快照序列 [idle, turn, idle]：首轮建基线不广播，之后每次翻面各广播
+    一次——订阅该 session 的连接在翻面后即时收到 busy=true/false。
+    """
+    from bridge import kimi_native_watcher as w
+
+    async def go():
+        url, loop = server
+        sid = "s-native-watch"
+        ws = await _connect(url, token)
+        await _recv_json(ws)  # server_hello
+        await ws.send(json.dumps({"type": "client_hello", "id": "1"}))
+        await _recv_json(ws)  # ack
+        await ws.send(json.dumps({"type": "subscribe_v3",
+                                  "payload": {"session_id": sid}}))
+        sub = await _recv_json(ws)
+        assert sub["type"] == "subscribed"
+
+        # 假原生快照序列：idle（基线）→ turn（翻面 busy）→ idle（翻面空闲）
+        seq = [{sid: {"activity": "idle", "pending_interaction": "none"}},
+               {sid: {"activity": "turn", "pending_interaction": "none"}},
+               {sid: {"activity": "idle", "pending_interaction": "none"}}]
+        # watcher 跑在服务端 loop（生产形态：与 WS 订阅连接同 loop，
+        # 默认 broadcast_fn=hub.work_changed 直接命中该连接的 hub）。
+        watcher = w.NativeWatcher(
+            snapshot_fn=lambda: seq.pop(0),
+            interval_fn=lambda: 3.0,
+            sleep_fn=lambda d: asyncio.sleep(0))
+
+        async def _poll_and_flush():
+            await watcher._poll_once()
+            await watcher.flush()
+
+        for _ in range(3):  # 快照序列长度（seq 被 snapshot_fn 原地消费）
+            asyncio.run_coroutine_threadsafe(_poll_and_flush(),
+                                             loop).result(timeout=5)
+            await asyncio.sleep(0.05)  # 服务端 loop 落帧
+        e1 = await _recv_json(ws)
+        e2 = await _recv_json(ws)
+        # 与 claude 款（hub.work_changed 产出）逐字段一致
+        assert e1["type"] == "session.event" and e1["session_id"] == sid
+        assert e1["turn_id"] == "current"
+        assert e1["op"] == {"op": "work.changed", "busy": True}
+        assert e2["op"] == {"op": "work.changed", "busy": False}
+        assert e1["seq"] == 1 and e2["seq"] == 2
+        assert e1["event_id"] == f"{sid}:1"
+        ws.close()
+    _run(go())
+
+
+def test_native_watcher_v2_legacy_frame(server, token):
+    """v2 旧客户端同样零改动消费：watcher 合成事件 → 旧 work_changed 帧。"""
+    from bridge import kimi_native_watcher as w
+
+    async def go():
+        url, loop = server
+        sid = "s-native-v2"
+        ws = await _connect(url, token)
+        await _recv_json(ws)
+        await ws.send(json.dumps({"type": "subscribe_v2",
+                                  "payload": {"session_id": sid}}))
+        await _recv_json(ws)  # ack
+        await _recv_json(ws)  # transcript.reset
+
+        seq = [{sid: {"activity": "idle", "pending_interaction": "none"}},
+               {sid: {"activity": "turn", "pending_interaction": "none"}}]
+        watcher = w.NativeWatcher(
+            snapshot_fn=lambda: seq.pop(0),
+            interval_fn=lambda: 3.0,
+            sleep_fn=lambda d: asyncio.sleep(0))
+
+        async def _poll_and_flush():
+            await watcher._poll_once()
+            await watcher.flush()
+
+        for _ in range(2):
+            asyncio.run_coroutine_threadsafe(_poll_and_flush(),
+                                             loop).result(timeout=5)
+            await asyncio.sleep(0.05)
+        wf = await _recv_json(ws)
+        assert wf == {"type": "event.session.work_changed",
+                      "payload": {"busy": True}}
+        ws.close()
+    _run(go())
