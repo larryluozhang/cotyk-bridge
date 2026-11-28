@@ -62,6 +62,15 @@ _DEFAULTS = {
     # native :58627 整店端出时同 ID 会话会同时出现在两处；native 列表
     # 应过滤 bridge_owned=1，或 app 侧跨档案按会话 ID 合并展示。
     "origin": "",
+    # 会话级运行方式真源（2026-11-29 session-runtime-state-01）：每次
+    # POST /sessions/{id}/prompts 被受理时记录本次实际生效值，GET 列表/详情
+    # 下发给所有客户端——此前权限模式/模型只是各端本地 Prefs 档案偏好、
+    # 发送时随 prompt 携带，谁发谁覆盖，多端显示各说各话。
+    # last_permission_mode：空串=未知（native 存量会话从未经桥受理 prompt，
+    # 不做臆测回填，客户端自行回落）。
+    "last_permission_mode": "",
+    # last_model：空串=未知（同上；body 未带 model 时如实记空=服务端默认）。
+    "last_model": "",
 }
 
 

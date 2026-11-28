@@ -264,6 +264,14 @@ def _origin_of(m: dict, sid: str) -> str:
     return "native"
 
 
+def _last_run_fields(m: dict) -> dict:
+    """会话级运行方式（session_meta 真源）随列表/详情下发：
+    last_permission_mode / last_model，空串=未知——native 存量会话从未经桥
+    受理 prompt 时保持空，不做臆测回填，由客户端决定回落。"""
+    return {"permission_mode": m.get("last_permission_mode") or "",
+            "model": m.get("last_model") or ""}
+
+
 @router.get("/sessions")
 async def list_sessions(
     page_size: int = Query(50),
@@ -342,6 +350,7 @@ async def list_sessions(
                     "dispatch_id": m["dispatch_id"],
                     "pending_interaction": _merged_pending(sid),
                     "origin": origin,
+                    **_last_run_fields(m),
                 }
             )
         # 同店双视图（2026-11-24）：SDK 会话与 native 同落 ~/.kimi-code，
@@ -385,12 +394,16 @@ async def list_sessions(
                 "dispatch_id": "",
                 "pending_interaction": _merged_pending(n["id"]),
                 "origin": origin,
+                **_last_run_fields(meta),
             })
         items.sort(key=lambda x: x["updated_at"], reverse=True)
         return envelope({"items": items[:page_size], "total": len(items)})
     if backend.is_codex():
         items = await backend.list_sessions(
             page_size, include_archive, archived_only, deleted_only)
+        # codex_backend 按 meta 构造列表但不带运行方式字段——与详情端点同口径补齐
+        for it in items:
+            it.update(_last_run_fields(session_meta.get(it["id"])))
         return envelope({"items": items, "total": len(items)})
     if backend.is_kimi():
         # kimi（ACP 子进程会话）无 jsonl：从桥侧 session_meta 全量列。
@@ -417,6 +430,7 @@ async def list_sessions(
                                  else (m.get("workspace_id") or "")),
                 "dispatch_id": m.get("dispatch_id") or "",
                 "pending_interaction": _registry().pending_interaction(f.stem),
+                **_last_run_fields(m),
             })
         items.sort(key=lambda x: x["updated_at"], reverse=True)
         return envelope({"items": items[:page_size], "total": len(items)})
@@ -444,6 +458,7 @@ async def list_sessions(
                 "dispatch_id": session_meta.get(s["id"])["dispatch_id"],
                 "pending_interaction": _registry().pending_interaction(s["id"]),
                 "origin": _origin_of(session_meta.get(s["id"]), s["id"]),
+                **_last_run_fields(meta),
             }
         )
     # bridge 侧新建但尚无 jsonl 的会话（M2 才有内容）；按当前查询模式同样过滤 archived/deleted
@@ -470,6 +485,7 @@ async def list_sessions(
                 "dispatch_id": m["dispatch_id"],
                 "pending_interaction": _registry().pending_interaction(sid),
                 "origin": _origin_of(m, sid),
+                **_last_run_fields(m),
             }
         )
     items = items[:page_size]
@@ -611,7 +627,8 @@ async def close_worktree(session_id: str, body: dict):
 async def get_session(session_id: str):
     # backend 归属：claude/codex 共享 session meta 池，"会话存在"跨后端失真
     # （2026-11-17 路由漂移事故），调度器重派须以此字段校验归属
-    meta_backend = session_meta.get(session_id).get("backend") or ""
+    meta = session_meta.get(session_id)
+    meta_backend = meta.get("backend") or ""
     # 不回落进程身份：共享 meta 池下"查不到归属"必须如实报未知，
     # 否则 codex 桥会把无标记的 claude 会话说成自己的（2026-11-17 二次事故）
     owned = meta_backend
@@ -619,7 +636,8 @@ async def get_session(session_id: str):
         tokens, limit = await backend.session_usage(session_id)
         return envelope({"id": session_id, "backend": owned,
                          "busy": _registry().busy(session_id),
-                         "usage": {"context_tokens": tokens, "context_limit": limit}})
+                         "usage": {"context_tokens": tokens, "context_limit": limit},
+                         **_last_run_fields(meta)})
     tokens, limit = jsonl_store.session_usage(session_id)
     # busy：调度器监控/完成检测依赖此字段——曾缺失导致 session_info 永远
     # busy=False → 租约永不续期 + 完成翻转永不触发（2026-11-18 AUTO-1
@@ -637,7 +655,8 @@ async def get_session(session_id: str):
     return envelope(
         {"id": session_id, "backend": owned,
          "busy": _registry().busy(session_id) or native_busy,
-         "usage": {"context_tokens": tokens, "context_limit": limit}}
+         "usage": {"context_tokens": tokens, "context_limit": limit},
+         **_last_run_fields(meta)}
     )
 
 
@@ -771,7 +790,14 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
                 {"status": "native_rejected", "native_status": e.status},
                 code=50202,
                 msg=f"原生服务拒绝：{native_msg}"))
-    # 原生已受理（status: running/queued）：透传原生响应 data
+    # 原生已受理（status: running/queued）：透传原生响应 data。
+    # 受理即记录本次实际生效的 permission_mode/model 进 session_meta
+    # （会话级运行方式真源，列表/详情下发）——仅在拿到原生 2xx 响应后
+    # 写，失败路径（上方 503/5xx/4xx 提前 return）不记。
+    session_meta.update(
+        session_id,
+        last_permission_mode=body.get("permission_mode") or "manual",
+        last_model=(body.get("model") or "").strip())
     data = parsed.get("data") if isinstance(parsed, dict) else None
     if isinstance(data, dict):
         data.setdefault("status", "running")
@@ -824,15 +850,21 @@ async def send_prompt(session_id: str, body: dict):
         # 代理后本不触发（上方已 return），此处加防御断言；且 title_pinned
         # 的用户显式命名绝不被覆盖（空壳 bug 期间用户命令文本曾被写进
         # meta 标题，数据污染前科）。
-        # 断言口径：meta 有档、判定为 native 且不在 SDK registry——即
-        # _route_native_prompt 本应代理却漏判到达此处的会话。bridge_owned
-        # 打标（同店档案存在也合法）与全新会话（meta 无档的新建场景）
-        # 均不算 native 证据。
+        # 断言口径：meta 有档、判定为 native 且非"注册表在册或桥已代理过"
+        # ——即 _route_native_prompt 本应代理却漏判到达此处的会话。
+        # bridge_owned 打标（同店档案存在也合法）与全新会话（meta 无档的
+        # 新建场景）均不算 native 证据。
+        # HOTFIX 2026-11-29：桥从未代理过的存量 native 会话经桥续聊后，
+        # _route_native_prompt 代理分支已把 last_* 写进 meta（建 meta 档）
+        # 而 origin 仍空、SDK 注册表永远不在册——第二条 prompt 到达此处
+        # 被旧口径误判 native 漏判，assert 炸断续聊（本次任务实证）。
+        # last_permission_mode 非空即"桥已代理过"的铁证，豁免断言。
         m = session_meta.get(session_id)
         if session_meta.exists(session_id):
             assert not (
                 _origin_of(m, session_id) == "native"
                 and session_id not in getattr(_registry(), "sessions", {})
+                and not m.get("last_permission_mode")
             ), \
                 f"auto-name must not run for native session {session_id}"
         if not m.get("title") and not m.get("title_pinned"):
@@ -841,15 +873,22 @@ async def send_prompt(session_id: str, body: dict):
             if first_txt:
                 session_meta.update(session_id, title=first_txt.split("\n")[0][:30])
     sess = _registry().get(session_id)
+    # prompt 显式带 > 桥 meta（app 显式设置过）> manual（SDK 会话无 CLI 侧）
+    _meta = session_meta.get(session_id)
+    eff_mode = body.get("permission_mode") or (
+        _meta["permission_mode"] if _meta.get("permission_mode_set") else "manual")
+    eff_model = body.get("model") or ""
     status = await sess.send(
         content=content,
-        model=body.get("model") or "",
+        model=eff_model,
         plan_mode=bool(body.get("plan_mode", False)),
-        # prompt 显式带 > 桥 meta（app 显式设置过）> manual（SDK 会话无 CLI 侧）
-        permission_mode=body.get("permission_mode") or (
-            session_meta.get(session_id)["permission_mode"]
-            if session_meta.get(session_id).get("permission_mode_set") else "manual"),
+        permission_mode=eff_mode,
     )
+    # 受理即记录实际生效值进 session_meta（会话级运行方式真源）；
+    # claude/codex/kimi 的 send 均汇聚此端点，一处记录三端同源。
+    session_meta.update(session_id,
+                        last_permission_mode=eff_mode,
+                        last_model=eff_model)
     return envelope({"status": status})
 
 

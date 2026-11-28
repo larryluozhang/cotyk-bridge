@@ -4,6 +4,23 @@
 
 ## Unreleased
 
+## 1.3.0 (2026-11-29)
+
+### Added
+- 会话级运行方式真源（session-runtime-state-01）：权限模式/模型不再是各客户端
+  本地 Prefs 各说各话——每次 `POST /sessions/{id}/prompts` 被受理时把本次实际
+  生效值写入 `session_meta`（`last_permission_mode`/`last_model`，默认空串=未知），
+  `GET /sessions` 列表项与 `GET /sessions/{id}` 详情统一下发 `permission_mode`/`model`
+  两字段（空串原样下发=未知，客户端自行回落）。claude/codex/kimi SDK 发送与
+  kimi native 代理转发两条受理路径同口径记录；native 存量会话（桥从未代理过
+  prompt）保持空值不臆测回填；旧格式 meta 档（无 last_* 键）读出空串、经 update
+  回写自动补齐。
+
+### Fixed
+- kimi 防污染断言误炸：存量 native 会话经桥代理续聊后（meta 已建、origin 未打标、
+  不在 SDK 注册表），第二条 prompt 被 auto-name 防污染断言误判 native 漏判而
+  assert 失败、无法续聊——`last_permission_mode` 非空即"桥已代理过"铁证，豁免断言。
+
 ## 1.2.0 (2026-11-29)
 - native 忙闲 watcher：原生 activity 翻面合成 claude 同款 WS work_changed 推送——app 目录徽章秒级实时（native-ws-watch-01，app 端零改动）
 - turns 聚合保留 thinking/tool_call 类型（操作过程与正文分层渲染）
