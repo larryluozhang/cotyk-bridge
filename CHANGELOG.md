@@ -4,6 +4,23 @@
 
 ## Unreleased
 
+## 1.1.0 (2026-11-28)
+
+### Added
+- native 会话续聊代理（kimi_native_proxy：转发 :58627，路由权威判定=档案目录存在）
+- 列表/详情合并原生忙闲与待交互（双端"运行中"标识根治）
+- /prompts 透传原生 active/queued（app 外部 turn 发现链）
+- 会话标题首锁 + PATCH /sessions/{id}/title 重命名 API
+- 权限模式三态（permission_mode_set：未设置/显式manual/显式放权），未设置不再强灌 manual
+- Windows claude.exe 三级路径解析；install-bridge.ps1/uninstall + uv 发行目录（九场景 9/9）
+
+### Fixed
+- wire_canonical 三层性能根治：tool.result 回填就地 mutation（废整表重建 9.4s/次）、
+  挂起工具卡队列有界化（6483 张积压致 finalize 10.4s/轮询）、turns 端点接缓存（10-15s→毫秒）
+- get_messages/turns 解析挪 asyncio.to_thread（事件循环冻结致发送 30s 超时）
+- 解析缓存上限 32→64（预热 50 曾被首个 miss 全清）
+
+
 ### Managed Exec（2026-11-24）
 
 - **execution 注册表**：`bridge/execution_registry.py`——executions 表（文件持久化）：
