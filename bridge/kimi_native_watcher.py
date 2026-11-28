@@ -45,7 +45,7 @@ _WARN_THROTTLE_S = 60.0
 
 def _interval() -> float:
     try:
-        v = float({{SECRET_vj1qyen7}}("BRIDGE_NATIVE_WATCHER_INTERVAL_S", ""))
+        v = float(os.environ.get("BRIDGE_NATIVE_WATCHER_INTERVAL_S", ""))
     except ValueError:
         return _DEFAULT_INTERVAL_S
     return min(5.0, max(3.0, v))
