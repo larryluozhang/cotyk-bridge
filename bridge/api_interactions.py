@@ -132,18 +132,27 @@ def _to_turn_item(entry: dict) -> dict:
     # 丢弃非 user/assistant 项（只见干净正文）。原生 2.7.0 同语义
     # （其 type=reasoning/tool_call，此处按客户端已实现的字面量下发）。
     if role == "thinking":
+        # turns 视图截断（2026-11-29 手机端加载根治）：大会话单页 3.4MB，
+        # 手机 tailscale 中继 30s 读不完必超时；思考默认折叠展示，1.2KB 足够
+        t = "\n".join(text_parts)
+        if len(t) > 1200:
+            t = t[:1200] + "\n…（思考截断，全文见消息流）"
         return {
             "item_id": entry.get("id", ""),
             "type": "thinking",
-            "text": "\n".join(text_parts),
+            "text": t,
             "created_at": entry.get("created_at", ""),
         }
     if role == "tool":
         done = bool(entry.get("tool_done", True))
+        # 工具卡只展示摘要，2KB 封顶（同上手机端实测）
+        t = "\n".join(text_parts)
+        if len(t) > 2000:
+            t = t[:2000] + "\n…（输出截断，全文见消息流）"
         return {
             "item_id": entry.get("id", ""),
             "type": "tool_call",
-            "text": "\n".join(text_parts),
+            "text": t,
             "created_at": entry.get("created_at", ""),
             "name": entry.get("tool_name", ""),
             "tool_name": entry.get("tool_name", ""),
