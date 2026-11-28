@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 *.egg-info/
 .venv*/
+
+# dist build output (release artifacts, not source)
+dist-uv-out/
