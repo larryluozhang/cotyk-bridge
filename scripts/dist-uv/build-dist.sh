@@ -25,8 +25,8 @@ SKIP_DOWNLOAD=false
 OUTPUT_DIR="dist-uv-out"
 VENDOR_SDK_WHEEL=""
 UV_VERSION="0.9.5"          # 钉版, 从 PyPI uv wheel 抽 uv.exe
-PYTHON_BUILD_TAG="20251110"  # python-build-standalone release tag
-CPYTHON_VER="3.12.12"        # python-build-standalone 内 CPython 版本
+PYTHON_BUILD_TAG="20261110"  # python-build-standalone release tag（原 20251110 为幻觉 tag，仓库不存在——首装即 404 实证修正）
+CPYTHON_VER="3.12.16"        # python-build-standalone 内 CPython 版本（随 tag 20261110）
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,7 +40,7 @@ done
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="$(mktemp -d /tmp/cotyk-dist-uv-XXXXXX)"
 DIST_ROOT="${BUILD_DIR}/Bridge"
-VENDOR_DIR="${BUILD_DIR}/vendor"
+VENDOR_DIR="${DIST_VENDOR_DIR:-${BUILD_DIR}/vendor}"  # 环境变量可注入预下载（网络受限环境）
 mkdir -p "${DIST_ROOT}"/{bin,python,versions/"${VERSION}"/app,config,logs} "${VENDOR_DIR}"
 
 echo "=== COTYK Bridge uv dist builder ==="
@@ -61,7 +61,10 @@ if [[ ! -f "${VENDOR_DIR}/${UV_WHEEL}" ]]; then
   curl -sfL -m 120 -o "${VENDOR_DIR}/${UV_WHEEL}" "${UV_URL}"
 fi
 unzip -o -q "${VENDOR_DIR}/${UV_WHEEL}" -d "${VENDOR_DIR}/uv-extract"
-cp "${VENDOR_DIR}/uv-extract/uv.exe" "${DIST_ROOT}/bin/uv.exe"
+# uv.exe 在 wheel 的 <ver>.data/scripts/ 子目录，不在根（原路径从未跑通实证）
+UV_EXE=$(find "${VENDOR_DIR}/uv-extract" -name "uv.exe" | head -1)
+[[ -n "${UV_EXE}" ]] || { echo "  uv.exe not found in wheel" >&2; exit 1; }
+cp "${UV_EXE}" "${DIST_ROOT}/bin/uv.exe"
 echo "  -> bin/uv.exe OK"
 
 # ── 2. CPython 3.12 standalone (win amd64) ─────────────────────────
@@ -124,8 +127,9 @@ fi
 
 cd "${DIST_ROOT}/versions/${VERSION}"
 # 生成跨平台 lock (macOS 上锁 win amd64)
-uv lock --python 3.12 \
-  --python-platform x86_64-pc-windows-msvc 2>&1 | tail -5
+# uv 0.9.x：lock 默认全域解析（覆盖 win），--python-platform 非 lock 参数（原写法
+# 从未跑通实证）；解释器用构建机已有的 3.12（kimi-sdk venv）
+uv lock --python "${UV_LOCK_PYTHON:-3.12}" 2>&1 | tail -5
 echo "  -> uv.lock OK ($(grep -c 'name = ' uv.lock 2>/dev/null || echo '?') packages)"
 
 # ── 5. .venv (win amd64, 离线安装) ────────────────────────────────

@@ -8,8 +8,8 @@ dependencies = [
     # （~/kimi-mobile-app/bridge/.venv pip freeze）。详见 docs/migrations/mac-9101-rca-venv.md。
     "fastapi>=0.141.1,<0.142",
     "starlette>=1.6.0,<1.7",
-    "pydantic>=2.13.5,<2.14",
-    "pydantic-core>=2.46.5,<2.47",
+    "pydantic>=2.12.5,<2.14",  # 下界对齐 kimi-agent-sdk==0.0.6 的硬钉（生产 venv 实际 2.12.5；原 >=2.13.5 与 SDK 无解共存，lock 必炸实证）
+    "pydantic-core>=2.41.4,<2.47",
     "anyio>=4.15.1,<4.16",
     "click>=8.5.0,<8.6",
     "idna>=3.19,<3.20",
