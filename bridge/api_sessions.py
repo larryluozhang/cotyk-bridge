@@ -711,11 +711,17 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
         if not known:
             return None
     try:
+        # 模式优先级：prompt 显式带 > 桥 meta（用户曾在 app 显式设置）> 省略
+        # （原生保持 CLI 侧所设）。此前缺省强灌 "manual"——CLI 设的放权被
+        # 每条 app 消息打回"始终询问"（2026-11-28 owner 实证）。
+        _meta = session_meta.get(session_id)
+        _mode = (body.get("permission_mode")
+                 or (_meta["permission_mode"] if _meta.get("permission_mode_set") else ""))
         _status, parsed = await asyncio.to_thread(
             kimi_native_proxy.send_prompt,
             session_id, content,
             (body.get("model") or "").strip(),
-            body.get("permission_mode") or "manual")
+            _mode)
     except kimi_native_proxy.NativeProxyError as e:
         log = logging.getLogger("uvicorn")
         if e.status is None:
@@ -818,7 +824,10 @@ async def send_prompt(session_id: str, body: dict):
         content=content,
         model=body.get("model") or "",
         plan_mode=bool(body.get("plan_mode", False)),
-        permission_mode=body.get("permission_mode") or "manual",
+        # prompt 显式带 > 桥 meta（app 显式设置过）> manual（SDK 会话无 CLI 侧）
+        permission_mode=body.get("permission_mode") or (
+            session_meta.get(session_id)["permission_mode"]
+            if session_meta.get(session_id).get("permission_mode_set") else "manual"),
     )
     return envelope({"status": status})
 
@@ -978,7 +987,9 @@ def get_profile(session_id: str):
             "agent_config": {
                 "plan_mode": m["plan_mode"],
                 "swarm_mode": False,
-                "permission_mode": m["permission_mode"],
+                # 未显式设置回 ""——app 显示"随服务端"且不随 prompt 代发，
+                # 原生会话保持 CLI 侧所设（模式回退根治，见 _DEFAULTS 注释）
+                "permission_mode": m["permission_mode"] if m.get("permission_mode_set") else "",
                 "model": m["model"],
                 "thinking": "",
                 "goal_objective": "",
@@ -1019,13 +1030,15 @@ def update_profile(session_id: str, body: dict):
     for k in ("plan_mode", "permission_mode", "model"):
         if k in ac:
             fields[k] = ac[k]
+    if "permission_mode" in ac:
+        fields["permission_mode_set"] = True  # 显式设置标记（见 _DEFAULTS 注释）
     m = session_meta.update(session_id, **fields)
     return envelope(
         {
             "agent_config": {
                 "plan_mode": m["plan_mode"],
                 "swarm_mode": False,
-                "permission_mode": m["permission_mode"],
+                "permission_mode": m["permission_mode"] if m.get("permission_mode_set") else "",
                 "model": m["model"],
                 "thinking": "",
                 "goal_objective": "",

@@ -22,6 +22,12 @@ _DEFAULTS = {
     "model": "",
     "plan_mode": False,
     "permission_mode": "manual",  # manual / auto / yolo
+    # 显式设置标记（2026-11-28 模式回退根治）：false=从未在 app 设置过——
+    # GET profile 回 ""（app 显示"随服务端"）、native 代理不代发模式
+    # （原生会话保持 CLI 侧所设）；true=用户显式设置，各路径以其为准。
+    # 此前默认 manual 被当作真实选择随每条 prompt 强灌原生，CLI 设的
+    # 放权模式每条消息被打回"始终询问"（owner 实证）。
+    "permission_mode_set": False,
     "archived": False,
     "deleted": False,  # 软删除标志（bridge-only；旧 JSON 文件无此键时 get() 缺省回填 false）
     "deleted_at": 0.0,  # 软删除时刻 epoch；旧数据缺省 0（jsonl 有新活动时自动恢复的判据）
