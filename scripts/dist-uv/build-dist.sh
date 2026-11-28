@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
 # build-dist.sh — 构建 COTYK Bridge uv 版 Windows 发行目录
 #
-# 产物布局（tar.gz 根 = %LOCALAPPDATA%/COTYK/Bridge/）:
+# 产物布局（zip 根 = Bridge/，解压即 %LOCALAPPDATA%/COTYK/Bridge/）:
 #   bin/uv.exe                        uv 包管理器 (win amd64, 从 PyPI uv wheel 抽取)
-#   python/cpython-3.12/              独立 CPython 3.12 (python-build-standalone 或 embed)
+#   python/                           独立 CPython 3.12 (python-build-standalone)
 #   versions/<ver>/app/               桥代码 (cotyk-bridge 包)
-#   versions/<ver>/pyproject.toml     钉版依赖声明
-#   versions/<ver>/uv.lock            全量锁定 (含 kimi-agent-sdk git 链)
-#   versions/<ver>/.venv/             锁定 venv (Scripts/python.exe)
+#   versions/<ver>/pyproject.toml     钉版依赖声明（真源=根 pyproject.toml）
+#   versions/<ver>/uv.lock            全量锁定 (含 kimi-agent-sdk 本地 wheel 链)
+#   versions/<ver>/wheels/            win amd64 wheels 缓存 (离线 uv sync 用)
 #   current.json                      {"version":"<ver>","updated_at":"..."}
 #   config/                           运行时配置 (空模板)
 #   logs/                             日志目录 (空)
 #
 # 用法:
 #   ./scripts/dist-uv/build-dist.sh <version> [--skip-download] [--output <dir>]
+# 环境变量:
+#   DIST_VENDOR_DIR    预置 vendor 目录 (uv win wheel / cpython tarball / SDK wheel)
+#   VENDOR_SDK_WHEEL   本地 kimi-agent-sdk wheel 路径 (GitHub 不可达时注入)
+#   UV_BIN             构建机 uv 二进制路径 (缺省 PATH 里的 uv)
 #
-# 依赖: macOS 构建机, uv>=0.5, curl, unzip, git
-# 网络: 需访问 PyPI + GitHub (SDK git 链); GitHub 不可达时走 --vendor-sdk 本地 wheel
+# 依赖: macOS 构建机, uv>=0.9, curl, unzip, git, python3, zip
+# 网络: PyPI 必需; kimi-agent-sdk 0.0.6 未发 PyPI, 必须经 vendor wheel 注入
 set -euo pipefail
 
 VERSION="${1:?usage: build-dist.sh <version> [--skip-download] [--output <dir>]}"
 shift
 SKIP_DOWNLOAD=false
 OUTPUT_DIR="dist-uv-out"
-VENDOR_SDK_WHEEL=""
+VENDOR_SDK_WHEEL="${VENDOR_SDK_WHEEL:-}"
 UV_VERSION="0.9.5"          # 钉版, 从 PyPI uv wheel 抽 uv.exe
 PYTHON_BUILD_TAG="20261110"  # python-build-standalone release tag（原 20251110 为幻觉 tag，仓库不存在——首装即 404 实证修正）
 CPYTHON_VER="3.12.16"        # python-build-standalone 内 CPython 版本（随 tag 20261110）
+UV_BIN="${UV_BIN:-uv}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -47,6 +52,7 @@ echo "=== COTYK Bridge uv dist builder ==="
 echo "  version : ${VERSION}"
 echo "  build   : ${BUILD_DIR}"
 echo "  output  : ${OUTPUT_DIR}"
+echo "  uv      : ${UV_BIN} ($(${UV_BIN} --version 2>/dev/null || echo MISSING))"
 echo ""
 
 # ── 1. uv.exe (win amd64) ──────────────────────────────────────────
@@ -84,70 +90,99 @@ echo "  -> python/ OK ($(du -sh "${DIST_ROOT}/python" | cut -f1))"
 # ── 3. app 代码 ────────────────────────────────────────────────────
 echo "[3/6] copying app code ..."
 cp -R "${REPO_ROOT}/bridge" "${DIST_ROOT}/versions/${VERSION}/app/bridge"
+find "${DIST_ROOT}/versions/${VERSION}/app" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 cp "${REPO_ROOT}/pyproject.toml" "${DIST_ROOT}/versions/${VERSION}/app/pyproject.toml"
 echo "  -> versions/${VERSION}/app/ OK"
 
-# ── 4. uv.lock (锁定依赖含 kimi-agent-sdk 链) ─────────────────────
+# ── 4. uv.lock (锁定依赖; 钉版真源 = 根 pyproject.toml) ───────────
+# 根 pyproject 钉版与生产 venv (~/.venvs/kimi-sdk, pydantic 2.12.5 基线) 对齐。
+# 原 step4 heredoc 整段钉版是幻觉版本 (fastapi>=0.141.1/starlette>=1.6/
+# click>=8.5/idna>=3.19/uvicorn>=0.52.4/websockets>=17.1 的区间端点与根
+# pyproject 漂移且高版本号在 PyPI 不存在——lock 必炸实证), 废弃 heredoc,
+# 直接复用根 pyproject 作为唯一钉版真源。
 echo "[4/6] generating uv.lock ..."
-cat > "${DIST_ROOT}/versions/${VERSION}/pyproject.toml" <<PYEOF
-[project]
-name = "cotyk-bridge"
-version = "${VERSION}"
-description = "COTYK Host Execution Service"
-requires-python = ">=3.12,<3.13"
-dependencies = [
-    "fastapi>=0.141.1,<0.142",
-    "starlette>=1.6.0,<1.7",
-    "pydantic>=2.13.5,<2.14",
-    "pydantic-core>=2.46.5,<2.47",
-    "anyio>=4.15.1,<4.16",
-    "click>=8.5.0,<8.6",
-    "idna>=3.19,<3.20",
-    "typing-inspection>=0.4.4,<0.4.5",
-    "uvicorn>=0.52.4,<0.53",
-    "websockets>=17.1,<17.2",
-    "python-multipart>=0.0.32,<0.0.33",
-    "pynacl>=1.5",
-    "tomli-w>=1.0",
-    "kimi-agent-sdk @ git+https://github.com/MoonshotAI/kimi-agent-sdk.git@ed4be6be5280d02191da88bbafb3f828dcd33d72#subdirectory=python",
-]
+VER_DIR="${DIST_ROOT}/versions/${VERSION}"
+cp "${REPO_ROOT}/pyproject.toml" "${VER_DIR}/pyproject.toml"
+# 发行包 Python 钉 3.12（打包的 standalone CPython）；根 pyproject >=3.11
+# 兼容生产 3.11 venv，dist 收窄到与打包解释器一致
+sed -i '' 's/^requires-python = .*/requires-python = ">=3.12,<3.13"/' \
+  "${VER_DIR}/pyproject.toml"
 
-[tool.setuptools]
-packages = ["bridge", "bridge.provider"]
+# SDK 依赖: kimi-agent-sdk 0.0.6 未发 PyPI (PyPI 最高 0.0.5 且依赖链
+# kimi-cli<1.13/kosong<0.43 与生产 kimi-cli 1.45/kosong 0.53 冲突),
+# GitHub git 链在构建/目标机均可能不可达——必须经本地 wheel 注入。
+# 注入: VENDOR_SDK_WHEEL 显式指定, 或 DIST_VENDOR_DIR 内自动发现。
+if [[ -z "${VENDOR_SDK_WHEEL}" && -f "${VENDOR_DIR}/kimi_agent_sdk-0.0.6-py3-none-any.whl" ]]; then
+  VENDOR_SDK_WHEEL="${VENDOR_DIR}/kimi_agent_sdk-0.0.6-py3-none-any.whl"
+fi
+if [[ -z "${VENDOR_SDK_WHEEL}" ]]; then
+  echo "  ERROR: kimi-agent-sdk 无可用 PyPI 版本且未提供本地 wheel" >&2
+  echo "         请置 VENDOR_SDK_WHEEL=<path> 或将 kimi_agent_sdk-0.0.6-py3-none-any.whl" >&2
+  echo "         放入 DIST_VENDOR_DIR (${VENDOR_DIR})" >&2
+  exit 1
+fi
+[[ -f "${VENDOR_SDK_WHEEL}" ]] || { echo "  VENDOR_SDK_WHEEL 不存在: ${VENDOR_SDK_WHEEL}" >&2; exit 1; }
+cp "${VENDOR_SDK_WHEEL}" "${VER_DIR}/"
+SDK_WHEEL_NAME="$(basename "${VENDOR_SDK_WHEEL}")"
+echo "  using vendored SDK wheel: ${SDK_WHEEL_NAME}"
+
+# dist 的 pyproject 只用于 uv lock 解析依赖——bridge 代码在 app/ 子目录,
+# [tool.setuptools] packages=["bridge"] 会让 setuptools 尝试构建并因找不到
+# 包目录报错 (package directory 'bridge' does not exist 实证)。删除该段并声明
+# 非包项目, lock 只取依赖元数据, 不构建。
+#
+# SDK 依赖用 [tool.uv.sources] 相对路径注入（实证唯一可行方案）:
+# - file://绝对路径: lock 烧入构建机 /tmp/... , Windows 侧 sync 必炸;
+# - file://./ 或 ./ 相对路径: uv 0.9.5 报 "relative path without a working
+#   directory" 拒绝解析;
+# - [tool.uv.sources] { path = "./x.whl" }: 相对 project root 解析, lock 记录
+#   为 { path = "kimi_agent_sdk-...whl" } 相对路径, Windows 侧 uv sync 在同
+#   目录找到 wheel 即可离线/在线安装。
+DIST_PYPROJECT="${VER_DIR}/pyproject.toml" SDK_WHEEL_NAME="${SDK_WHEEL_NAME}" \
+python3 - <<'PYEOF'
+import os, re
+path = os.environ["DIST_PYPROJECT"]
+wheel_name = os.environ["SDK_WHEEL_NAME"]
+text = open(path, encoding="utf-8").read()
+# 1. 删除 [tool.setuptools] 整段（避免 dist 目录触发包构建）
+text, n = re.subn(r"\n\[tool\.setuptools\]\npackages = \[[^\n]*\]\n", "\n", text)
+if n != 1:
+    raise SystemExit("[tool.setuptools] block not found in dist pyproject")
+# 2. 注入 kimi-agent-sdk 依赖声明（版本由 sources 指向的 wheel 决定）
+dep = "    \"kimi-agent-sdk\",\n"
+text, n = re.subn(r"(\[project\][^\[]*?dependencies = \[\n)",
+                  lambda m: m.group(1) + dep, text, count=1)
+if n != 1:
+    raise SystemExit("dependencies block not found in dist pyproject")
+# 3. 追加 [tool.uv] 非包声明 + [tool.uv.sources] 相对路径
+text += ("\n[tool.uv]\npackage = false\n"
+         "\n[tool.uv.sources]\n"
+         "kimi-agent-sdk = { path = \"./" + wheel_name + "\" }\n")
+open(path, "w", encoding="utf-8").write(text)
 PYEOF
 
-if [[ -n "${VENDOR_SDK_WHEEL}" ]]; then
-  # GitHub 不可达时: 用本地 SDK wheel 替换 git 依赖
-  SDK_WHEEL_NAME="$(basename "${VENDOR_SDK_WHEEL}")"
-  cp "${VENDOR_SDK_WHEEL}" "${DIST_ROOT}/versions/${VERSION}/"
-  sed -i '' "s|\"kimi-agent-sdk @ git+.*\"|\"kimi-agent-sdk @ file://./${SDK_WHEEL_NAME}\"|" \
-    "${DIST_ROOT}/versions/${VERSION}/pyproject.toml"
-  echo "  using vendored SDK wheel: ${SDK_WHEEL_NAME}"
-fi
-
-cd "${DIST_ROOT}/versions/${VERSION}"
+cd "${VER_DIR}"
 # 生成跨平台 lock (macOS 上锁 win amd64)
 # uv 0.9.x：lock 默认全域解析（覆盖 win），--python-platform 非 lock 参数（原写法
 # 从未跑通实证）；解释器用构建机已有的 3.12（kimi-sdk venv）
-uv lock --python "${UV_LOCK_PYTHON:-3.12}" 2>&1 | tail -5
+"${UV_BIN}" lock --python "${UV_LOCK_PYTHON:-3.12}" 2>&1 | tail -5
 echo "  -> uv.lock OK ($(grep -c 'name = ' uv.lock 2>/dev/null || echo '?') packages)"
 
 # ── 5. .venv (win amd64, 离线安装) ────────────────────────────────
-echo "[5/6] building .venv for win amd64 ..."
-# 下载 win amd64 wheels
-mkdir -p "${BUILD_DIR}/wheels"
-uv pip download \
-  --python-platform x86_64-pc-windows-msvc \
-  --python-version 3.12 \
-  --dest "${BUILD_DIR}/wheels" \
-  -r <(uv export --format requirements-txt --no-hashes 2>/dev/null) 2>&1 | tail -3 || true
-
-# 创建 venv (用构建机的 uv, 但指向目标 python)
-# 注意: venv 内的 python.exe 是 Windows 二进制, 在 macOS 上无法执行
-# 因此 .venv 在 Windows 侧首次启动时由 install.ps1 用 uv sync 重建
-# 这里只准备 wheels 缓存
-cp -R "${BUILD_DIR}/wheels" "${DIST_ROOT}/versions/${VERSION}/wheels" 2>/dev/null || true
-echo "  -> wheels cached ($(ls "${BUILD_DIR}/wheels" 2>/dev/null | wc -l | tr -d ' ') files)"
+echo "[5/6] wheels 缓存策略说明 ..."
+# 历史教训（2026-11-29 实证）:
+# 1. uv 0.9.x 无 `pip download` 子命令, 原写法被 `|| true` 吞掉导致 wheels/ 为空;
+# 2. 改 `pip install --target` 预热 win amd64 wheels 需要 ~2GB 磁盘（kimi_cli 等
+#    大包解包）, intel mac 构建机磁盘不足直接 No space left。
+# 决策: 发行包不内嵌 wheels/ 缓存。install-bridge.ps1 的 venv 创建走
+# `uv sync --locked`（在线, PyPI 可达即可; 锁文件保证版本一致）; ps1 已有
+# wheels/ 缺失时跳过 --find-links/--offline 的分支, 无需改动。
+# 离线/内网部署场景: 手工在有网机器执行
+#   uv pip install --target wheels-target --python-platform x86_64-pc-windows-msvc \
+#     --python-version 3.12 -r <(uv export --format requirements-txt --no-hashes)
+# 再把 wheels-target 作为 wheels/ 放入 versions/<ver>/ 即可（ps1 检测到 wheels/
+# 存在会自动走 --find-links --offline）。此路径不在默认构建内。
+echo "  -> 跳过 wheels/ 内嵌 (uv sync --locked 在线安装; 见脚本注释)"
 
 # ── 6. current.json + 打包 ────────────────────────────────────────
 echo "[6/6] finalizing ..."
@@ -157,7 +192,7 @@ cat > "${DIST_ROOT}/current.json" <<CEOF
   "updated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "python": "${CPYTHON_VER}",
   "uv": "${UV_VERSION}",
-  "sdk_source": "$( [[ -n "${VENDOR_SDK_WHEEL}" ]] && echo 'vendored-wheel' || echo 'github-git' )"
+  "sdk_source": "vendored-wheel"
 }
 CEOF
 
