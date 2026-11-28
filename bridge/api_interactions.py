@@ -126,6 +126,30 @@ def _to_turn_item(entry: dict) -> dict:
             fid = (b.get("source") or {}).get("file_id", "")
             if fid:
                 attachments.append({"kind": "image", "file_id": fid})
+    # 2026-11-28 渲染分层根治：thinking/tool 不再压平成 assistant_message
+    # （owner 实证"操作过程/工具调用与正文无分别，很混乱"）——桌面端按
+    # thinking 折叠、tool_call 卡片呈现（parseTurnsPage 已支持），安卓端
+    # 丢弃非 user/assistant 项（只见干净正文）。原生 2.7.0 同语义
+    # （其 type=reasoning/tool_call，此处按客户端已实现的字面量下发）。
+    if role == "thinking":
+        return {
+            "item_id": entry.get("id", ""),
+            "type": "thinking",
+            "text": "\n".join(text_parts),
+            "created_at": entry.get("created_at", ""),
+        }
+    if role == "tool":
+        done = bool(entry.get("tool_done", True))
+        return {
+            "item_id": entry.get("id", ""),
+            "type": "tool_call",
+            "text": "\n".join(text_parts),
+            "created_at": entry.get("created_at", ""),
+            "name": entry.get("tool_name", ""),
+            "tool_name": entry.get("tool_name", ""),
+            "tool_done": done,
+            "status": "ended" if done else "running",
+        }
     return {
         "item_id": entry.get("id", ""),
         "type": "user_message" if role == "user" else "assistant_message",
