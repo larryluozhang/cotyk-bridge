@@ -112,6 +112,10 @@ def register_host(ledger_url: str, *, realm_id: str = "default",
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read())
     except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise HostRegistrationError(
+                "账本未开 M4 注册端点（404），回落现状",
+                unsupported=True) from e
         raise HostRegistrationError(f"账本注册失败 HTTP {e.code}") from e
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise HostRegistrationError(f"账本不可达: {e}") from e
@@ -132,7 +136,9 @@ def register_host(ledger_url: str, *, realm_id: str = "default",
 
 
 class HostRegistrationError(Exception):
-    pass
+    def __init__(self, message: str, *, unsupported: bool = False):
+        super().__init__(message)
+        self.unsupported = unsupported
 
 
 class HostTokenManager:
@@ -156,11 +162,18 @@ class HostTokenManager:
 
     @staticmethod
     def _default_legacy_token() -> str:
+        # 兼容期回落：bootstrap 凭证经 token:refresh 换短期 token；
+        # 账本未开 M4（404）时其内部回落静态 token 现状，不炸。
         try:
-            from .config import load_token
-            return load_token()
+            from .ledger_token import get_ledger_token_manager
+            return get_ledger_token_manager().get_token() or \
+                get_ledger_token_manager()._bootstrap_provider() or ""
         except Exception:
-            return ""
+            try:
+                from .config import load_token
+                return load_token()
+            except Exception:
+                return ""
 
     def _refresh(self) -> dict:
         info = register_host(self.ledger_url, realm_id=self.realm_id)
@@ -185,6 +198,12 @@ class HostTokenManager:
                     event="ledger_host_register_failed",
                     endpoint="/api/v1/hosts/register",
                     summary=str(e), status=0)
+                if e.unsupported:
+                    try:
+                        from .ledger_token import get_ledger_token_manager
+                        get_ledger_token_manager().note_unsupported()
+                    except Exception:
+                        pass
                 return ""
 
     def get_ledger_headers(self, capability: str) -> dict:

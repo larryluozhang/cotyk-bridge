@@ -1,6 +1,6 @@
 [project]
 name = "cotyk-bridge"
-version = "1.3.1"
+version = "1.4.0"
 description = "COTYK Host Execution Service - multi-host, multi-CLI agent execution and session control"
 requires-python = ">=3.11"
 dependencies = [

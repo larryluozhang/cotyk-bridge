@@ -136,8 +136,9 @@ class KimiProvider(Provider):
         # FIX-9102C(2026-11-20)：ACP 模式 CLI 不把 assistant 落 wire.jsonl，
         # 正文只经 session/update 的 agent_message_chunk 流出——收集后回调落盘。
         self._assistant_parts: list[str] = []
+        from ..ledger_token import scrub_credentials_env
         self.proc = await asyncio.create_subprocess_exec(
-            "kimi", "acp", cwd=cwd,
+            "kimi", "acp", cwd=cwd, env=scrub_credentials_env(),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

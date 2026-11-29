@@ -51,6 +51,9 @@ async def write_audit(request: Request, call_next):
 @app.on_event("startup")
 async def _startup():
     registry.start_reaper()
+    # 凭证文件 0600 复核（M4 桥凭证纪律：偏宽即收紧并审计，不记内容）
+    from . import ledger_token
+    ledger_token.audit_credential_files_once()
     # Managed Exec：桥重启恢复（running → relink / lost）+ 无输出超时哨兵
     from . import execution_registry
     execution_registry.registry.recover()

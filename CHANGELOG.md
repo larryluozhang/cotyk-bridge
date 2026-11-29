@@ -13,6 +13,30 @@
 
 ## Unreleased
 
+## 1.4.0 (2026-11-29)
+
+### Added
+- 桥→账本短期 capability token（ADR-REALM-v1 M4 桥侧落地，对接 p1-ledger
+  `POST /api/v1/bridges/{route}/token:refresh`）：桥持 bootstrap 凭证
+  （config.json `ledger_bootstrap_token` → 回落 `~/.claude-bridge/token`
+  静态现状）首次对账本调用即换发 TTL≤900s 短期 token，之后对账本调用
+  一律持短期 token（`bridge/ledger_token.py`）。
+- 自动轮换：剩余寿命 < 1/3 TTL（按上次签发 expires_in 实测）主动刷新；
+  刷新失败固定 30s 退避重试，旧 token 在服务端并存窗口内继续可用
+  （过期后再宽限 10min），不断联、不熔断。
+- 兼容期回落：账本未开 M4（refresh 404）→ 回落 bootstrap 静态 token
+  现状不炸；404 状态缓存 5min 自动重探，账本升级无需重启桥。
+- 凭证纪律：桥启动复核凭证文件 0600（token/bridge_id/host_ed25519.json，
+  偏宽即收紧并审计 `credential_file_perm_fixed`）；token 永不落日志/审计；
+  子进程（CLI agent）环境统一 scrub 桥凭证（`scrub_credentials_env`，
+  ChatGPT 供应链项）——claude/codex/kimi ACP/managed exec/compact
+  headless 五个 spawn 点全部接入，CLI 子进程 env 无桥凭证。
+
+### Changed
+- `host_token.HostTokenManager` 旧 token 回落路径改经 token:refresh 换短期
+  token（原直读静态 token）；register 404 特判为"账本未开 M4"并同步
+  兼容期缓存，避免注册风暴。
+
 ## 1.3.0 (2026-11-29)
 
 ### Added
