@@ -11,6 +11,11 @@
   steer 后 wire.jsonl 出现 `prompt.steered`（activePromptId=当前回合
   prompt），回合结束即连续消费。
 
+### Verified
+- 2026-11-29 返工复验（北京时间）：proxy 23 passed、kimi_steer+steer
+  16 passed；test_kimi_steer 三文件组合下 5 例 event loop 污染失败与
+  全量 3 处 collection errors 均在基线 40d1d37 复现，属既有问题。
+
 ## [1.3.1] - 2026-11-29
 
 ### Fixed
