@@ -202,12 +202,18 @@ async def _read_history(session_id: str) -> list[dict]:
         sess = _registry().get(session_id)
         if hasattr(sess, "read_messages"):
             items, _ = await sess.read_messages(_READ_LIMIT, "")
+            if not items:
+                # KimiSdkRegistry.get 惰性恢复——cwd 哈希错位时恢复出空壳，
+                # read_messages 恒空（beelink 实证）；真转录在 context.jsonl
+                from . import kimi_sdk_backend as _ksb
+                recs = _ksb.read_sdk_context(session_id)
+                if recs:
+                    return recs[::-1]  # 旧→新 反转=最新在前
         else:
-            # 桥重启后 registry 失档：SDK 转录直读（context.jsonl 一直在档）
             from . import kimi_sdk_backend as _ksb
             recs = _ksb.read_sdk_context(session_id)
             if recs is not None:
-                return recs[::-1]  # 旧→新 反转=最新在前
+                return recs[::-1]
             from . import kimi_messages
             items, _ = kimi_messages.read_messages(session_id, _READ_LIMIT, "")
         return items
