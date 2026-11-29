@@ -219,8 +219,21 @@ async def get_turns(session_id: str, page_size: int = Query(_PAGE_DEFAULT, ge=1)
     turns = aggregate_turns(items)
     if before_ordinal > 0:
         turns = [t for t in turns if t["ordinal"] < before_ordinal]
-    has_more = len(turns) > page_size
-    page = list(reversed(turns[-page_size:]))  # 最新在前
+    # 字节预算分页（2026-11-29 手机端加载根治 v2）：条数分页对巨型会话
+    # 仍会产出 MB 级单页（4200 项/200turns 实测），手机 tailscale 中继
+    # 30s 读不完必超时。改为"条数与字节双上限"：从最新往回装，超预算即停，
+    # has_more 如实——双端本就有 before_ordinal 翻页，深滚不受影响。
+    _BYTE_BUDGET = 600 * 1024
+    picked: list[dict] = []
+    size = 0
+    for t in reversed(turns[-page_size:]):  # 从最新往旧装
+        t_size = sum(len(it.get("text") or "") + 240 for it in t["items"])
+        if picked and size + t_size > _BYTE_BUDGET:
+            break
+        picked.append(t)
+        size += t_size
+    page = list(reversed(picked))  # 恢复最新在前
+    has_more = len(turns) > len(page)
     return envelope({"turns": page, "has_more": has_more})
 
 
