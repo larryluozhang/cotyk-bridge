@@ -835,10 +835,20 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
     # 受理即记录本次实际生效的 permission_mode/model 进 session_meta
     # （会话级运行方式真源，列表/详情下发）——仅在拿到原生 2xx 响应后
     # 写，失败路径（上方 503/5xx/4xx 提前 return）不记。
+    # HOTFIX 2026-11-30：body 未带 mode 时保持既有真值（keep-last）——
+    # 旧规则"空记 manual"让任何不带 mode 的发送者（诊断 curl/watcher/
+    # 第三方脚本）把用户所选模式踩回每步确认（owner 多次改自动失效实证）；
+    # 原生对未带 mode 的 prompt 本就沿用它自己的当前模式，keep-last 才是
+    # 对"实际生效值"的忠实记录。与 SDK 路径 eff_mode 语义对齐。
+    _meta = session_meta.get(session_id)
+    eff_mode = (body.get("permission_mode") or "").strip() or (
+        _meta.get("last_permission_mode") or "manual")
+    eff_model = (body.get("model") or "").strip() or (
+        _meta.get("last_model") or "")
     session_meta.update(
         session_id,
-        last_permission_mode=body.get("permission_mode") or "manual",
-        last_model=(body.get("model") or "").strip())
+        last_permission_mode=eff_mode,
+        last_model=eff_model)
     data = parsed.get("data") if isinstance(parsed, dict) else None
     if isinstance(data, dict):
         data.setdefault("status", "running")

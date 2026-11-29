@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.4.2] - 2026-11-30
+
+### Fixed
+- native 代理路径权限模式记账改 keep-last：body 未带 permission_mode 时
+  保持既有真值（旧规则空记 manual——诊断 curl/watcher 等无 mode 发送者
+  把用户所选模式踩回每步确认，owner 多次改自动失效实证）；与 SDK 路径
+  eff_mode 语义对齐。last_model 同理。
+
+
 ## [1.4.1] - 2026-11-29
 
 ### Added
