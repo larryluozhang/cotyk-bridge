@@ -261,6 +261,13 @@ def _origin_of(m: dict, sid: str) -> str:
         return m["origin"]
     if (m.get("kimi_adapter") or "").startswith("kimi-agent-sdk"):
         return "bridge"
+    # 存量未打标的桥自建会话：注册表在场即桥属（title-pin 断言 500 根治——
+    # beelink/mac 新建 SDK 会话 origin 空被兜底误判 native 实证）
+    try:
+        if sid in getattr(backend.registry(), "sessions", {}):
+            return "bridge"
+    except Exception:
+        pass
     return "native"
 
 
@@ -538,6 +545,10 @@ async def create_session(body: dict):
             session_meta.update(
                 tid, cwd=cwd, created_at=time.time(),
                 backend=os.environ.get("BRIDGE_BACKEND", "codex"),
+                # 桥自建必须打标：origin 空会被 _origin_of 兜底判 native——
+                # 发送被 title-pin 防御断言 500 拒（beelink 新会话实证，
+                # mac 全靠 registry 兜底掩盖同款病灶）
+                origin="bridge_owned",
                 dispatch_id=md.get("dispatch_id") or "",
                 owner_agent_id=md.get("owner_agent_id") or "",
                 title=md.get("title") or "",
