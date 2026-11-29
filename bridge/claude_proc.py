@@ -121,8 +121,9 @@ class ClaudeSession:
                  "--permission-prompt-tool", "stdio"]  # canUseTool 走 control 协议
         if model:
             args += ["--model", model.split("/")[-1]]
+        from .ledger_token import scrub_credentials_env
         self.proc = await asyncio.create_subprocess_exec(
-            *args, cwd=cwd,
+            *args, cwd=cwd, env=scrub_credentials_env(),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,  # 接管子落日志（原 DEVNULL，异常静默无从排查）
             limit=16 * 1024 * 1024,  # asyncio 流默认行上限 64KB：stream-json 单行（大工具输出）可远超，

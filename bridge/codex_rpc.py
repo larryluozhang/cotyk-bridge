@@ -15,7 +15,8 @@ def codex_env() -> dict:
     而 ClashX 不会路由 Tailscale 段（100.64.0.0/10）→ 502 Bad Gateway。
     必须用 NO_PROXY 把 Tailscale 段摘出代理（2026-09-11 实测）。
     """
-    env = dict(os.environ)
+    from .ledger_token import scrub_credentials_env
+    env = scrub_credentials_env()  # 桥凭证不出桥（ChatGPT 供应链项）
     if "FREELLMAPI_API_KEY" not in env:
         try:
             for line in open(os.path.expanduser("~/.zshrc")):

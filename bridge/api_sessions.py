@@ -1017,8 +1017,10 @@ async def compact_session(session_id: str):
         return envelope({}, code=40911, msg="kimi 会话不支持 compact")
     if not jsonl_store.find_session_file(session_id):
         return envelope({}, code=40910, msg="空历史无法 compact")
+    from .ledger_token import scrub_credentials_env
     proc = await asyncio.create_subprocess_exec(
         CLAUDE_BIN, "-p", "/compact", "--resume", session_id,
+        env=scrub_credentials_env(),
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
     await proc.wait()
     return envelope({})

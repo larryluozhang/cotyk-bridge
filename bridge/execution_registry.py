@@ -196,10 +196,11 @@ class ExecutionRegistry:
         self._executions[eid] = rec
         self._persist()
         try:
+            from .ledger_token import scrub_credentials_env
             proc = await asyncio.create_subprocess_shell(
             command,
             cwd=cwd or None,
-            env={**os.environ, **(env or {})},
+            env={**scrub_credentials_env(), **(env or {})},
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
