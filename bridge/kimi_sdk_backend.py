@@ -851,3 +851,51 @@ class KimiSdkRegistry:
 
 
 registry = KimiSdkRegistry()
+
+
+def read_sdk_context(session_id: str) -> list[dict] | None:
+    """SDK 会话转录直读：sdk-share/sessions/*/<sid>/context.jsonl。
+
+    桥重启后 registry 失档，turns/messages 读径全空——但 SDK 转录一直在
+    context.jsonl（beelink 实证：回复 pong 在档而 API 返 0）。返回
+    canonical 记录（旧→新，wire_canonical 同款 {id, role, content,
+    created_at}）；无档返回 None（调用方继续回落）。
+    """
+    import json as _json
+    from .kimi_sdk_config import sdk_share_dir
+    root = sdk_share_dir() / "sessions"
+    if not root.is_dir():
+        return None
+    hits = sorted(root.glob(f"*/{session_id}/context.jsonl"))
+    if not hits:
+        return None
+    recs: list[dict] = []
+    try:
+        lines = hits[0].read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for i, line in enumerate(lines):
+        try:
+            d = _json.loads(line)
+        except _json.JSONDecodeError:
+            continue
+        role = d.get("role")
+        if role not in ("user", "assistant"):
+            continue  # _checkpoint/_usage 等簿记行跳过
+        blocks = d.get("content") or []
+        texts, thinks = [], []
+        for b in blocks if isinstance(blocks, list) else []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text" and b.get("text"):
+                texts.append({"type": "text", "text": str(b["text"])})
+            elif b.get("type") == "think" and b.get("think"):
+                thinks.append({"type": "text", "text": str(b["think"])})
+        rid = str(d.get("id") or f"sdk{i}")
+        if thinks:
+            recs.append({"id": f"{rid}t", "role": "thinking",
+                         "content": thinks, "created_at": ""})
+        if texts:
+            recs.append({"id": rid, "role": role,
+                         "content": texts, "created_at": ""})
+    return recs

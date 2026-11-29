@@ -711,6 +711,14 @@ async def get_messages(
         if hasattr(sess, "read_messages"):
             items, raw = await sess.read_messages(page_size, before_id)
         else:
+            # 桥重启后 registry 失档：SDK 转录直读（同 turns 读径）
+            from . import kimi_sdk_backend as _ksb
+            recs = _ksb.read_sdk_context(session_id)
+            if recs is not None:
+                from . import wire_canonical as _wc
+                page, total = _wc.read_page(recs, page_size=page_size or 100,
+                                            before_id=before_id)
+                return envelope({"items": page, "raw_count": total})
             from . import kimi_messages
             items, raw = kimi_messages.read_messages(session_id, page_size,
                                                      before_id)

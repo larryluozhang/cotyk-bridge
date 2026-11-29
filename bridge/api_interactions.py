@@ -203,6 +203,11 @@ async def _read_history(session_id: str) -> list[dict]:
         if hasattr(sess, "read_messages"):
             items, _ = await sess.read_messages(_READ_LIMIT, "")
         else:
+            # 桥重启后 registry 失档：SDK 转录直读（context.jsonl 一直在档）
+            from . import kimi_sdk_backend as _ksb
+            recs = _ksb.read_sdk_context(session_id)
+            if recs is not None:
+                return recs[::-1]  # 旧→新 反转=最新在前
             from . import kimi_messages
             items, _ = kimi_messages.read_messages(session_id, _READ_LIMIT, "")
         return items
