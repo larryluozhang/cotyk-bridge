@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.4.1] - 2026-11-29
+
+### Added
+- native 会话 steer 代理：`POST /sessions/{id}/prompts:steer` 在 registry
+  未命中且会话为 native 时转发原生服务 `prompts:steer`（此前 native 会话
+  一律回 40001 "no active turn to steer"，实时注入退化为排队提示）。
+  200 包业务错误码不假成功（同 send_prompt 口径）；原生拒绝透传 msg；
+  SDK 会话路径维持现状。真注入实证（kimi-code CLI 2.7.2）：busy 回合
+  steer 后 wire.jsonl 出现 `prompt.steered`（activePromptId=当前回合
+  prompt），回合结束即连续消费。
+
+### Verified
+- 2026-11-29 返工复验（北京时间）：proxy 23 passed、kimi_steer+steer
+  16 passed；test_kimi_steer 三文件组合下 5 例 event loop 污染失败与
+  全量 3 处 collection errors 均在基线 40d1d37 复现，属既有问题。
+
 ## [1.3.1] - 2026-11-29
 
 ### Fixed

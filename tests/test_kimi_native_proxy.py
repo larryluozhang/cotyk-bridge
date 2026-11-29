@@ -435,5 +435,130 @@ class TestProxyClient(unittest.TestCase):
         self.assertEqual(ctx.exception.parsed["msg"], "bad")
 
 
+class TestNativeSteerClient(unittest.TestCase):
+    """代理客户端 steer_prompts：请求构造与错误映射（同 send_prompt 口径）。"""
+
+    def setUp(self):
+        self._old_request = kimi_native_proxy._request
+        self.requests: list[dict] = []
+
+    def tearDown(self):
+        kimi_native_proxy._request = self._old_request
+
+    def _stub(self, status: int, body: bytes):
+        def fake(method, path, payload=None, timeout=0):
+            self.requests.append({"method": method, "path": path,
+                                  "payload": payload})
+            return status, body
+        kimi_native_proxy._request = fake
+
+    def test_request_shape(self):
+        self._stub(200, b'{"code":0,"msg":"success","data":{"prompt_id":"m1"}}')
+        status, parsed = kimi_native_proxy.steer_prompts(
+            "session_x", ["m1", "m2"])
+        self.assertEqual(status, 200)
+        self.assertEqual(self.requests[0]["method"], "POST")
+        self.assertEqual(self.requests[0]["path"],
+                         "/api/v1/sessions/session_x/prompts:steer")
+        self.assertEqual(self.requests[0]["payload"],
+                         {"prompt_ids": ["m1", "m2"]})
+        self.assertEqual(parsed["data"]["prompt_id"], "m1")
+
+    def test_5xx_raises(self):
+        self._stub(503, b"{}")
+        with self.assertRaises(kimi_native_proxy.NativeProxyError) as ctx:
+            kimi_native_proxy.steer_prompts("session_x", ["m1"])
+        self.assertEqual(ctx.exception.status, 503)
+
+    def test_4xx_raises_with_parsed(self):
+        self._stub(400, '{"code":40001,"msg":"no active turn"}'.encode())
+        with self.assertRaises(kimi_native_proxy.NativeProxyError) as ctx:
+            kimi_native_proxy.steer_prompts("session_x", ["m1"])
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.parsed["msg"], "no active turn")
+
+    def test_200_wrapped_error_raises(self):
+        self._stub(200, '{"code":40001,"msg":"no active turn to steer"}'.encode())
+        with self.assertRaises(kimi_native_proxy.NativeProxyError) as ctx:
+            kimi_native_proxy.steer_prompts("session_x", ["m1"])
+        self.assertEqual(ctx.exception.status, 200)
+        self.assertEqual(ctx.exception.parsed["msg"], "no active turn to steer")
+
+
+class SteerableSession(FakeSession):
+    def __init__(self):
+        super().__init__()
+        self.queue: list = []
+        self.steer_calls: list[list] = []
+
+    async def steer(self, prompt_ids):
+        self.steer_calls.append(list(prompt_ids))
+        return list(prompt_ids), ""
+
+
+class TestNativeSteerRoute(ProxyRouteBase):
+    """native steer 路由：代理成功映射 / 原生拒绝透传 / SDK 路径不回归。"""
+
+    def setUp(self):
+        super().setUp()
+        self._old_steer = kimi_native_proxy.steer_prompts
+        self.steer_calls: list[dict] = []
+
+    def tearDown(self):
+        kimi_native_proxy.steer_prompts = self._old_steer
+        super().tearDown()
+
+    def _stub_steer_ok(self):
+        def fake_steer(session_id, prompt_ids):
+            self.steer_calls.append({"session_id": session_id,
+                                     "prompt_ids": list(prompt_ids)})
+            return 200, {"code": 0, "msg": "success", "data": {
+                "prompt_id": prompt_ids[0], "status": "steered"}}
+        kimi_native_proxy.steer_prompts = fake_steer
+
+    def _stub_steer_reject(self):
+        def fake_steer(session_id, prompt_ids):
+            err = kimi_native_proxy.NativeProxyError(
+                200, '{"code":40001,"msg":"no active turn to steer"}'.encode(),
+                "no active turn to steer")
+            err.parsed = {"code": 40001, "msg": "no active turn to steer"}
+            raise err
+        kimi_native_proxy.steer_prompts = fake_steer
+
+    def steer(self, sid: str, body: dict):
+        return asyncio.run(api_sessions.steer_prompts(sid, body))
+
+    def test_native_session_steered_via_proxy(self):
+        self._stub_steer_ok()
+        self._make_native_archive(self.SID)
+        resp = self.steer(self.SID, {"prompt_ids": ["msg_1"]})
+        self.assertEqual(len(self.steer_calls), 1)
+        self.assertEqual(self.steer_calls[0]["session_id"], self.SID)
+        self.assertEqual(self.steer_calls[0]["prompt_ids"], ["msg_1"])
+        self.assertEqual(resp["code"], 0)
+        self.assertTrue(resp["data"]["steered"])
+        self.assertEqual(resp["data"]["prompt_ids"], ["msg_1"])
+        # 不进 SDK registry
+        self.assertEqual(self.fake.get_calls, [])
+
+    def test_native_reject_msg_passthrough(self):
+        self._stub_steer_reject()
+        self._make_native_archive(self.SID)
+        resp = self.steer(self.SID, {"prompt_ids": ["msg_1"]})
+        self.assertEqual(resp["code"], 40001)
+        self.assertEqual(resp["msg"], "no active turn to steer")
+
+    def test_sdk_session_path_unchanged(self):
+        sess = SteerableSession()
+        self.fake.sessions[self.SID] = sess
+        # 无 native 档案/锁 → 走 registry，不碰代理 steer
+        resp = self.steer(self.SID, {"prompt_ids": ["msg_1"]})
+        self.assertEqual(sess.steer_calls, [["msg_1"]])
+        self.assertEqual(resp["code"], 0)
+        self.assertTrue(resp["data"]["steered"])
+        self.assertEqual(resp["data"]["prompt_ids"], ["msg_1"])
+        self.assertEqual(self.steer_calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

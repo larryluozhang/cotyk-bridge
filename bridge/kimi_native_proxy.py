@@ -234,6 +234,35 @@ def send_prompt(session_id: str, content: list, model: str = "",
     return status, parsed
 
 
+def steer_prompts(session_id: str, prompt_ids: list) -> tuple[int, dict]:
+    """转发 steer 到原生服务 POST /api/v1/sessions/{sid}/prompts:steer。
+
+    返回 (http_status, 原生响应 JSON dict)。错误语义与 send_prompt 一致：
+    原生 5xx、连接失败、HTTP 200 但 code!=0 均抛 NativeProxyError（绝不
+    假成功）；4xx 包装后由调用方透传原生 msg。
+    """
+    status, body = _request(
+        "POST", f"/api/v1/sessions/{session_id}/prompts:steer",
+        {"prompt_ids": list(prompt_ids)})
+    try:
+        parsed = json.loads(body) if body else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    if status >= 500:
+        raise NativeProxyError(status, body, f"原生服务 {status}")
+    if status >= 400:
+        err = NativeProxyError(status, body,
+                               parsed.get("msg") or f"原生服务 {status}")
+        err.parsed = parsed  # type: ignore[attr-defined]
+        raise err
+    if isinstance(parsed, dict) and parsed.get("code") not in (0, None):
+        err = NativeProxyError(200, body,
+                               parsed.get("msg") or "原生服务业务错误")
+        err.parsed = parsed  # type: ignore[attr-defined]
+        raise err
+    return status, parsed
+
+
 _states_cache: tuple[float, dict] = (0.0, {})
 _STATES_TTL = 2.0  # 秒；双端轮询列表时防抖，原生侧代价一次本地 HTTP
 
