@@ -46,6 +46,15 @@ def _canon_sid(session_id: str) -> str:
     owner 实证）。凡裸 id 能匹配到 native 档案目录即归一到正典 id。
     """
     if backend.is_kimi() and not session_id.startswith(("session_", "ses_")):
+        # 桥 SDK 会话的注册表键就是裸 id，且其档案目录（sdk-share 符号链接
+        # 进 ~/.kimi-code/sessions）会被下面的目录判据误中——先查注册表，
+        # 在册即桥属裸 id，勿转正（beelink 待审批卡消失实证：转正后
+        # registry 查无此"session_前缀"键，惰性建空壳，pending 恒空）
+        try:
+            if session_id in getattr(backend.registry(), "sessions", {}):
+                return session_id
+        except Exception:
+            pass
         from . import wire_canonical as _wc
         cand = "session_" + session_id
         try:
