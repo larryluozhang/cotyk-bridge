@@ -571,6 +571,10 @@ async def create_session(body: dict):
     session_meta.update(
         sid, workspace_id=workspace_id, cwd=cwd, created_at=time.time(),
         backend=os.environ.get("BRIDGE_BACKEND", "claude"),
+        # 桥自建打标（kimi/claude 落此分支）：漏标会被 _origin_of 兜底判
+        # native → 首发 prompt 被自动命名防御断言 500（beelink 实证；
+        # 上一笔补丁误打在 codex 分支）
+        origin="bridge_owned",
         dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
         owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
         title=(body.get("metadata") or {}).get("title") or "",
