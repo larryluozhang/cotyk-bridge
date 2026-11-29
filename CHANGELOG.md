@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.3.1] - 2026-11-29
+
+### Fixed
+- 图片发送'服务端已丢弃'双bug：①转发原生服务时 image 块方言翻译
+  （source.type=base64→source.kind=base64，原生只认 kind，实测 40001）；
+  ②原生 HTTP 200 包业务错误码（code!=0）时不再假成功——抛错透传 app，
+  杜绝'桥说成功、消息实际没落地'。
+
+
 本仓变更记录（SemVer，桥运行时版本见 `GET /api/v1/version`）。
 
 ## Unreleased

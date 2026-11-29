@@ -174,15 +174,39 @@ def get_session(session_id: str) -> dict | None:
     return data if isinstance(data, dict) and data.get("id") else None
 
 
+def _to_native_content(content: list) -> list:
+    """桥方言 → 原生方言：image 块 source.type=base64 改 source.kind=base64。
+
+    原生 schema 只认 source.kind（kind=base64 实测 code:0；type=base64 被
+    40001 'content.N.source.kind: Invalid input' 拒——HTTP 200 包错误码，
+    2026-11-29 图片'服务端已丢弃'事故根因之一）。其余块原样透传。
+    """
+    out = []
+    for b in content:
+        if (isinstance(b, dict) and b.get("type") == "image"
+                and isinstance(b.get("source"), dict)
+                and b["source"].get("type") == "base64"):
+            src = b["source"]
+            nb = dict(b)
+            nb["source"] = {"kind": "base64",
+                            "media_type": src.get("media_type") or "image/png",
+                            "data": src.get("data") or ""}
+            out.append(nb)
+        else:
+            out.append(b)
+    return out
+
+
 def send_prompt(session_id: str, content: list, model: str = "",
                 permission_mode: str = "") -> tuple[int, dict]:
     """转发 prompt 到原生服务。返回 (http_status, 原生响应 JSON dict)。
 
-    - 2xx：原生已受理（data.status=running/queued），原样回传；
-    - 原生 4xx/5xx、连接失败、超时：抛 NativeProxyError（调用方转 503/透传，
-      绝不静默回落 SDK——回落即空壳，2026-11-27 实证）。
+    - 2xx 且 code==0：原生已受理（data.status=running/queued），原样回传；
+    - 原生 4xx/5xx、连接失败、超时、**HTTP 200 但 code!=0**（原生把参数
+      校验错误包成 200+错误码，图片方言事故实证）：抛 NativeProxyError
+      （调用方转 503/透传，绝不假成功——假成功=app 端'服务端已丢弃'）。
     """
-    payload: dict = {"content": content}
+    payload: dict = {"content": _to_native_content(content)}
     if model:  # 原生 schema：model 需 ≥1 字符，空串被 40001 拒（实测）
         payload["model"] = model
     if permission_mode:
@@ -199,6 +223,12 @@ def send_prompt(session_id: str, content: list, model: str = "",
         # 原生 4xx（如 40001 参数校验）：包装后由调用方决定透传形态
         err = NativeProxyError(status, body,
                                parsed.get("msg") or f"原生服务 {status}")
+        err.parsed = parsed  # type: ignore[attr-defined]
+        raise err
+    # HTTP 200 但业务错误码非 0：同样按拒绝处理（原生 200 包错误的实证）
+    if isinstance(parsed, dict) and parsed.get("code") not in (0, None):
+        err = NativeProxyError(200, body,
+                               parsed.get("msg") or "原生服务业务错误")
         err.parsed = parsed  # type: ignore[attr-defined]
         raise err
     return status, parsed
