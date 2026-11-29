@@ -275,6 +275,17 @@ $bridgeToken = (Get-Content $tokenFile -Raw).Trim()
 # ── 6. 用户级自启动 (Startup 文件夹 vbs 静默方案, X1 已验证) ────────
 # vbs 内嵌守护循环: 桥退出后 5s 自动拉起; 检测到 .stop-requested 旗标则退出
 # (供 uninstall 干净停止, 避免杀进程后被守护循环复活)
+# 桥 host 白名单（extra_hosts）：缺省只认 loopback——经 tailscale IP 访问时
+# 建会话 403 "host not allowed"（beelink 实测）。写入本机 tailscale IPv4 + loopback。
+$tsIp = $null
+try { $tsIp = (& tailscale ip -4 2>$null | Select-Object -First 1) } catch {}
+$extraHosts = @("localhost", "127.0.0.1")
+if ($tsIp) { $extraHosts = @($tsIp.Trim()) + $extraHosts }
+New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+$cfgJson = @{ extra_hosts = $extraHosts } | ConvertTo-Json -Compress
+Set-Content -Path (Join-Path $DataDir "config.json") -Value $cfgJson -Encoding ascii
+Log "host 白名单: $($extraHosts -join ', ')"
+
 Log "配置用户级自启动: $VbsPath"
 $q = [char]34   # 双引号, 避免 here-string 转义歧义
 # 启动命令落 start-bridge.cmd 文件（X1/beelink 手工部署验证过的形态）——
