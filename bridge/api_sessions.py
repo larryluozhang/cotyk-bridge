@@ -933,6 +933,65 @@ async def send_prompt(session_id: str, body: dict):
     return envelope({"status": status})
 
 
+async def _route_native_steer(session_id: str, prompt_ids: list):
+    """native 会话 steer → 代理转发原生服务；bridge/SDK 会话 → None。
+
+    判定组件复用 _route_native_prompt（kimi_native_lock 探针 /
+    origin=native / 档案目录或原生服务确认），失败不回落 SDK registry。
+    """
+    from . import kimi_native_lock, kimi_native_proxy
+    from . import wire_canonical as _wc
+    holder = kimi_native_lock.native_holder(session_id)
+    if holder is None:
+        meta = session_meta.get(session_id)
+        if _origin_of(meta, session_id) != "native":
+            return None
+        _d = _wc.find_session_dir(session_id)
+        _has_native_wire = bool(
+            _d and (_d / "agents" / "main" / "wire.jsonl").is_file())
+        if (not meta.get("origin")
+                and session_id in getattr(_registry(), "sessions", {})
+                and not _has_native_wire):
+            return None
+        known = (any(n["id"] == session_id for n in kimi_native_listing.scan())
+                 or kimi_native_proxy.get_session(session_id) is not None
+                 or _wc.find_session_dir(session_id) is not None)
+        if not known:
+            return None
+    try:
+        _status, parsed = await asyncio.to_thread(
+            kimi_native_proxy.steer_prompts, session_id, prompt_ids)
+    except kimi_native_proxy.NativeProxyError as e:
+        log = logging.getLogger("uvicorn")
+        if e.status is None:
+            log.warning("native steer unreachable for %s: %s",
+                        session_id, e.detail)
+            return JSONResponse(
+                status_code=503,
+                content=envelope({"status": "native_unreachable"},
+                                 code=50301,
+                                 msg="原生 kimi 服务不可达，steer 暂时无法注入，"
+                                     "请稍后重试"))
+        if e.status >= 500:
+            log.warning("native steer %s for %s: %s",
+                        e.status, session_id, e.detail)
+            return JSONResponse(
+                status_code=e.status,
+                content=envelope(
+                    {"status": "native_error", "native_status": e.status},
+                    code=50201,
+                    msg=f"原生 kimi 服务错误（{e.status}）"))
+        # 原生拒绝（4xx / 200 包错误码）：透传原生 msg，桥契约沿用 40001
+        native_msg = getattr(e, "parsed", {}).get("msg") or e.detail
+        return envelope(code=40001, msg=native_msg)
+    # 原生已受理：桥契约映射 steered:true + prompt_ids 透传（原生 data 保留）
+    data = parsed.get("data") if isinstance(parsed, dict) else None
+    payload = data if isinstance(data, dict) else {}
+    payload.setdefault("steered", True)
+    payload["prompt_ids"] = list(prompt_ids)
+    return envelope(payload)
+
+
 @router.post("/sessions/{session_id}/prompts:steer")
 async def steer_prompts(session_id: str, body: dict):
     prompt_ids = body.get("prompt_ids")
@@ -940,6 +999,11 @@ async def steer_prompts(session_id: str, body: dict):
             or not all(isinstance(pid, str) and pid for pid in prompt_ids)):
         return envelope(code=40001,
                         msg="prompt_ids must be a non-empty array of strings")
+    session_id = _canon_sid(session_id)
+    if backend.is_kimi():
+        routed = await _route_native_steer(session_id, prompt_ids)
+        if routed is not None:
+            return routed
     sess = _registry().sessions.get(session_id)
     if not sess:
         return envelope(code=40001, msg="no active turn to steer")
