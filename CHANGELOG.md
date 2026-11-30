@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.6.0] - 2026-11-30
+
+### Added
+- 模型池三态策略（对齐服务端 OPEN/ALLOWLIST/Deny 新政策，ChatGPT 评审
+  定稿）：`model_pool_cache` 缓存扩展存 policy_mode / policy_version /
+  grants(decision)；`check_model_allowed` 三态——OPEN 放行（显式 Deny
+  仍拒 MODEL_DENIED）、ALLOWLIST 仅 enabled allow 集（否则
+  MODEL_NOT_ALLOWED）、model 空不干预；Deny 优先于一切。旧账本未下发
+  policy 字段时由 models 列表合成 allow 集按 ALLOWLIST 校验（v1.5.0
+  语义兼容）。交互聊天 app→桥直连，桥是唯一执行前校验点（服务端仍是
+  派单链权威，桥管交互链，此偏离评审"桥不承担授权"系有意）。
+- policy_version 变化即刷新：60s 缓存窗口内每次校验先 cheap 对账版本，
+  变了立刻整池重拉生效，不等 60s 周期；对账失败静默沿用缓存。
+- `/models` 合并清单：池（policy_mode 标注、Deny 项不下发）+ 桥自报
+  能力 + CLI 原生回落（codex model/list、claude/kimi settings env）；
+  空池/OPEN 未配置时以 CLI 原生清单为主，池不可得回落纯原生清单
+  （v1.5.1 前现状）。
+- 能力上报 payload 带 backend 字段（各后端分别上报自己的 CLI 原生
+  清单）；上报失败只记日志，不阻断桥启动（既有行为保留）。
+
 ## [1.5.1] - 2026-11-30
 
 ### Fixed

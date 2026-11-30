@@ -38,9 +38,11 @@ def _registry():
 router = APIRouter(prefix="/api/v1")
 
 async def _model_gate(model: str):
-    """池校验（pool-ledger）：显式 model 不在本 realm 允许集 → 400
-    MODEL_NOT_ALLOWED 透传 app；空 model 不干预（走默认链）。native
-    代理与 SDK 两路径共用。"""
+    """池校验（pool-ledger v1.6.0 三态）：显式 model 被策略拒绝 → 400
+    透传 app（msg 含 MODEL_DENIED / MODEL_NOT_ALLOWED）；空 model 不干预
+    （走默认链）；OPEN 放行（显式 Deny 仍拒）。native 代理与 SDK 两路径
+    共用——交互聊天 app→桥直连，桥是唯一执行前校验点（服务端仍是派单链
+    权威，桥管交互链）。"""
     from . import model_pool_cache
     allowed, msg = await asyncio.to_thread(
         model_pool_cache.check_model_allowed, model)
