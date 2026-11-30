@@ -82,6 +82,10 @@ async def _startup():
     # 仅 backend.is_kimi() 时启动，其余后端零行为变化。
     from . import kimi_native_watcher
     kimi_native_watcher.start()
+    # 模型池缓存+runner 能力上报（pool-ledger）：配置了账本（COTYK_LEDGER_URL）
+    # 才启动后台线程（60s 刷新 + 启动/每日能力上报）；未配置零行为变化
+    from . import model_pool_cache
+    model_pool_cache.start_background()
 
 
 @app.on_event("shutdown")

@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.5.0] - 2026-11-30
+
+### Added
+- 模型池缓存（pool-ledger）：`bridge/model_pool_cache.py` 每 60s + 按需拉
+  账本 `GET /api/v1/model-pool`（revision 比对，未变续期免重建），缓存
+  {realm→允许集}；账本不可达用最后缓存，无缓存则放行并 warn（过渡期
+  宽松，代码标 tighten-later）。
+- send 池校验：prompts 显式 model 不在本 realm 允许集 → 400
+  MODEL_NOT_ALLOWED（native 代理与 SDK 两路径共用 `_model_gate`）；
+  空 model 不干预（走默认链）。
+- runner 能力上报：启动 + 每日把本桥 /models 清单（source=declared）
+  POST 到账本 `/api/v1/runners/{runner_id}/model-capabilities`，
+  runner_id=桥 route 名（仅配置 COTYK_LEDGER_URL 才启动后台线程）。
+- `GET /models` 优先回账本池（本 realm 允许集）；池不可得回落现有
+  settings.json env 实现（兼容旧 app）。
+- 单测 `tests/test_model_pool_cache.py` 13 例：revision 比对、池外拒放、
+  不可达回落、无缓存宽松过渡、能力上报 URL/body、/models 优先池与回落。
+
+### Verified
+- 2026-11-30（北京时间）：新增 13 passed；test_ledger_token/
+  kimi_steer/kimi_native_proxy/kimi_parity_fixes 62 passed；
+  contract 套件 11 failed 31 passed——基线 8e898e9 同样 11 failed
+  （既有问题，与本次改动无关）。
+
 ## [1.4.2] - 2026-11-30
 
 ### Fixed

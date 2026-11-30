@@ -37,6 +37,19 @@ def _registry():
 
 router = APIRouter(prefix="/api/v1")
 
+async def _model_gate(model: str):
+    """池校验（pool-ledger）：显式 model 不在本 realm 允许集 → 400
+    MODEL_NOT_ALLOWED 透传 app；空 model 不干预（走默认链）。native
+    代理与 SDK 两路径共用。"""
+    from . import model_pool_cache
+    allowed, msg = await asyncio.to_thread(
+        model_pool_cache.check_model_allowed, model)
+    if not allowed:
+        return JSONResponse(
+            status_code=400,
+            content=envelope({"status": "error"}, code=40001, msg=msg))
+    return None
+
 def _canon_sid(session_id: str) -> str:
     """kimi 裸 uuid → session_ 前缀正典 id（2026-11-28 孪生会话黑洞根治）。
 
@@ -790,6 +803,10 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
                  or _wc_find_session_dir(session_id) is not None)
         if not known:
             return None
+    # 池校验（pool-ledger）：native 代理路径同样拦池外显式 model
+    deny = await _model_gate(body.get("model") or "")
+    if deny is not None:
+        return deny
     try:
         # 模式优先级：prompt 显式带 > 桥 meta（用户曾在 app 显式设置）> 省略
         # （原生保持 CLI 侧所设）。此前缺省强灌 "manual"——CLI 设的放权被
@@ -929,6 +946,10 @@ async def send_prompt(session_id: str, body: dict):
     eff_mode = body.get("permission_mode") or (
         _meta["permission_mode"] if _meta.get("permission_mode_set") else "manual")
     eff_model = body.get("model") or ""
+    # 池校验（pool-ledger）：SDK 路径拦池外显式 model（空不干预）
+    deny = await _model_gate(eff_model)
+    if deny is not None:
+        return deny
     status = await sess.send(
         content=content,
         model=eff_model,
