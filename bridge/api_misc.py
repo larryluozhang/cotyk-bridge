@@ -208,25 +208,9 @@ def _settings_env() -> dict:
         return {}
 
 
-@router.get("/models")
-async def list_models():
-    """模型列表：优先回账本 model-pool（本 realm 允许集，pool-ledger）；
-    账本不可达/未配置回落现有实现（兼容旧 app）。codex 仍走 model/list
-    仅在池不可得时。"""
-    import asyncio
-    from . import model_pool_cache
-    pool = await asyncio.to_thread(model_pool_cache.pool_models)
-    if pool:
-        limit = jsonl_store.context_limit()
-        from . import backend as _backend
-        return envelope({"items": [
-            {"provider": _backend.BACKEND,
-             "model": m.get("model_id", ""),
-             "display_name": m.get("display_name") or m.get("model_id", ""),
-             "max_context_size": limit}
-            for m in pool if m.get("model_id")]})
-    if backend.is_codex():
-        return envelope({"items": await backend.list_models()})
+def _cli_native_models() -> list[dict]:
+    """CLI 原生回落清单：claude/kimi 从 settings.json env 还原
+    （codex 原生清单走 async model/list，见 list_models）。"""
     env = _settings_env()
     base = urlparse(env.get("ANTHROPIC_BASE_URL", "")).hostname or "anthropic"
     provider = base.split(".")[1] if base.count(".") >= 2 else base  # api.kimi.com → kimi
@@ -254,7 +238,57 @@ async def list_models():
               "ANTHROPIC_SMALL_FAST_MODEL"):
         add(env.get(k, ""))
     # CLAUDE_CODE_SUBAGENT_MODEL 有意排除：subagent 专用模型，不应作为主对话选项
-    return envelope({"items": list(seen.values())})
+    return list(seen.values())
+
+
+@router.get("/models")
+async def list_models():
+    """合并清单（v1.6.0）：池（policy_mode 标注）+ 桥自报能力 + CLI 原生回落。
+
+    - 池不可得（账本未配置/不可达）或空池/OPEN 未配置：以 CLI 原生
+      清单为主（codex 走 model/list，claude/kimi 走 settings env）；
+    - ALLOWLIST：池内 enabled allow 集优先展示并标 policy_mode；
+      CLI 原生项仅在已通过策略校验（非 Deny 且在 allow 集）时并入；
+    - OPEN 有 grants：Deny 项不下发，allow 与 CLI 原生项合并标注。
+    池拉取失败静默回落原生清单——池策略拦执行前校验，不阻断模型发现。
+    """
+    import asyncio
+    from . import model_pool_cache
+    pol = await asyncio.to_thread(model_pool_cache.pool_policy)
+    if backend.is_codex():
+        native = await backend.list_models()
+    else:
+        native = _cli_native_models()
+
+    if pol is None:
+        # 池不可得：纯 CLI 原生清单（v1.5.1 之前现状）
+        return envelope({"items": native})
+
+    mode = pol["policy_mode"]
+    allowed_set = set(pol["allowed"])
+    denied_set = set(pol["denied"])
+    limit = jsonl_store.context_limit()
+    items: list[dict] = []
+    seen: set[str] = set()
+    # 1) 池 allow 清单（policy_mode 标注；Deny 名单不下发——app 无可选项）
+    for model in pol["allowed"]:
+        seen.add(model)
+        items.append({"provider": backend.BACKEND, "model": model,
+                      "display_name": model, "max_context_size": limit,
+                      "policy_mode": mode, "pool": "allow"})
+    # 2) 桥自报能力 + CLI 原生回落：OPEN 全并入（除 Deny）；
+    #    ALLOWLIST 只并入已在 allow 集内的（池外模型不显示为可选项）。
+    #    空池/OPEN 未配置时 allowed 为空 → 本循环即"以 CLI 原生清单为主"。
+    for it in native:
+        m = it.get("model") or ""
+        if not m or m in seen or m in denied_set:
+            continue
+        if mode == "ALLOWLIST" and m not in allowed_set:
+            continue
+        seen.add(m)
+        items.append(dict(it, policy_mode=mode, pool="cli_native"))
+    return envelope({"items": items, "policy_mode": mode,
+                     "policy_version": pol["policy_version"]})
 
 
 @router.get("/workspaces")

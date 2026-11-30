@@ -1,5 +1,7 @@
-"""pool-ledger 桥侧：池缓存 revision 比对 / MODEL_NOT_ALLOWED 校验 /
-账本不可达回落（宽容过渡）/ runner 能力上报 / /models 优先池。"""
+"""pool-ledger 桥侧 v1.6.0：池缓存 revision/policy_version 比对 /
+三态校验（OPEN/ALLOWLIST/Deny 优先）/ version 变化即刷新 /
+账本不可达回落（宽容过渡）/ runner 能力上报（带 backend 字段）/
+/models 合并清单（池 + CLI 原生回落）。"""
 from __future__ import annotations
 
 import json
@@ -31,13 +33,25 @@ class _Resp:
         return json.dumps(self._payload).encode()
 
 
-def _pool_payload(revision=1, models=("m-a", "m-b"), default="m-a"):
-    return {"revision": revision,
-            "realm_id": "default",
-            "default_model": default,
-            "backend": "kimi",
-            "models": [{"model_id": m, "display_name": m, "cost_tier": 1}
-                       for m in models]}
+def _pool_payload(revision=1, models=("m-a", "m-b"), default="m-a",
+                  policy_mode=None, policy_version="", grants=None):
+    d = {"revision": revision,
+         "realm_id": "default",
+         "default_model": default,
+         "backend": "kimi",
+         "models": [{"model_id": m, "display_name": m, "cost_tier": 1}
+                    for m in models]}
+    if policy_mode is not None:
+        d["policy_mode"] = policy_mode
+    if policy_version:
+        d["policy_version"] = policy_version
+    if grants is not None:
+        d["grants"] = grants
+    return d
+
+
+def _grant(model, decision="allow", enabled=True):
+    return {"model_id": model, "decision": decision, "enabled": enabled}
 
 
 @pytest.fixture(autouse=True)
@@ -62,9 +76,17 @@ class _Fetcher:
             item = self.behavior.pop(0)
             if isinstance(item, Exception):
                 self._last_exc = item
+            else:
+                self._last_payload = item
         else:
-            item = getattr(self, "_last_exc", None)
-            if item is None:
+            # 队列耗尽：若最后一帧是异常则持续抛（模拟持续不可达），
+            # 否则重复最后一份 payload（policy_version TTL 内 cheap 对账
+            # 会多次取同一份策略）
+            if getattr(self, "_last_exc", None) is not None:
+                item = self._last_exc
+            elif getattr(self, "_last_payload", None) is not None:
+                return self._last_payload
+            else:
                 raise AssertionError("假 fetcher 意外多取")
         if isinstance(item, Exception):
             raise item
@@ -164,28 +186,80 @@ def test_report_capabilities_failure_returns_false(monkeypatch):
     assert report_capabilities() is False
 
 
-def test_models_endpoint_prefers_pool(monkeypatch):
+def test_models_endpoint_merges_pool_and_native(monkeypatch):
+    """ALLOWLIST：池 allow 集置顶标 policy_mode；CLI 原生项仅在 allow 集内并入。"""
     import asyncio
     from bridge import api_misc
-    monkeypatch.setattr(model_pool_cache, "pool_models",
-                        lambda: [{"model_id": "m-a", "display_name": "甲"}])
-    resp = asyncio.get_event_loop().run_until_complete(api_misc.list_models()) \
-        if False else asyncio.run(api_misc.list_models())
+    monkeypatch.setattr(model_pool_cache, "pool_policy",
+                        lambda: {"policy_mode": "ALLOWLIST",
+                                 "policy_version": "v9",
+                                 "allowed": ["m-a"], "denied": []})
+    monkeypatch.setattr(api_misc, "_cli_native_models",
+                        lambda: [{"provider": "kimi", "model": "m-a",
+                                  "display_name": "甲", "max_context_size": 1},
+                                 {"provider": "kimi", "model": "m-out",
+                                  "display_name": "池外", "max_context_size": 1}])
+    monkeypatch.setattr(api_misc.backend, "is_codex", lambda: False)
+    resp = asyncio.run(api_misc.list_models())
     items = resp["data"]["items"]
+    # 池外 CLI 项不并入；池内项标 policy_mode=ALLOWLIST
     assert [i["model"] for i in items] == ["m-a"]
-    assert items[0]["display_name"] == "甲"
+    assert items[0]["policy_mode"] == "ALLOWLIST"
+    assert items[0]["pool"] == "allow"
+    assert resp["data"]["policy_version"] == "v9"
 
 
 def test_models_endpoint_falls_back_when_pool_unreachable(monkeypatch):
+    """池不可得（未配置/不可达）→ 纯 CLI 原生清单（v1.5.1 前现状）。"""
     import asyncio
     from bridge import api_misc, model_pool_cache
-    monkeypatch.setattr(model_pool_cache, "pool_models", lambda: None)
+    monkeypatch.setattr(model_pool_cache, "pool_policy", lambda: None)
     monkeypatch.setattr(api_misc, "_settings_env", lambda: {})
     monkeypatch.setattr(api_misc.jsonl_store, "context_limit", lambda: 200000)
+    monkeypatch.setattr(api_misc.backend, "is_codex", lambda: False)
     monkeypatch.delenv("CLAUDE_BRIDGE_MAIN_MODEL", raising=False)
     resp = asyncio.run(api_misc.list_models())
     assert resp["code"] == 0
     assert isinstance(resp["data"]["items"], list)
+    assert "policy_mode" not in resp["data"]
+
+
+def test_models_endpoint_open_empty_pool_prefers_native(monkeypatch):
+    """空池/OPEN 未配置：以 CLI 原生清单为主，policy_mode=OPEN 标注。"""
+    import asyncio
+    from bridge import api_misc, model_pool_cache
+    monkeypatch.setattr(model_pool_cache, "pool_policy",
+                        lambda: {"policy_mode": "OPEN",
+                                 "policy_version": "v1",
+                                 "allowed": [], "denied": []})
+    monkeypatch.setattr(api_misc, "_cli_native_models",
+                        lambda: [{"provider": "kimi", "model": "m-x",
+                                  "display_name": "x", "max_context_size": 1}])
+    monkeypatch.setattr(api_misc.backend, "is_codex", lambda: False)
+    resp = asyncio.run(api_misc.list_models())
+    items = resp["data"]["items"]
+    assert [i["model"] for i in items] == ["m-x"]
+    assert items[0]["pool"] == "cli_native"
+    assert items[0]["policy_mode"] == "OPEN"
+    assert resp["data"]["policy_mode"] == "OPEN"
+
+
+def test_models_endpoint_open_excludes_denied(monkeypatch):
+    """OPEN 有 grants：Deny 项不下发（app 无可选项），其余 CLI 项并入。"""
+    import asyncio
+    from bridge import api_misc, model_pool_cache
+    monkeypatch.setattr(model_pool_cache, "pool_policy",
+                        lambda: {"policy_mode": "OPEN",
+                                 "policy_version": "v2",
+                                 "allowed": [], "denied": ["m-bad"]})
+    monkeypatch.setattr(api_misc, "_cli_native_models",
+                        lambda: [{"provider": "kimi", "model": "m-ok",
+                                  "display_name": "ok", "max_context_size": 1},
+                                 {"provider": "kimi", "model": "m-bad",
+                                  "display_name": "bad", "max_context_size": 1}])
+    monkeypatch.setattr(api_misc.backend, "is_codex", lambda: False)
+    resp = asyncio.run(api_misc.list_models())
+    assert [i["model"] for i in resp["data"]["items"]] == ["m-ok"]
 
 
 def test_model_gate_rejects_out_of_pool(monkeypatch):
@@ -207,3 +281,157 @@ def test_model_gate_passes_empty_and_allowed(monkeypatch):
                         lambda m: (True, ""))
     assert asyncio.run(api_sessions._model_gate("")) is None
     assert asyncio.run(api_sessions._model_gate("m-a")) is None
+
+
+# ---------- v1.6.0：三态校验 / Deny 优先 / policy_version 即刷新 ----------
+
+def test_open_mode_allows_any_model(monkeypatch):
+    """OPEN：放行任意非 Deny 模型（即使不在 grants allow 集内）。"""
+    f = _Fetcher([_pool_payload(policy_mode="OPEN", policy_version="v1",
+                                 grants=[_grant("m-a"), _grant("m-b")])])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    assert check_model_allowed("m-anything") == (True, "")
+    assert check_model_allowed("m-a") == (True, "")
+
+
+def test_deny_wins_in_open_mode(monkeypatch):
+    """Deny 优先：OPEN 下显式 Deny 仍拒，拒绝码 MODEL_DENIED。"""
+    f = _Fetcher([_pool_payload(policy_mode="OPEN",
+                                 grants=[_grant("m-a"),
+                                         _grant("m-bad", "deny")])])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    allowed, msg = check_model_allowed("m-bad")
+    assert not allowed
+    assert "MODEL_DENIED" in msg
+    assert check_model_allowed("m-ok") == (True, "")
+
+
+def test_deny_wins_in_allowlist_mode(monkeypatch):
+    """Deny 优先：ALLOWLIST 下同一模型 allow+deny 并存时 deny 生效。"""
+    f = _Fetcher([_pool_payload(
+        policy_mode="ALLOWLIST",
+        grants=[_grant("m-a"), _grant("m-a", "deny")])])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    # 同名 allow+deny：allowed/denied 集合都含 m-a，deny 先判 → 拒
+    allowed, msg = check_model_allowed("m-a")
+    assert not allowed
+    assert "MODEL_DENIED" in msg
+
+
+def test_allowlist_rejects_out_of_set(monkeypatch):
+    """ALLOWLIST：model ∉ enabled allow 集 → MODEL_NOT_ALLOWED。"""
+    f = _Fetcher([_pool_payload(policy_mode="ALLOWLIST",
+                                 grants=[_grant("m-a")])])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    allowed, msg = check_model_allowed("m-out")
+    assert not allowed
+    assert "MODEL_NOT_ALLOWED" in msg
+    assert check_model_allowed("m-a") == (True, "")
+
+
+def test_disabled_grant_not_counted(monkeypatch):
+    """enabled=false 的 grant 既不算 allow 也不算 deny。"""
+    f = _Fetcher([_pool_payload(
+        policy_mode="ALLOWLIST",
+        grants=[_grant("m-a"),
+                _grant("m-off", "allow", enabled=False),
+                _grant("m-off2", "deny", enabled=False)])])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    allowed, _ = check_model_allowed("m-off")
+    assert not allowed  # disabled allow 不计 → ALLOWLIST 拒
+    # disabled deny 不拦：OPEN 模式下 m-off2 放行
+    f2 = _Fetcher([_pool_payload(policy_mode="OPEN",
+                                  grants=[_grant("m-off2", "deny",
+                                                 enabled=False)])])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f2)
+    model_pool_cache._reset_for_test()
+    assert check_model_allowed("m-off2") == (True, "")
+
+
+def test_legacy_payload_synthesizes_allowlist(monkeypatch):
+    """旧账本（无 policy_mode/grants）：models 列表合成 allow 集，
+    按 ALLOWLIST 校验（v1.5.0 语义兼容）。"""
+    f = _Fetcher([_pool_payload(models=("m-a",))])  # 无 policy 字段
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    snap = refresh_if_due(max_age=0)
+    assert snap["policy_mode"] == "ALLOWLIST"
+    assert snap["policy_version"] == ""
+    assert check_model_allowed("m-a") == (True, "")
+    allowed, msg = check_model_allowed("m-x")
+    assert not allowed and "MODEL_NOT_ALLOWED" in msg
+
+
+def test_policy_version_change_refreshes_within_ttl(monkeypatch):
+    """version 触发刷新：TTL 窗口内 policy_version 变化即重拉生效，
+    不等 60s 周期。"""
+    f = _Fetcher([
+        _pool_payload(policy_mode="OPEN", policy_version="v1",
+                      grants=[_grant("m-a")]),
+        # TTL 内第二次校验：version 变 → 立刻换 ALLOWLIST 新策略
+        _pool_payload(policy_mode="ALLOWLIST", policy_version="v2",
+                      grants=[_grant("m-a")]),
+    ])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    assert check_model_allowed("m-anything") == (True, "")   # OPEN
+    # 不人为过期（max_age 默认 60s）：version v1→v2 即刷新为 ALLOWLIST
+    allowed, msg = check_model_allowed("m-anything")
+    assert not allowed and "MODEL_NOT_ALLOWED" in msg
+    assert check_model_allowed("m-a") == (True, "")
+
+
+def test_same_version_within_ttl_keeps_cache(monkeypatch):
+    """version 未变：TTL 内沿用缓存，不整池重建。"""
+    f = _Fetcher([
+        _pool_payload(policy_mode="ALLOWLIST", policy_version="v1",
+                      grants=[_grant("m-a")]),
+        _pool_payload(policy_mode="ALLOWLIST", policy_version="v1",
+                      grants=[_grant("m-a")]),
+    ])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    assert check_model_allowed("m-a") == (True, "")
+    assert check_model_allowed("m-a") == (True, "")
+    assert len(f.calls) == 2  # 第二次仅 cheap 对账
+
+
+def test_version_probe_failure_keeps_cache(monkeypatch):
+    """TTL 内 version 对账失败：静默沿用缓存（不锁聊天）。"""
+    f = _Fetcher([
+        _pool_payload(policy_mode="ALLOWLIST", policy_version="v1",
+                      grants=[_grant("m-a")]),
+        urllib.error.URLError("boom"),
+    ])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    assert check_model_allowed("m-a") == (True, "")
+    assert check_model_allowed("m-a") == (True, "")  # 对账失败沿用缓存
+    allowed, _ = check_model_allowed("m-x")
+    assert not allowed  # 缓存的 ALLOWLIST 仍生效
+
+
+def test_report_capabilities_includes_backend_field(monkeypatch):
+    """能力上报 payload 带 backend 字段（各后端分别上报）。"""
+    f = _Fetcher([{"ok": True}])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    monkeypatch.setattr(model_pool_cache, "declared_models",
+                        lambda: [{"model_id": "m-a", "available": True,
+                                  "source": "declared"}])
+    monkeypatch.setattr(model_pool_cache, "backend_name", lambda: "kimi")
+    monkeypatch.setattr(model_pool_cache.ledger_token,
+                        "get_ledger_token_manager",
+                        lambda: type("M", (), {"route": "deck-kimi", "ledger_headers": lambda self: {}})())
+    assert report_capabilities() is True
+    _, _, body = f.calls[0]
+    assert body["backend"] == "kimi"
+    assert body["models"][0]["model_id"] == "m-a"
+
+
+def test_model_gate_maps_deny_code(monkeypatch):
+    """_model_gate：Deny 拒绝时 msg 透传 MODEL_DENIED 给 app。"""
+    import asyncio
+    from bridge import api_sessions, model_pool_cache
+    monkeypatch.setattr(model_pool_cache, "check_model_allowed",
+                        lambda m: (False, "MODEL_DENIED: m-bad"))
+    resp = asyncio.run(api_sessions._model_gate("m-bad"))
+    assert resp.status_code == 400
+    body = json.loads(resp.body)
+    assert body["code"] == 40001
+    assert "MODEL_DENIED" in body["msg"]

@@ -1,14 +1,25 @@
-"""模型池缓存（pool-ledger，2026-11-30）：账本 model-pool 是本 realm
-允许集的真源，桥侧缓存 + revision 比对省流量。
+"""模型池缓存（pool-ledger v1.6.0）：账本 model-pool 是本 realm 策略
+真源，桥侧缓存扩展存 policy_mode / policy_version / grants(decision)。
 
 - GET {ledger}/api/v1/model-pool（client token 按 token 绑定 realm 强制
-  过滤，桥不传 realm_id；backend 参数声明本桥引擎名，便于账本侧区分）
-- 校验口径（授权=严格）：显式 model 必须 ∈ 允许集，否则 MODEL_NOT_ALLOWED；
-  空 model 不干预（走默认链）。
+  过滤，桥不传 realm_id；backend 参数声明本桥引擎名，便于账本侧区分）。
+  响应扩展字段：policy_mode（OPEN/ALLOWLIST）、policy_version、
+  grants[{model_id, decision: allow/deny, enabled}]——grants 未下发时
+  由 models 列表合成 allow 集（v1.5.0 旧账本兼容）。
+- 校验口径 check_model_allowed 三态（交互聊天 app→桥直连，桥是唯一
+  执行前校验点；服务端仍是派单链权威）：
+  * OPEN      → 放行（显式 Deny 仍拒：MODEL_DENIED）；
+  * ALLOWLIST → model ∈ enabled allow 集，否则 MODEL_NOT_ALLOWED；
+  * model 空  → 不干预（走默认链）。
+  Deny 优先于一切：任何 policy_mode 下 enabled deny 都拒。
+- policy_version 变化即刷新：TTL（60s）窗口内每次校验先 cheap 对账
+  版本，变了立刻重拉，不等 60s 周期。
 - 宽容过渡（tighten-later）：账本未配置或不可达时——有缓存用最后缓存；
   无缓存则放行并 warn。池全量落地运营后应改为无缓存即拒绝。
 - 能力上报（declared 源）：POST /api/v1/runners/{runner_id}/
-  model-capabilities，runner_id=桥 route 名；启动 + 每日一次。
+  model-capabilities，payload 带 backend 字段（各后端分别上报自己的
+  CLI 原生清单），runner_id=桥 route 名；启动 + 每日一次；上报失败
+  只记日志，绝不阻断桥启动。
 
 后台线程由 main.startup 调 start_background() 启动：每 60s 刷新缓存 +
 按日上报能力；send 校验 / /models 端点走按需刷新（refresh_if_due）。
@@ -33,7 +44,9 @@ CAPABILITY_REPORT_INTERVAL = 86400.0  # 能力上报间隔（秒）
 
 _LOCK = threading.Lock()
 # snapshot: {"revision": int, "default_model": str, "allowed": set[str],
-#            "models": list[dict], "fetched_at": float}
+#            "denied": set[str], "models": list[dict],
+#            "policy_mode": "OPEN"|"ALLOWLIST", "policy_version": str,
+#            "grants": list[dict], "fetched_at": float}
 _SNAPSHOT: dict | None = None
 _LAST_CAPABILITY_REPORT = 0.0
 _THREAD: threading.Thread | None = None
@@ -65,26 +78,78 @@ def _fetch_pool(backend_name: str, timeout: float = 10.0) -> dict | None:
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
         _log.warning("model-pool 拉取失败（用最后缓存/放行过渡）: %s", e)
         return None
-    models = [m.get("model_id", "") for m in data.get("models") or []]
+    models = data.get("models") or []
+    grants = _parse_grants(data, models)
+    allowed = {g["model_id"] for g in grants
+               if g["decision"] == "allow" and g["enabled"]}
+    denied = {g["model_id"] for g in grants
+              if g["decision"] == "deny" and g["enabled"]}
     return {
         "revision": data.get("revision"),
         "default_model": data.get("default_model") or "",
-        "allowed": {m for m in models if m},
-        "models": data.get("models") or [],
+        "allowed": allowed,
+        "denied": denied,
+        "models": models,
+        "policy_mode": _parse_policy_mode(data),
+        "policy_version": str(data.get("policy_version") or ""),
+        "grants": grants,
         "fetched_at": time.time(),
     }
 
 
+def _parse_policy_mode(data: dict) -> str:
+    mode = str(data.get("policy_mode") or "").strip().upper()
+    if mode in ("OPEN", "ALLOWLIST"):
+        return mode
+    # 旧账本未下发 policy_mode：有 models 视为 ALLOWLIST（v1.5.0 语义
+    # 即"仅允许集内可用"），空池视为 OPEN（未配置不锁聊天）
+    return "ALLOWLIST" if (data.get("models") or []) else "OPEN"
+
+
+def _parse_grants(data: dict, models: list) -> list[dict]:
+    """grants[{model_id, decision, enabled}]；旧账本未下发时由 models
+    列表合成 allow 集（v1.5.0 兼容）。decision 非 allow/deny 的条目丢弃。"""
+    raw = data.get("grants")
+    out: list[dict] = []
+    if isinstance(raw, list) and raw:
+        for g in raw:
+            if not isinstance(g, dict):
+                continue
+            mid = str(g.get("model_id") or g.get("model") or "").strip()
+            decision = str(g.get("decision") or "").strip().lower()
+            if not mid or decision not in ("allow", "deny"):
+                continue
+            out.append({"model_id": mid, "decision": decision,
+                        "enabled": bool(g.get("enabled", True))})
+        return out
+    return [{"model_id": m.get("model_id", ""), "decision": "allow",
+             "enabled": True}
+            for m in models if m.get("model_id")]
+
+
 def refresh_if_due(max_age: float = REFRESH_INTERVAL,
                    timeout: float = 10.0) -> dict | None:
-    """按需刷新：缓存未过期直接回；过期则重拉（revision 相同则仅续期）。"""
+    """按需刷新：缓存未过期先对账 policy_version（变化即刷新，不等 60s
+    周期）；过期则整池重拉（revision 相同则仅续期）。"""
     global _SNAPSHOT
     if not ledger_url():
         return None  # 本地单机未配账本：静默放行，不刷 warn
     with _LOCK:
-        if _SNAPSHOT and time.time() - _SNAPSHOT["fetched_at"] < max_age:
-            return _SNAPSHOT
-    fresh = _fetch_pool(backend_name())
+        snap = _SNAPSHOT
+    if snap and time.time() - snap["fetched_at"] < max_age:
+        # TTL 窗口内：cheap 对账 policy_version——服务端改策略立即生效，
+        # 不被 60s 缓存周期拖住（评审定稿：version 变化即刷新）
+        fresh = _fetch_pool(backend_name(), timeout=timeout)
+        if fresh is not None and _version_changed(snap, fresh):
+            with _LOCK:
+                _SNAPSHOT = fresh
+            return fresh
+        if fresh is not None:
+            with _LOCK:
+                if _SNAPSHOT is not None:
+                    _SNAPSHOT["fetched_at"] = fresh["fetched_at"]
+        return snap
+    fresh = _fetch_pool(backend_name(), timeout=timeout)
     with _LOCK:
         if fresh is not None:
             if (_SNAPSHOT is not None
@@ -100,15 +165,28 @@ def refresh_if_due(max_age: float = REFRESH_INTERVAL,
         return _SNAPSHOT
 
 
+def _version_changed(old: dict, new: dict) -> bool:
+    """policy_version 变化判定（version 缺省时退化 revision 比对）。"""
+    ov, nv = old.get("policy_version") or "", new.get("policy_version") or ""
+    if ov or nv:
+        return ov != nv
+    return old.get("revision") != new.get("revision")
+
+
 def backend_name() -> str:
     from . import backend
     return backend.BACKEND
 
 
 def check_model_allowed(model: str) -> tuple[bool, str]:
-    """显式 model ∈ 允许集校验。空 model 不干预（走默认链）。
+    """三态校验（v1.6.0，对齐服务端 OPEN/ALLOWLIST/Deny 新政策）。
 
-    返回 (allowed, 错误 msg)；allowed=False 时 msg 含 MODEL_NOT_ALLOWED。
+    - model 空：不干预（走默认链）；
+    - 显式 Deny（任何 policy_mode 下 enabled deny）：拒，MODEL_DENIED；
+    - OPEN：放行（Deny 已在上方拦截）；
+    - ALLOWLIST：model ∈ enabled allow 集，否则 MODEL_NOT_ALLOWED。
+
+    返回 (allowed, 错误 msg)；allowed=False 时 msg 含拒绝码。
     """
     model = (model or "").strip()
     if not model:
@@ -117,6 +195,11 @@ def check_model_allowed(model: str) -> tuple[bool, str]:
     if snap is None:
         # tighten-later：账本未配置/不可达且无缓存 → 放行（宽容过渡）
         return True, ""
+    if model in snap.get("denied", set()):
+        return False, (f"model 被池策略显式拒绝（MODEL_DENIED）: "
+                       f"{model!r}；如有疑问联系管理员")
+    if snap.get("policy_mode", "ALLOWLIST") == "OPEN":
+        return True, ""  # OPEN：放行（显式 Deny 已在上方拦截）
     if model in snap["allowed"]:
         return True, ""
     return False, (f"model 不在本 realm 允许集（MODEL_NOT_ALLOWED）: "
@@ -129,6 +212,17 @@ def pool_models() -> list[dict] | None:
     if snap is None:
         return None
     return snap["models"]
+
+
+def pool_policy() -> dict | None:
+    """当前策略快照（/models 合并与观测用）；不可得返回 None。"""
+    snap = refresh_if_due()
+    if snap is None:
+        return None
+    return {"policy_mode": snap.get("policy_mode", "ALLOWLIST"),
+            "policy_version": snap.get("policy_version", ""),
+            "allowed": sorted(snap["allowed"]),
+            "denied": sorted(snap.get("denied", set()))}
 
 
 def default_model() -> str:
@@ -195,8 +289,11 @@ def report_capabilities(timeout: float = 10.0) -> bool:
     url = (base.rstrip("/") + "/api/v1/runners/"
            + urllib.parse.quote(route, safe="") + "/model-capabilities")
     try:
+        # v1.6.0：payload 带 backend 字段——各后端分别上报自己的 CLI
+        # 原生清单，账本侧按 (runner_id, backend) 归档
         _http_json("POST", url, ledger_token.ledger_headers(),
-                   body={"models": models}, timeout=timeout)
+                   body={"backend": backend_name(), "models": models},
+                   timeout=timeout)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
         _log.warning("runner 能力上报失败（route=%s）: %s", route, e)
         return False
