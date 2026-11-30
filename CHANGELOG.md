@@ -1,6 +1,32 @@
 # Changelog
 
-## [1.6.0] - 2026-11-30
+## [1.6.0] - 2026-12-01
+
+### Fixed
+- X1 kimi 桥 SDK turn 零产出根治：Windows 下 sdk-share/sessions 的
+  junction/符号链接对 pathlib mkdir/stat 抛 WinError 448「路径不受
+  信任」，`Session.create` 在 sessions_dir 下建目录即炸、turn 从未
+  真正执行（日志仅见「引擎选择=SDK」无任何 spawn/turn 记录，
+  context_tokens 恒 0）。`_link_sessions` 按平台分流——POSIX 保留
+  符号链接同店；Windows 用真实目录（SDK 转录落 sdk-share 自有
+  sessions，native 档案读径 wire_canonical/kimi_native_listing 直扫
+  ~/.kimi-code/sessions 不受影响），并先摘除历史坏 junction。
+- `GET /sessions/{id}/messages` 对 shim 未链 native 的会话 500：
+  `find_session_dir` 返回 None 时先算 `_dir / "agents" / ...` 触发
+  TypeError——改为 None 安全，回落 SDK 转录/空页。
+- `GET /sessions/{id}` usage.context_tokens 对 kimi SDK 会话恒 0：
+  真源是 SDK 转录 context.jsonl 的 `_usage` 簿记行（新增
+  `sdk_context_usage`），jsonl_store（claude 转录）取不到时回落。
+- `read_sdk_context` 丢 user 消息：SDK 转录 user 行 content 为纯
+  字符串（assistant 为块列表），原只按块列表解析整体丢弃——补
+  字符串归一，user/assistant 双侧消息均可见。
+
+### Validation（X1 端到端，2026-12-01）
+- POST /sessions（metadata.cwd）→ POST prompts
+  （model=kimi-code/kimi-for-coding）→ context_tokens=9217/9218、
+  messages 含真实 user/assistant 回复（"1+1等于2"/"你好"）。
+
+[1.6.0] - 2026-11-30
 
 ### Added
 - 模型池三态策略（对齐服务端 OPEN/ALLOWLIST/Deny 新政策，ChatGPT 评审

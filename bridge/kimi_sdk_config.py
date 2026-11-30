@@ -13,10 +13,15 @@
 方案（本模块）：
 - SDK share 目录固定为桥自有目录（默认 ~/.kimi-bridge/sdk-share，可用
   KIMI_SDK_SHARE_DIR 覆盖），启动时（ensure_sdk_share_dir）：
-  a) sessions 符号链接 → ~/.kimi-code/sessions（同店：resume 命中 native
-     会话、新会话也落同店；kimi-cli WorkDirMeta.sessions_dir 走
-     get_share_dir()/sessions，无独立存储根参数，符号链接是唯一不侵入
-     SDK 的办法）；
+  a) sessions 目录准备：POSIX 符号链接 → ~/.kimi-code/sessions（同店：
+     resume 命中 native 会话、新会话也落同店；kimi-cli
+     WorkDirMeta.sessions_dir 走 get_share_dir()/sessions，无独立存储
+     根参数）。Windows 下 symlink/junction 均被拒（symlink 需特权，
+     junction 触发 WinError 448「路径不受信任」——SDK 在
+     sessions_dir/<id> 下 mkdir/stat 全炸，turn 零产出根因，
+     2026-12-01 X1 实证），故 Windows 用真实目录（SDK 会话转录落
+     sdk-share，native 档案读径不受影响——wire_canonical/
+     kimi_native_listing 直扫 ~/.kimi-code/sessions）；
   b) config.toml 由桥生成（不写用户 ~/.kimi、不读 native 原文件直接喂 SDK）：
      优先「净化 native 配置」——读 ~/.kimi-code/config.toml，capabilities
      白名单过滤（SDK 1.45 只认 image_in/video_in/thinking/always_thinking）
@@ -229,8 +234,28 @@ def build_sdk_config() -> tuple[dict, str]:
 # ---------- SDK share 目录治理 ----------
 
 def _link_sessions(share: Path, target: Path) -> str:
-    """share/sessions → target 符号链接（幂等）。返回状态串。"""
+    """share/sessions 目录准备（幂等）。返回状态串。
+
+    Windows：symlink 需特权、junction 触发 WinError 448（路径不受信任），
+    一律用真实目录——SDK 会话转录落 sdk-share 自有 sessions，native 档案
+    读径（wire_canonical/kimi_native_listing 直扫 ~/.kimi-code/sessions）
+    不受影响；已有坏链接（历史 junction）先摘除再建真目录。
+    POSIX：符号链接同店（resume 命中 native 会话、新会话落同店）。"""
     link = share / "sessions"
+    if os.name == "nt":
+        # is_junction 为 py3.12+ API（SDK venv 3.12 必有）；旧解释器 getattr 兜底
+        is_junction = getattr(link, "is_junction", lambda: False)
+        if link.is_symlink() or is_junction():
+            # junction/symlink 对 pathlib mkdir/stat 均可能抛 WinError 448，
+            # rmdir 只摘链接不删目标内容（junction 语义）
+            try:
+                link.rmdir()
+            except OSError:
+                pass
+        if link.exists() and not link.is_dir():
+            link.unlink()
+        link.mkdir(parents=True, exist_ok=True)
+        return "real-dir"
     if link.is_symlink():
         try:
             if link.resolve() == target.resolve():
