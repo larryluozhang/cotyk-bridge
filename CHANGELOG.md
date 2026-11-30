@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.5.1] - 2026-11-30
+
+### Fixed
+- native 会话 `:abort` 假成功修复：桥 abort 原先只查 registry，native
+  会话（kimi-code CLI 原生服务）sess=None 直接返回 200 空信封，原生
+  turn 继续跑、APP 停止按钮无效（owner 实测）。现先经
+  `api_sessions.is_native_session` 判定（自 v1.4.1 `_route_native_steer`
+  提取为 steer/abort 共用，避免复制漂移）并经
+  `kimi_native_proxy.cancel_session` 转发原生
+  `POST /sessions/{sid}:cancel`（kimi-code CLI 2.7.0+；原生 404 时回退
+  `:abort`，与 app 端 isRouteUnsupported 回退语义一致）。
+  响应映射：原生受理→aborted:true；不可达→503/50301；5xx→50201；
+  4xx→40001 透传原生 msg。bridge/SDK registry 会话 interrupt 行为不变，
+  非 native 未命中保持空成功。
+
 ## [1.5.0] - 2026-11-30
 
 ### Added
@@ -32,7 +47,6 @@
   把用户所选模式踩回每步确认，owner 多次改自动失效实证）；与 SDK 路径
   eff_mode 语义对齐。last_model 同理。
 
-
 ## [1.4.1] - 2026-11-29
 
 ### Added
@@ -56,7 +70,6 @@
   （source.type=base64→source.kind=base64，原生只认 kind，实测 40001）；
   ②原生 HTTP 200 包业务错误码（code!=0）时不再假成功——抛错透传 app，
   杜绝'桥说成功、消息实际没落地'。
-
 
 本仓变更记录（SemVer，桥运行时版本见 `GET /api/v1/version`）。
 
@@ -110,7 +123,6 @@
 - kimi 裸 uuid 归一 session_ 正典 id（孪生会话消息黑洞根治）
 - dist 构建链四处实证修复
 
-
 ### Added
 - native 会话忙闲 watcher（kimi-native-watcher-01）：桥启动后台 asyncio 任务
   （仅 backend.is_kimi() 时启用）每 3~5s 取原生全量 activity 快照，与上一
@@ -136,7 +148,6 @@
   挂起工具卡队列有界化（6483 张积压致 finalize 10.4s/轮询）、turns 端点接缓存（10-15s→毫秒）
 - get_messages/turns 解析挪 asyncio.to_thread（事件循环冻结致发送 30s 超时）
 - 解析缓存上限 32→64（预热 50 曾被首个 miss 全清）
-
 
 ### Managed Exec（2026-11-24）
 

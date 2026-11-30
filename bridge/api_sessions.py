@@ -964,31 +964,43 @@ async def send_prompt(session_id: str, body: dict):
     return envelope({"status": status})
 
 
-async def _route_native_steer(session_id: str, prompt_ids: list):
-    """native 会话 steer → 代理转发原生服务；bridge/SDK 会话 → None。
+def is_native_session(session_id: str) -> bool:
+    """判定是否 native（kimi-code CLI 原生服务）会话。
 
-    判定组件复用 _route_native_prompt（kimi_native_lock 探针 /
-    origin=native / 档案目录或原生服务确认），失败不回落 SDK registry。
+    steer/abort 共用判定组件（2026-11-30 自 _route_native_steer 提取，
+    避免复制漂移）：kimi_native_lock 探针 / origin=native / 档案目录或
+    原生服务确认。
     """
     from . import kimi_native_lock, kimi_native_proxy
     from . import wire_canonical as _wc
     holder = kimi_native_lock.native_holder(session_id)
-    if holder is None:
-        meta = session_meta.get(session_id)
-        if _origin_of(meta, session_id) != "native":
-            return None
-        _d = _wc.find_session_dir(session_id)
-        _has_native_wire = bool(
-            _d and (_d / "agents" / "main" / "wire.jsonl").is_file())
-        if (not meta.get("origin")
-                and session_id in getattr(_registry(), "sessions", {})
-                and not _has_native_wire):
-            return None
-        known = (any(n["id"] == session_id for n in kimi_native_listing.scan())
-                 or kimi_native_proxy.get_session(session_id) is not None
-                 or _wc.find_session_dir(session_id) is not None)
-        if not known:
-            return None
+    if holder is not None:
+        return True
+    meta = session_meta.get(session_id)
+    if _origin_of(meta, session_id) != "native":
+        return False
+    _d = _wc.find_session_dir(session_id)
+    _has_native_wire = bool(
+        _d and (_d / "agents" / "main" / "wire.jsonl").is_file())
+    if (not meta.get("origin")
+            and session_id in getattr(_registry(), "sessions", {})
+            and not _has_native_wire):
+        return False
+    known = (any(n["id"] == session_id for n in kimi_native_listing.scan())
+             or kimi_native_proxy.get_session(session_id) is not None
+             or _wc.find_session_dir(session_id) is not None)
+    return bool(known)
+
+
+async def _route_native_steer(session_id: str, prompt_ids: list):
+    """native 会话 steer → 代理转发原生服务；bridge/SDK 会话 → None。
+
+    判定组件复用 is_native_session（自本函数提取，steer/abort 共用），
+    失败不回落 SDK registry。
+    """
+    from . import kimi_native_proxy
+    if not is_native_session(session_id):
+        return None
     try:
         _status, parsed = await asyncio.to_thread(
             kimi_native_proxy.steer_prompts, session_id, prompt_ids)
