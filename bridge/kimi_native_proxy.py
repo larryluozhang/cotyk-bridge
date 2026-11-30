@@ -263,6 +263,38 @@ def steer_prompts(session_id: str, prompt_ids: list) -> tuple[int, dict]:
     return status, parsed
 
 
+def cancel_session(session_id: str) -> tuple[int, dict]:
+    """转发取消到原生服务 POST /api/v1/sessions/{sid}:cancel。
+
+    kimi-code CLI 2.7.0+ 端点；老版本无 :cancel（404）时回退 :abort
+    （与 app 端 Api.isRouteUnsupported 回退语义一致）。错误语义与
+    steer_prompts 一致：5xx / 连接失败 / 200 包错误码抛 NativeProxyError。
+    """
+    status, body = _request(
+        "POST", f"/api/v1/sessions/{session_id}:cancel", {})
+    if status == 404:
+        # 老版本 CLI 无 :cancel 端点 → 回退 :abort
+        status, body = _request(
+            "POST", f"/api/v1/sessions/{session_id}:abort", {})
+    try:
+        parsed = json.loads(body) if body else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    if status >= 500:
+        raise NativeProxyError(status, body, f"原生服务 {status}")
+    if status >= 400:
+        err = NativeProxyError(status, body,
+                               parsed.get("msg") or f"原生服务 {status}")
+        err.parsed = parsed  # type: ignore[attr-defined]
+        raise err
+    if isinstance(parsed, dict) and parsed.get("code") not in (0, None):
+        err = NativeProxyError(200, body,
+                               parsed.get("msg") or "原生服务业务错误")
+        err.parsed = parsed  # type: ignore[attr-defined]
+        raise err
+    return status, parsed
+
+
 _states_cache: tuple[float, dict] = (0.0, {})
 _STATES_TTL = 2.0  # 秒；双端轮询列表时防抖，原生侧代价一次本地 HTTP
 
