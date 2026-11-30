@@ -246,6 +246,14 @@ def _link_sessions(share: Path, target: Path) -> str:
             shutil.rmtree(backup)
         link.rename(backup)
     target.mkdir(parents=True, exist_ok=True)
+    import sys as _sys
+    if _sys.platform.startswith("win"):
+        # Windows：symlink/junction 在非提升进程下被标记为「不受信挂载点」
+        #（WinError 448，2026-12-01 X1 实证），SDK 遍历即炸。改为真实目录——
+        # SDK 新会话直写此处；跨 native 会话共享在 Windows 上降级（后续以
+        # 受信 junction 或复制同步补齐）。
+        link.mkdir(parents=True, exist_ok=True)
+        return "realdir-win"
     link.symlink_to(target, target_is_directory=True)
     return "linked"
 
