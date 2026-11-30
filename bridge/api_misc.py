@@ -210,7 +210,21 @@ def _settings_env() -> dict:
 
 @router.get("/models")
 async def list_models():
-    """从 settings.json env 还原模型列表（codex 时走 model/list）。"""
+    """模型列表：优先回账本 model-pool（本 realm 允许集，pool-ledger）；
+    账本不可达/未配置回落现有实现（兼容旧 app）。codex 仍走 model/list
+    仅在池不可得时。"""
+    import asyncio
+    from . import model_pool_cache
+    pool = await asyncio.to_thread(model_pool_cache.pool_models)
+    if pool:
+        limit = jsonl_store.context_limit()
+        from . import backend as _backend
+        return envelope({"items": [
+            {"provider": _backend.BACKEND,
+             "model": m.get("model_id", ""),
+             "display_name": m.get("display_name") or m.get("model_id", ""),
+             "max_context_size": limit}
+            for m in pool if m.get("model_id")]})
     if backend.is_codex():
         return envelope({"items": await backend.list_models()})
     env = _settings_env()
