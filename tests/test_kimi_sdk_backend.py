@@ -452,3 +452,81 @@ def test_registry_dispatch_env(monkeypatch):
     importlib.reload(backend)
     monkeypatch.delenv("KIMI_CLI_ADAPTER")
     monkeypatch.delenv("BRIDGE_BACKEND")
+
+
+# ---------- SDK share 目录治理（kimi_sdk_config） ----------
+
+def test_link_sessions_windows_real_dir(monkeypatch, tmp_path):
+    """Windows：symlink/junction 触发 WinError 448（turn 零产出根因），
+    share/sessions 必须是真实目录；已有坏链接先摘除。"""
+    import bridge.kimi_sdk_config as ksc
+    share = tmp_path / "share"
+    share.mkdir()
+    link = share / "sessions"
+    link.mkdir()
+    (link / "stale.txt").write_text("x")     # 旧真实目录内容保留
+    monkeypatch.setattr(ksc.os, "name", "nt")
+    assert ksc._link_sessions(share, tmp_path / "native") == "real-dir"
+    assert link.is_dir() and not link.is_symlink()
+    assert (link / "stale.txt").exists()     # 真目录幂等，不动既有内容
+    assert ksc._link_sessions(share, tmp_path / "native") == "real-dir"
+
+
+def test_link_sessions_posix_symlink(monkeypatch, tmp_path):
+    """POSIX：符号链接同店（resume 命中 native 会话）。"""
+    import bridge.kimi_sdk_config as ksc
+    share = tmp_path / "share"
+    share.mkdir()
+    native = tmp_path / "native"
+    monkeypatch.setattr(ksc.os, "name", "posix")
+    assert ksc._link_sessions(share, native) == "linked"
+    link = share / "sessions"
+    assert link.is_symlink() and link.resolve() == native.resolve()
+    assert ksc._link_sessions(share, native) == "linked"   # 幂等
+
+
+# ---------- SDK 转录 usage / 定位 ----------
+
+def _write_sdk_context(root, work_dir, sid, lines):
+    d = root / work_dir / sid
+    d.mkdir(parents=True)
+    (d / "context.jsonl").write_text(
+        "\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n",
+        encoding="utf-8")
+    return d / "context.jsonl"
+
+
+def test_sdk_context_usage_reads_last_token_count(monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    share = tmp_path / "sdk-share"
+    monkeypatch.setattr(ksc, "sdk_share_dir", lambda: share)
+    monkeypatch.setenv("KIMI_SDK_SHARE_DIR", str(share))
+    _write_sdk_context(share / "sessions", "wd_a", "sid-1", [
+        {"role": "_checkpoint", "id": 0},
+        {"role": "user", "content": "ping"},
+        {"role": "_usage", "token_count": 8981},
+        {"role": "assistant", "content": [{"type": "text", "text": "pong"}]},
+        {"role": "_usage", "token_count": 9028},
+    ])
+    tokens, _limit = ksb.sdk_context_usage("sid-1")
+    assert tokens == 9028
+
+
+def test_sdk_context_usage_missing_returns_zero(monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    monkeypatch.setattr(ksc, "sdk_share_dir", lambda: tmp_path / "none")
+    assert ksb.sdk_context_usage("nope") == (0, 0)
+
+
+def test_read_sdk_context_strips_session_prefix(monkeypatch, tmp_path):
+    """native 风格 session_ 前缀 id 也能定位裸 uuid 的 SDK 转录。"""
+    import bridge.kimi_sdk_config as ksc
+    share = tmp_path / "sdk-share"
+    monkeypatch.setattr(ksc, "sdk_share_dir", lambda: share)
+    _write_sdk_context(share / "sessions", "wd_a", "bare-uuid", [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [{"type": "text", "text": "yo"}]},
+    ])
+    recs = ksb.read_sdk_context("session_bare-uuid")
+    assert recs is not None
+    assert [r["role"] for r in recs] == ["user", "assistant"]

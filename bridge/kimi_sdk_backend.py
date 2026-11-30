@@ -305,11 +305,13 @@ class _SdkHandle:
         self.spawn_pending = True
         try:
             # native-resume 接线（2026-11-27 owner 直修）：SDK 会话操作前
-            # 就位桥自有 share 目录（sessions 符号链接同店 + 过滤版
-            # config.toml），否则 SDK 读 ~/.kimi/config.toml 校验炸 /
-            # resume 落空壳。kimi_cli.share.get_share_dir 每次调用时读
-            # env，故此处设置（幂等）即对后续 SDK 调用生效。工人交付了
-            # kimi_sdk_config 模块但未接线（死代码实证），此处补上调用点。
+            # 就位桥自有 share 目录（POSIX sessions 符号链接同店 /
+            # Windows 真实目录（junction/symlink 触发 WinError 448 致
+            # turn 零产出，2026-12-01 X1 实证）+ 过滤版 config.toml），
+            # 否则 SDK 读 ~/.kimi/config.toml 校验炸 / resume 落空壳。
+            # kimi_cli.share.get_share_dir 每次调用时读 env，故此处设置
+            # （幂等）即对后续 SDK 调用生效。工人交付了 kimi_sdk_config
+            # 模块但未接线（死代码实证），此处补上调用点。
             # 容错：kimi_sdk_config 依赖 tomllib（py3.11+），旧解释器
             # （如测试环境 py3.9）导入失败时跳过接线——SDK 生产路径本就
             # 要求 py3.12 venv，不受影响。
@@ -853,6 +855,55 @@ class KimiSdkRegistry:
 registry = KimiSdkRegistry()
 
 
+def _sdk_context_path(session_id: str) -> Path | None:
+    """SDK 会话转录 context.jsonl 定位：sdk-share/sessions/*/<sid>/。"""
+    from .kimi_sdk_config import sdk_share_dir
+    root = sdk_share_dir() / "sessions"
+    if not root.is_dir():
+        return None
+    for sid in dict.fromkeys((session_id,
+                              session_id.removeprefix("session_"))):
+        hits = sorted(root.glob(f"*/{sid}/context.jsonl"))
+        if hits:
+            return hits[0]
+    return None
+
+
+def sdk_context_usage(session_id: str) -> tuple[int, int]:
+    """SDK 会话 context_tokens：context.jsonl 最后一条 _usage.token_count。
+
+    GET /sessions/{id} 的 usage 对 kimi SDK 会话曾恒 0（jsonl_store 读的是
+    claude 转录，SDK 会话不落该档）——调度器/客户端据此判"零产出"。真源
+    是 SDK 转录的 _usage 簿记行（2026-12-01 X1 实证 token_count 字段）。
+    无档/无簿记返回 (0, 0)；limit 沿用 claude context_limit 兜底链。"""
+    path = _sdk_context_path(session_id)
+    if path is None:
+        return 0, 0
+    import json as _json
+    tokens = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or '"_usage"' not in line:
+                    continue
+                try:
+                    d = _json.loads(line)
+                except _json.JSONDecodeError:
+                    continue
+                if d.get("role") == "_usage" and d.get("token_count"):
+                    try:
+                        tokens = int(d["token_count"])
+                    except (TypeError, ValueError):
+                        pass
+    except OSError:
+        return 0, 0
+    if not tokens:
+        return 0, 0
+    from . import jsonl_store
+    return tokens, jsonl_store.context_limit()
+
+
 def read_sdk_context(session_id: str) -> list[dict] | None:
     """SDK 会话转录直读：sdk-share/sessions/*/<sid>/context.jsonl。
 
@@ -862,16 +913,12 @@ def read_sdk_context(session_id: str) -> list[dict] | None:
     created_at}）；无档返回 None（调用方继续回落）。
     """
     import json as _json
-    from .kimi_sdk_config import sdk_share_dir
-    root = sdk_share_dir() / "sessions"
-    if not root.is_dir():
-        return None
-    hits = sorted(root.glob(f"*/{session_id}/context.jsonl"))
-    if not hits:
+    path = _sdk_context_path(session_id)
+    if path is None:
         return None
     recs: list[dict] = []
     try:
-        lines = hits[0].read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return None
     for i, line in enumerate(lines):
@@ -882,7 +929,12 @@ def read_sdk_context(session_id: str) -> list[dict] | None:
         role = d.get("role")
         if role not in ("user", "assistant"):
             continue  # _checkpoint/_usage 等簿记行跳过
-        blocks = d.get("content") or []
+        content = d.get("content")
+        if isinstance(content, str):
+            # SDK 转录 user 行为纯字符串（assistant 为块列表），曾整体丢弃
+            # 致 user 消息从读径消失（X1 端到端实证）
+            content = [{"type": "text", "text": content}]
+        blocks = content or []
         texts, thinks = [], []
         for b in blocks if isinstance(blocks, list) else []:
             if not isinstance(b, dict):

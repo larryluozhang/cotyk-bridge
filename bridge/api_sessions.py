@@ -678,6 +678,13 @@ async def get_session(session_id: str):
                          "usage": {"context_tokens": tokens, "context_limit": limit},
                          **_last_run_fields(meta)})
     tokens, limit = jsonl_store.session_usage(session_id)
+    if backend.is_kimi() and not tokens:
+        # kimi SDK 会话不落 claude 转录——context_tokens 真源是 SDK
+        # context.jsonl 的 _usage 簿记（X1 实证：曾恒 0 被误判零产出）
+        from . import kimi_sdk_backend as _ksb
+        sdk_tokens, sdk_limit = _ksb.sdk_context_usage(session_id)
+        if sdk_tokens:
+            tokens, limit = sdk_tokens, sdk_limit or limit
     # busy：调度器监控/完成检测依赖此字段——曾缺失导致 session_info 永远
     # busy=False → 租约永不续期 + 完成翻转永不触发（2026-11-18 AUTO-1
     # lease_expired 异常根因）。claude 走统一注册表，与列表端点同源。
@@ -715,8 +722,8 @@ async def get_messages(
         # wire_canonical.read_page 毫秒级且格式即 A 正典版。
         from . import wire_canonical as _wc
         _dir = _wc.find_session_dir(session_id)
-        _wire = _dir / "agents" / "main" / "wire.jsonl"
-        if _dir is not None and _wire.is_file():
+        _wire = (_dir / "agents" / "main" / "wire.jsonl") if _dir is not None else None
+        if _wire is not None and _wire.is_file():
             try:
                 def _read_page_sync():
                     _records = _wc.parse_native_wire_cached(_wire)
