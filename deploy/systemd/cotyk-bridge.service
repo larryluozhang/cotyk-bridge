@@ -8,6 +8,10 @@
 #   BRIDGE_RELEASE=/opt/cotyk-bridge/current        # 迁移时只改这里的代码路径（release 目录）
 #   BRIDGE_PORT=9100
 #   BRIDGE_LOG_DIR=/opt/cotyk-bridge/log
+#   COTYK_LEDGER_URL=http://ledger-host:9300        # 账本地址；缺省时模型池缓存/能力上报
+#                                                   # 后台线程静默不启动（永不上报 declared 模型清单）
+#   COTYK_LEDGER_BRIDGE_ROUTE=host:backend          # 桥在账本 bridge_registry 的路由名，
+#                                                   # 格式 host:backend（如 mac-01:kimi）；缺省回落 bridge_id
 # 数据目录/身份/端口语义不变（RFC-001 §8）。
 [Unit]
 Description=COTYK Bridge (Host Execution Service)

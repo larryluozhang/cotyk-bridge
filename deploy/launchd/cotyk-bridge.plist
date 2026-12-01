@@ -18,6 +18,18 @@
     </array>
     <key>WorkingDirectory</key>
     <string>/opt/cotyk-bridge/current</string>
+    <!-- 账本接线（pool-ledger）：缺 COTYK_LEDGER_URL 时桥静默不启动
+         模型池缓存/能力上报后台线程（永不上报 declared 模型清单）。
+         部署时把占位值改为账本实际地址；COTYK_LEDGER_BRIDGE_ROUTE 为
+         桥在账本 bridge_registry 的路由名，格式 host:backend
+         （如 mac-01:kimi），缺省回落 bridge_id。 -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>COTYK_LEDGER_URL</key>
+        <string>http://ledger-host:9300</string>
+        <key>COTYK_LEDGER_BRIDGE_ROUTE</key>
+        <string>host:backend</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

@@ -33,7 +33,7 @@
 - is_from_default_location=False（Config 对象直传 SDK）→ refresh_managed_models
   提前 return，桥 SDK 不会回写/刷新 managed 模型目录，桥配置只读使用。
 
-依赖说明：本模块仅依赖标准库（tomllib 只读解析 + 自写最小 TOML 生成），
+依赖说明：本模块仅依赖标准库（toml_compat 只读解析 + 自写最小 TOML 生成），
 桥 venv（py3.11）与 SDK venv（py3.12）均可 import；kimi_agent_sdk 相关
 校验在 kimi_sdk_backend 层做（SDK 缺失时本模块仍可用于生成配置）。
 """
@@ -42,10 +42,10 @@ from __future__ import annotations
 import os
 import re
 import stat
-import tomllib
 from pathlib import Path
 
 from . import config as _config
+from .toml_compat import tomllib  # py<3.11 兼容（tomli 缺失时为报错桩）
 
 # SDK 1.45（kimi-cli 1.45 pin）ModelCapability 枚举全集；native 新配置里的
 # tool_use/dynamically_loaded_tools 等须过滤（blocker 3）。
@@ -83,7 +83,37 @@ def native_sessions_root() -> Path:
 
 
 def native_config_file() -> Path:
+    """kimi-code native 配置定位（唯一事实来源）。
+
+    KIMI_CODE_CONFIG 环境变量优先；缺省 ~/.kimi-code/config.toml。"""
+    override = os.environ.get("KIMI_CODE_CONFIG", "").strip()
+    if override:
+        return Path(override).expanduser()
     return Path.home() / ".kimi-code" / "config.toml"
+
+
+def kimi_declared_model_keys() -> list[str] | None:
+    """native config.toml 的 [models] 键全量（CLI 原生 model_id，含
+    provider 前缀如 kimi-code/kimi-for-coding——上报账本的能力清单
+    必须与 CLI 原生字符串一致，桥侧不做裸名归一化）。
+
+    返回 None 表示不可用（文件缺失/解析失败/无 models 表），调用方
+    据此回落；本函数自身不抛。"""
+    path = native_config_file()
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    models = data.get("models")
+    if not isinstance(models, dict):
+        return None
+    return [str(k) for k in models]
 
 
 # ---------- TOML 最小生成（桥配置只需 string/bool/int/float/array/table） ----------
