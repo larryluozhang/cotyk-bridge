@@ -49,7 +49,14 @@ _LOCK = threading.Lock()
 #            "grants": list[dict], "fetched_at": float}
 _SNAPSHOT: dict | None = None
 _LAST_CAPABILITY_REPORT = 0.0
+_CAPABILITY_FAILURES = 0          # 能力上报连续失败计数（日志限流用）
+_CAPABILITY_FAILURE_LOGGED_AT = 0.0
 _THREAD: threading.Thread | None = None
+
+# 上报失败日志限流：前几次逐条打（便于定位），之后每小时至多一条
+# ——401/账本不可达期间 _loop 每分钟重试，不限流会刷屏（2026-12-01 实证）
+CAPABILITY_FAILURE_LOG_FIRST = 3
+CAPABILITY_FAILURE_LOG_INTERVAL = 3600.0
 
 
 def ledger_url() -> str:
@@ -233,11 +240,21 @@ def default_model() -> str:
 # ---------- 能力上报（declared 源；runner_id=桥 route 名） ----------
 
 def declared_models() -> list[dict]:
-    """本桥 backend 的 /models 清单 → 上报条目（source=declared）。"""
+    """本桥 backend 的 CLI 原生清单 → 上报条目（source=declared）。
+
+    按后端分派（2026-12-01 实证修复：非 codex 一律走 claude settings
+    env 还原，kimi/claude 后端 declared 恒空、永不上报）：
+    - codex：async model/list（不动）；
+    - kimi：kimi-code native config.toml 的 [models] 键全量
+      （model_id=config 键原文，含 kimi-code/ 前缀——与 CLI 原生
+      字符串一致是产品化硬要求，桥侧不做裸名归一化）；
+    - claude 及其他：settings.json env 还原（原逻辑保留）。"""
     from . import backend
     try:
         if backend.is_codex():
             items = __import__("asyncio").run(backend.list_models())
+        elif backend.is_kimi():
+            items = _kimi_declared_models()
         else:
             items = _env_declared_models()
     except Exception as e:
@@ -250,6 +267,20 @@ def declared_models() -> list[dict]:
             out.append({"model_id": mid, "available": True,
                         "source": "declared"})
     return out
+
+
+def _kimi_declared_models() -> list[dict]:
+    """kimi 后端：kimi-code native config 的 [models] 键全量。
+
+    文件缺失/解析失败 → 告警并回落空（不崩，跳过本次上报）。"""
+    from . import kimi_sdk_config
+    keys = kimi_sdk_config.kimi_declared_model_keys()
+    if keys is None:
+        _log.warning("kimi declared 清单为空：native config 缺失或解析失败"
+                     "（%s），跳过本次能力上报",
+                     kimi_sdk_config.native_config_file())
+        return []
+    return [{"model": k, "display_name": k} for k in keys]
 
 
 def _env_declared_models() -> list[dict]:
@@ -273,12 +304,41 @@ def _env_declared_models() -> list[dict]:
         if m and m not in seen:
             seen.add(m)
             out.append({"model": m, "display_name": m})
+    if not out and not main_model:
+        # claude 后端经 wrapper（如 zcode）时 settings env 常无
+        # ANTHROPIC_MODEL* 键——清单空会导致 declared 恒空、永不上报，
+        # 必须显式告警而非静默（2026-12-01 实证）
+        _log.warning("能力上报清单为空，请检查 CLI 配置"
+                     "（settings.json env 无 ANTHROPIC_MODEL* 键且"
+                     " CLAUDE_BRIDGE_MAIN_MODEL 未设置）")
     return out
+
+
+def _log_capability_failure(route: str, detail: str) -> None:
+    """上报失败日志限流：前 CAPABILITY_FAILURE_LOG_FIRST 次逐条打，
+    之后每 CAPABILITY_FAILURE_LOG_INTERVAL 秒至多一条（带抑制计数）。
+    账本 401/不可达期间 _loop 每分钟重试，不限流会刷屏。"""
+    global _CAPABILITY_FAILURES, _CAPABILITY_FAILURE_LOGGED_AT
+    with _LOCK:
+        _CAPABILITY_FAILURES += 1
+        n = _CAPABILITY_FAILURES
+        now = time.time()
+        if (n <= CAPABILITY_FAILURE_LOG_FIRST
+                or now - _CAPABILITY_FAILURE_LOGGED_AT
+                >= CAPABILITY_FAILURE_LOG_INTERVAL):
+            suppressed = 0 if n <= CAPABILITY_FAILURE_LOG_FIRST \
+                else n - CAPABILITY_FAILURE_LOG_FIRST
+            _CAPABILITY_FAILURE_LOGGED_AT = now
+        else:
+            return
+    suffix = f"（已抑制 {suppressed} 条同类日志）" if suppressed else ""
+    _log.warning("runner 能力上报失败（route=%s，连续第 %d 次）%s: %s",
+                 route, n, suffix, detail)
 
 
 def report_capabilities(timeout: float = 10.0) -> bool:
     """POST /api/v1/runners/{route}/model-capabilities（declared 源）。"""
-    global _LAST_CAPABILITY_REPORT
+    global _LAST_CAPABILITY_REPORT, _CAPABILITY_FAILURES
     base = ledger_url()
     if not base:
         return False
@@ -295,10 +355,11 @@ def report_capabilities(timeout: float = 10.0) -> bool:
                    body={"backend": backend_name(), "models": models},
                    timeout=timeout)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
-        _log.warning("runner 能力上报失败（route=%s）: %s", route, e)
+        _log_capability_failure(route, str(e))
         return False
     with _LOCK:
         _LAST_CAPABILITY_REPORT = time.time()
+        _CAPABILITY_FAILURES = 0
     _log.warning("runner 能力上报完成（route=%s, %d 个 declared 模型）",
                  route, len(models))
     return True
@@ -337,7 +398,10 @@ def start_background() -> None:
 
 def _reset_for_test() -> None:
     global _SNAPSHOT, _LAST_CAPABILITY_REPORT, _THREAD
+    global _CAPABILITY_FAILURES, _CAPABILITY_FAILURE_LOGGED_AT
     with _LOCK:
         _SNAPSHOT = None
         _LAST_CAPABILITY_REPORT = 0.0
+        _CAPABILITY_FAILURES = 0
+        _CAPABILITY_FAILURE_LOGGED_AT = 0.0
     _THREAD = None

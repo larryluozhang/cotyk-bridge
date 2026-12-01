@@ -27,7 +27,10 @@ param(
   [string]$Endpoint = "",                      # 桥对外地址 (http://<ip>:<port>)
   [string]$InstallToken = "",                  # 一次性安装 token (X-Install-Token 头)
   [string]$Registry = "",                      # 注册表基地址 (http://host:9400)
-  [string]$Realm = ""                          # realm ID
+  [string]$Realm = "",                         # realm ID
+  # ── 账本接线 (pool-ledger 能力上报/模型池缓存) ─────────────────────
+  [string]$LedgerUrl = "",                     # 账本地址 (http://host:9300); 缺省留占位注释
+  [string]$LedgerRoute = ""                    # 桥在账本 bridge_registry 的路由名, 格式 host:backend
 )
 $ErrorActionPreference = "Stop"
 # 目标机"系统代理启用但代理进程未运行"是国内家庭机常见态（X1 7890 实证）：
@@ -292,10 +295,26 @@ $q = [char]34   # 双引号, 避免 here-string 转义歧义
 # 原方案把 set&&set&&python 全串进 cmd /c 引号嵌套，cmd 解析歧义致桥从未
 # 被 vbs 拉起（X1 装机 healthz 超时实证）；cmd 文件形态零引号歧义。
 $cmdFile = Join-Path "$BridgeRoot\bin" "start-bridge.cmd"
+# 账本接线（pool-ledger）：缺 COTYK_LEDGER_URL 时桥静默不启动模型池缓存/
+# 能力上报后台线程（永不上报 declared 模型清单）。安装时传入 -LedgerUrl
+# 则写入服务环境；未提供则留占位注释，补装后编辑本 cmd 取消注释即可。
 $cmdLines = @(
   "@echo off",
   "set BRIDGE_BACKEND=$BridgeBackend",
-  "set CLAUDE_BRIDGE_DIR=$DataDir",
+  "set CLAUDE_BRIDGE_DIR=$DataDir"
+)
+if ($LedgerUrl) {
+  $cmdLines += "set COTYK_LEDGER_URL=$LedgerUrl"
+  if ($LedgerRoute) { $cmdLines += "set COTYK_LEDGER_BRIDGE_ROUTE=$LedgerRoute" }
+  Log "账本接线: COTYK_LEDGER_URL=$LedgerUrl$(if ($LedgerRoute) { " route=$LedgerRoute" })"
+} else {
+  $cmdLines += @(
+    "rem set COTYK_LEDGER_URL=http://ledger-host:9300",
+    "rem set COTYK_LEDGER_BRIDGE_ROUTE=host:backend"
+  )
+  Warn "未提供 -LedgerUrl：账本能力上报未接线（桥可正常运行，但 declared 模型清单不上报）"
+}
+$cmdLines += @(
   "cd /d $verDir",
   "`"$venvPy`" -m uvicorn bridge.main:app --host 0.0.0.0 --port $Port >> `"$LogDir\bridge.log`" 2>&1"
 )

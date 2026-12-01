@@ -435,3 +435,156 @@ def test_model_gate_maps_deny_code(monkeypatch):
     body = json.loads(resp.body)
     assert body["code"] == 40001
     assert "MODEL_DENIED" in body["msg"]
+
+
+# ---------- 2026-12-01：declared_models 按后端分派 / 失败日志限流 ----------
+
+def test_declared_models_kimi_reads_native_config(monkeypatch, tmp_path):
+    """kimi 后端：declared = native config.toml [models] 键全量，
+    键名原样（含 kimi-code/ 前缀，CLI 原生字符串）。"""
+    import bridge.backend as backend_mod
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'default_model = "kimi-code/kimi-for-coding"\n'
+        "\n"
+        "[models]\n"
+        '"kimi-code/kimi-for-coding" = { provider = "kimi-code" }\n'
+        '"kimi-code/k3" = { provider = "kimi-code" }\n'
+        '"kimi-code/k2-thinking" = { provider = "kimi-code" }\n'
+        '"custom/local-llm" = { provider = "local" }\n',
+        encoding="utf-8")
+    monkeypatch.setattr(backend_mod, "is_codex", lambda: False)
+    monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
+    items = model_pool_cache.declared_models()
+    assert [i["model_id"] for i in items] == [
+        "kimi-code/kimi-for-coding", "kimi-code/k3",
+        "kimi-code/k2-thinking", "custom/local-llm"]
+    assert all(i["source"] == "declared" and i["available"] for i in items)
+
+
+def test_declared_models_kimi_missing_config_warns_not_crash(
+        monkeypatch, tmp_path, caplog):
+    """kimi 后端：native config 缺失 → 空清单 + 告警，不崩。"""
+    import logging
+    import bridge.backend as backend_mod
+    monkeypatch.setattr(backend_mod, "is_codex", lambda: False)
+    monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
+    monkeypatch.setenv("KIMI_CODE_CONFIG",
+                       str(tmp_path / "no-such-config.toml"))
+    with caplog.at_level(logging.WARNING, logger="uvicorn"):
+        items = model_pool_cache.declared_models()
+    assert items == []
+    assert any("kimi declared 清单为空" in r.message for r in caplog.records)
+
+
+def test_declared_models_kimi_unparseable_config_warns_not_crash(
+        monkeypatch, tmp_path, caplog):
+    """kimi 后端：native config 解析失败 → 空清单 + 告警，不崩。"""
+    import logging
+    import bridge.backend as backend_mod
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("not [valid toml ===", encoding="utf-8")
+    monkeypatch.setattr(backend_mod, "is_codex", lambda: False)
+    monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
+    with caplog.at_level(logging.WARNING, logger="uvicorn"):
+        items = model_pool_cache.declared_models()
+    assert items == []
+    assert any("kimi declared 清单为空" in r.message for r in caplog.records)
+
+
+def test_declared_models_claude_empty_warns(monkeypatch, tmp_path, caplog):
+    """claude 后端：settings env 无 ANTHROPIC_MODEL* 且未设
+    CLAUDE_BRIDGE_MAIN_MODEL → 空清单 + 显式告警（不静默）。"""
+    import logging
+    import bridge.backend as backend_mod
+    import bridge.config as bridge_config
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"env": {}}), encoding="utf-8")
+    monkeypatch.setattr(bridge_config, "CLAUDE_SETTINGS", settings)
+    monkeypatch.setattr(backend_mod, "is_codex", lambda: False)
+    monkeypatch.setattr(backend_mod, "is_kimi", lambda: False)
+    monkeypatch.delenv("CLAUDE_BRIDGE_MAIN_MODEL", raising=False)
+    with caplog.at_level(logging.WARNING, logger="uvicorn"):
+        items = model_pool_cache.declared_models()
+    assert items == []
+    assert any("能力上报清单为空" in r.message for r in caplog.records)
+
+
+def test_declared_models_claude_env_restored_no_warning(
+        monkeypatch, tmp_path, caplog):
+    """claude 后端：settings env 有 ANTHROPIC_MODEL* → 正常还原、无空清单告警。"""
+    import logging
+    import bridge.backend as backend_mod
+    import bridge.config as bridge_config
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps(
+        {"env": {"ANTHROPIC_MODEL": "claude-sonnet-4-6",
+                 "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-6"}}),
+        encoding="utf-8")
+    monkeypatch.setattr(bridge_config, "CLAUDE_SETTINGS", settings)
+    monkeypatch.setattr(backend_mod, "is_codex", lambda: False)
+    monkeypatch.setattr(backend_mod, "is_kimi", lambda: False)
+    monkeypatch.delenv("CLAUDE_BRIDGE_MAIN_MODEL", raising=False)
+    with caplog.at_level(logging.WARNING, logger="uvicorn"):
+        items = model_pool_cache.declared_models()
+    assert [i["model_id"] for i in items] == [
+        "claude-sonnet-4-6", "claude-opus-4-6"]
+    assert not any("能力上报清单为空" in r.message for r in caplog.records)
+
+
+def test_declared_models_codex_regression(monkeypatch):
+    """codex 后端：走 async list_models（回归，不受分派改动影响）。"""
+    import bridge.backend as backend_mod
+    async def _fake_list_models():
+        return [{"provider": "freellmapi", "model": "auto:codex",
+                 "display_name": "auto:codex", "max_context_size": 1}]
+    monkeypatch.setattr(backend_mod, "is_codex", lambda: True)
+    monkeypatch.setattr(backend_mod, "list_models", _fake_list_models)
+    items = model_pool_cache.declared_models()
+    assert [i["model_id"] for i in items] == ["auto:codex"]
+
+
+def test_capability_failure_log_throttled(monkeypatch, caplog):
+    """上报失败日志限流：前 N 次逐条打，之后每小时至多一条（带抑制计数）。"""
+    import logging
+    f = _Fetcher([urllib.error.URLError("boom")])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    monkeypatch.setattr(model_pool_cache, "declared_models",
+                        lambda: [{"model_id": "m-a", "available": True,
+                                  "source": "declared"}])
+    monkeypatch.setattr(model_pool_cache.ledger_token,
+                        "get_ledger_token_manager",
+                        lambda: type("M", (), {"route": "deck-kimi", "ledger_headers": lambda self: {}})())
+    # 受控时钟：前 N 次逐条打，窗口内后续失败被抑制
+    clock = [1_000.0]
+    monkeypatch.setattr(model_pool_cache.time, "time", lambda: clock[0])
+    with caplog.at_level(logging.WARNING, logger="uvicorn"):
+        for _ in range(model_pool_cache.CAPABILITY_FAILURE_LOG_FIRST + 3):
+            assert report_capabilities() is False
+    failures = [r for r in caplog.records if "能力上报失败" in r.message]
+    assert len(failures) == model_pool_cache.CAPABILITY_FAILURE_LOG_FIRST
+    # 时钟推进超过限流窗口 → 再打一条，并带抑制计数
+    clock[0] += model_pool_cache.CAPABILITY_FAILURE_LOG_INTERVAL + 1
+    with caplog.at_level(logging.WARNING, logger="uvicorn"):
+        assert report_capabilities() is False
+    failures = [r for r in caplog.records if "能力上报失败" in r.message]
+    assert len(failures) == model_pool_cache.CAPABILITY_FAILURE_LOG_FIRST + 1
+    assert "已抑制" in failures[-1].message
+
+
+def test_capability_failure_count_resets_on_success(monkeypatch):
+    """上报成功后连续失败计数归零（恢复后再次失败重新逐条打）。"""
+    f = _Fetcher([urllib.error.URLError("boom"), {"ok": True}])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    monkeypatch.setattr(model_pool_cache, "declared_models",
+                        lambda: [{"model_id": "m-a", "available": True,
+                                  "source": "declared"}])
+    monkeypatch.setattr(model_pool_cache.ledger_token,
+                        "get_ledger_token_manager",
+                        lambda: type("M", (), {"route": "deck-kimi", "ledger_headers": lambda self: {}})())
+    assert report_capabilities() is False
+    assert model_pool_cache._CAPABILITY_FAILURES == 1
+    assert report_capabilities() is True
+    assert model_pool_cache._CAPABILITY_FAILURES == 0
