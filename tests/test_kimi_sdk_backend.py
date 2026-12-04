@@ -530,3 +530,54 @@ def test_read_sdk_context_strips_session_prefix(monkeypatch, tmp_path):
     recs = ksb.read_sdk_context("session_bare-uuid")
     assert recs is not None
     assert [r["role"] for r in recs] == ["user", "assistant"]
+
+# ---------- 模型名正典化（2026-12-04 LLMNotSet 复发根治） ----------
+
+DECLARED = ["auto:kimi", "kimi-code/kimi-for-coding",
+            "zcode/glm-5.3-flash", "amd/deepseek-v4-flash"]
+
+def test_canonical_model_key_prefers_exact_match():
+    """第三方 provider 别名（auto:kimi）绝不能被补成 kimi-code/ 前缀——
+    旧逻辑如此改写致 config.models 查无此键 → 空 LLMModel → LLMNotSet。"""
+    import bridge.kimi_sdk_config as ksc
+    assert ksc.canonical_model_key("auto:kimi", DECLARED) == "auto:kimi"
+    assert ksc.canonical_model_key("zcode/glm-5.3-flash", DECLARED) == \
+        "zcode/glm-5.3-flash"
+    assert ksc.canonical_model_key("amd/deepseek-v4-flash", DECLARED) == \
+        "amd/deepseek-v4-flash"
+
+def test_canonical_model_key_bare_official_adds_prefix():
+    """裸官方名（kimi-for-coding）仍补 kimi-code/ 前缀（X1 初修语义保留）。"""
+    import bridge.kimi_sdk_config as ksc
+    assert ksc.canonical_model_key("kimi-for-coding", DECLARED) == \
+        "kimi-code/kimi-for-coding"
+
+def test_canonical_model_key_unknown_passthrough():
+    """声明键与官方补前缀都查不到时原样透传（交由 SDK 报明确错误）。"""
+    import bridge.kimi_sdk_config as ksc
+    assert ksc.canonical_model_key("ghost-model", DECLARED) == "ghost-model"
+    assert ksc.canonical_model_key("acme/ghost-model", DECLARED) == \
+        "acme/ghost-model"
+
+def test_canonical_model_key_empty_and_fallback(monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(tmp_path / "absent.toml"))
+    assert ksc.canonical_model_key("", DECLARED) == ""
+    assert ksc.canonical_model_key("   ", DECLARED) == ""
+    # declared 不可得 → 保留旧行为（裸名补前缀）防官方裸名回归
+    assert ksc.canonical_model_key("kimi-for-coding", []) == \
+        "kimi-code/kimi-for-coding"
+    assert ksc.canonical_model_key("auto:kimi", None) == "kimi-code/auto:kimi"
+    assert ksc.canonical_model_key("acme/model", None) == "acme/model"
+
+def test_canonical_model_key_reads_native_config(monkeypatch, tmp_path):
+    """declared 缺省时现取 native config.toml 的 [models] 键。"""
+    import bridge.kimi_sdk_config as ksc
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'default_model = "auto:kimi"\n'
+        '[models."auto:kimi"]\nprovider = "unwalled"\nmodel = "auto:kimi"\n',
+        encoding="utf-8")
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
+    assert ksc.kimi_declared_model_keys() == ["auto:kimi"]
+    assert ksc.canonical_model_key("auto:kimi") == "auto:kimi"

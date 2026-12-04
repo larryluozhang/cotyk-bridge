@@ -324,12 +324,15 @@ class _SdkHandle:
                 pass
             yolo = permission_mode in ("auto", "yolo")
             m = (model or "").strip() or None
-            # 模型名正典化（2026-12-01 X1 LLMNotSet 根治）：池/客户端发的是
-            # 裸 model_id（kimi-for-coding），SDK 按 config.models 精确键查找
-            # （kimi-code/kimi-for-coding），裸名查不到 → 空 LLMModel →
-            # LLMNotSet turn 零产出。裸名（无 /）补 kimi-code/ 前缀。
-            if m and "/" not in m:
-                m = "kimi-code/" + m
+            # 模型名正典化（2026-12-01 X1 LLMNotSet 初修 + 2026-12-04 复发根治）：
+            # 池/客户端发的是裸 model_id（kimi-for-coding），SDK 按 config.models
+            # 精确键查找（kimi-code/kimi-for-coding），裸名查不到 → 空 LLMModel →
+            # LLMNotSet turn 零产出。初修一律补 kimi-code/ 前缀，但把第三方别名
+            # auto:kimi 误写成 kimi-code/auto:kimi 同样查不到（2026-12-04 复发）。
+            # 现改为精确命中优先、补前缀兜底（kimi_sdk_config.canonical_model_key）。
+            if m:
+                from . import kimi_sdk_config as _ksc
+                m = _ksc.canonical_model_key(m) or None
             resumed = await _sdk.Session.resume(
                 _KaosPath(cwd), session_id=session_id, model=m, yolo=yolo)
             if resumed is None:

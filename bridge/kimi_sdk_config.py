@@ -92,6 +92,27 @@ def native_config_file() -> Path:
     return Path.home() / ".kimi-code" / "config.toml"
 
 
+def canonical_model_key(model: str, declared: list[str] | None = None) -> str:
+    """客户端 model_id → config.models 实际键（精确命中优先，补前缀兜底）。
+
+    背景（2026-12-04 LLMNotSet 复发根治）：旧逻辑对「无 / 的名字」一律补
+    kimi-code/ 前缀，把第三方 provider 别名 auto:kimi 改写成
+    kimi-code/auto:kimi——config.models 无此键 → 空 LLMModel → LLMNotSet。
+    正确顺序是先在声明键里精确查找，查不到再试官方命名空间补前缀。
+    declared 为 None 时现取 native 配置；仍不可得则保留旧行为（裸名补
+    kimi-code/），避免官方裸名（kimi-for-coding）回归。"""
+    m = (model or "").strip()
+    if not m:
+        return m
+    keys = declared if declared is not None else kimi_declared_model_keys()
+    if not keys:
+        return "kimi-code/" + m if "/" not in m else m
+    if m in keys:
+        return m
+    if "/" not in m and ("kimi-code/" + m) in keys:
+        return "kimi-code/" + m
+    return m
+
 def kimi_declared_model_keys() -> list[str] | None:
     """native config.toml 的 [models] 键全量（CLI 原生 model_id，含
     provider 前缀如 kimi-code/kimi-for-coding——上报账本的能力清单

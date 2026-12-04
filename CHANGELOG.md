@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.6.1] - 2026-12-04
+
+### Fixed
+- kimi SDK 路径 LLMNotSet 复发根治（第三方 provider 别名被误改写）：
+  `_SdkHandle.ensure` 的模型名正典化旧口径为「名字无 `/` 一律补
+  `kimi-code/` 前缀」（1.6.0 前 X1 初修）。第三方 provider 别名如
+  `auto:kimi` 含冒号不含斜杠，被改写成 `kimi-code/auto:kimi`——
+  `config.models` 无此键 → `create_llm` 回落空 `LLMModel` → 返回 None →
+  `KimiSoul._turn` 首行 `raise LLMNotSet()`，桥侧报
+  「kimi turn 失败: LLM not set」。用户侧表现为「明明配好了 LLM 却提示
+  没设置」，且首轮（空 model 走 default 命中）正常、后续每轮带显式
+  model 必失败。
+  新增 `kimi_sdk_config.canonical_model_key`：**先在 native config 声明键
+  里精确命中，命中不到才试官方命名空间补前缀**；两者都无则原样透传，
+  交由 SDK 报明确错误。`kimi-for-coding` → `kimi-code/kimi-for-coding`
+  初修语义保留。
+
+### Validation（2026-12-04 本机实测）
+- 直调桥 `_SdkHandle.ensure` 复现：`auto:kimi` 修复前 llm=None（LLMNotSet），
+  修复后 llm=OK(model_name=auto:kimi)；`kimi-code/auto:kimi` 修复后不再被
+  构造（原名已精确命中）。
+- 端到端 `Session.prompt`：`auto:kimi` 修复后正常发出请求（返回网关 429
+  限流，属网关 key 容量问题，非本 bug）。
+- `python -m pytest tests/test_kimi_sdk_backend.py` → 23 passed（新增 5 条
+  canonical_model_key 回归用例）。
+
 ## [1.6.0] - 2026-12-01
 
 ### Fixed
