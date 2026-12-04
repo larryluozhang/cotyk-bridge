@@ -82,6 +82,21 @@ class TailRecognitionTest(unittest.TestCase, _RolloutDirMixin):
             "HTTP/1.1 503 SERVICE UNAVAILABLE")])
         self.assertTrue(gg.check_rollout_tail("s4")["cooldown"])
 
+    def test_real_gateway_429_text_detected(self):
+        # 2026-12-04 实证原文：单路由 429 + 冷却提示 + 无可用 key + 上游下架。
+        # 缺这些特征时守卫永不触发（cooldown_deaths 恒 0），turn 卡死无人接管。
+        for sid, msg in (
+            ("g1", "Custom (OpenAI-compatible) API error 429: Too many requests for "
+                   "qiniu/conatus-free; Soonest cooldown reset ~72s"),
+            ("g2", "No candidate model has a configured, usable provider key. "
+                   "All models exhausted: 1 route checked (1 rate-limited or on cooldown)."),
+            ("g3", "Every routed provider reports the model as not found or "
+                   "removed upstream (1 attempt(s))"),
+        ):
+            with self.subTest(msg=msg[:40]):
+                self.make_rollout(sid, [_task_complete_line(msg)])
+                self.assertTrue(gg.check_rollout_tail(sid)["cooldown"])
+
     def test_normal_delivery_not_cooldown(self):
         # 正常交付：task_complete 无 error → 不触发
         self.make_rollout("s5", [_task_complete_line(None)])

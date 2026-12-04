@@ -61,7 +61,13 @@ _TURN_APPROVAL_POLICY = {"manual": "on-request", "auto": "never"}
 # FIX-10 看门狗：turn/start 返回 200 后 app-server 可能静默丢 turn（高并发时
 # CPU 空闲、无事件、无报错，人工补发才唤醒——2026-11-17/18 多起空挂事故）。
 # 启动后 N 秒内该 turn 一个事件都没流过即判定丢失：回收 busy 并自动重发一次。
-TURN_WATCHDOG_S = 45
+# 2026-12-05：45s → 120s。网关 429 冷却期 codex 会做重试退避，期间无 turn 事件
+# 但 turn 仍活着，45s 会误判丢失并重发（两次都撞冷却 → 账本 empty_delivery）。
+# 配合 config.toml 重试降到 3 次（~7s 快速失败），120s 足够覆盖且不拖慢真卡死。
+TURN_WATCHDOG_S = 120
+# rollout 档 mtime 活性窗口：即使没有 turn 事件，rollout 近期仍在写 = turn 活着
+# （重试/工具调用期间只有 rollout 写入，无 turn/* 通知）。
+TURN_ROLLOUT_ACTIVE_S = 90
 
 
 def _find_rollout_path(thread_id: str) -> Path | None:
@@ -81,6 +87,22 @@ def _find_rollout_path(thread_id: str) -> Path | None:
         return hits[0] if hits else None
     except Exception:
         return None
+
+
+def _rollout_recently_written(thread_id: str, window_s: float) -> bool:
+    """rollout 档在最近 window_s 内是否仍在写（turn 活性旁证）。
+
+    网关 429 重试退避期间 app-server 不产生 turn/* 通知，但会持续往 rollout
+    写重试记录——据此区分"正在重试"与"turn 被静默丢弃"。读不到档一律 False
+    （保持原严格语义，绝不因旁证缺失而放行真卡死）。
+    """
+    path = _find_rollout_path(thread_id)
+    if path is None:
+        return False
+    try:
+        return (time.time() - path.stat().st_mtime) <= window_s
+    except OSError:
+        return False
 
 
 def _notify_activity(thread_id: str, turn_hint: str = "running") -> None:
@@ -221,6 +243,15 @@ class CodexSession:
                 return  # turn 已正常结束/被新 turn 取代
             if self._turn_events > events0:
                 self._drop_retries = 0  # turn 活着，复位重发预算
+                return
+            # 2026-12-05：rollout 仍在写 = turn 活着（网关重试退避期只有 rollout
+            # 写入，没有 turn/* 通知）。不加这层会把"正在重试"误判为"静默丢失"。
+            if _rollout_recently_written(self.thread_id, TURN_ROLLOUT_ACTIVE_S):
+                log.info("turn watchdog: %s 无 turn 事件但 rollout 近 %ds 仍在写，"
+                         "判定仍活跃（多为网关重试退避），延长观察",
+                         self.thread_id, TURN_ROLLOUT_ACTIVE_S)
+                asyncio.create_task(self._watch_turn(
+                    epoch, self._turn_events, content, model, permission_mode))
                 return
             log.warning("turn watchdog: %s 的 turn %s 启动 %ds 无事件，"
                         "判定静默丢失，自动重发", self.thread_id,

@@ -45,6 +45,15 @@ _COOLDOWN_MARKERS = (
     "503",
     "all models exhausted",
     "rate-limited or on cooldown",
+    # 2026-12-04 实证补全：网关实际报错文本（429 单路由冷却 / 无可用 key /
+    # 模型上游下架）。缺这些时 turn 卡在 inProgress 不产出，守卫永远等不到
+    # "task_complete + error" 尾行 → cooldown_deaths 恒 0（实证）。
+    "too many requests",
+    "rate_limited",
+    "rate limited",
+    "soonest cooldown reset",
+    "no candidate model has a configured",
+    "not found or removed upstream",
 )
 
 # 连续死亡计数（session 级；成功 turn 复位）
