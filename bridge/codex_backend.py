@@ -33,10 +33,17 @@ WORKTREE_CWD_MARK = ".claude-bridge/worktrees/"
 
 
 def _offpeak_model() -> str:
-    """东八区免费额度窗口返回 zcode 模型名，否则空串（用默认）。
+    """东八区免费额度窗口返回 auto:codex，否则空串（用默认）。
 
     窗口：每日 23:00-09:00 + 周末加长（周五 23:00 至周一 09:00，
     2026-11-13 起 GLM 周末额度促销）。显式 model 永远优先。
+
+    窗口内走网关 auto:codex 路由组（zcode shim → conatus-free → glm…）：
+    首选仍是 zcode 免费额度，grant 异常时由网关自动回退，不直指单路由。
+    2026-12-05 起作废两处直指：zcode-glm-5.3-flash 不在 grant 内（shim
+    "active grant covers: GLM-5.4" 拒答且 error=null 假成功）；降级目标
+    kimi-for-coding 是周额度，耗尽后 429 整周不恢复。
+    ~/.cotyk-bridge/glm_grant_broken 开关随之失效。
     """
     from datetime import datetime
     from zoneinfo import ZoneInfo
@@ -45,13 +52,7 @@ def _offpeak_model() -> str:
     weekend = (wd == 4 and h >= 23) or wd in (5, 6) or (wd == 0 and h < 9)
     nightly = h >= 23 or h < 9
     if weekend or nightly:
-        # GLM grant 健康开关：probe 文件存在 = zcode 上游 grant 为空
-        # （与 146 桥 e93746f 同案：grant 空时工人开局即 shim error 白派单）。
-        # 降级 kimi-for-coding（同池实测可用），grant 恢复后删文件即回 GLM。
-        from pathlib import Path
-        if Path.home().joinpath(".cotyk-bridge/glm_grant_broken").exists():
-            return "kimi-for-coding"
-        return "zcode-glm-5.3-flash"
+        return "auto:codex"
     return ""
 
 # turn/start 的 approvalPolicy 枚举（实测 codex 0.167.0）无 on-failure：

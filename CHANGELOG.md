@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.6.3] - 2026-12-05
+
+### Changed
+- codex 桥夜间/周末窗口（东八区 23:00–09:00 + 周末）默认模型改走网关
+  `auto:codex` 路由组，不再直指单路由。实证：`zcode-glm-5.3-flash` 不在
+  grant 内（shim 报 "active grant covers: GLM-5.4"，且以 error=null 假成功，
+  工人零交付烧 attempts）；`glm_grant_broken` 开关的降级目标
+  `kimi-for-coding` 为周额度，耗尽后 429 整周不恢复（146 全部 codex 工人
+  503 停摆）。路由组首选仍是 zcode 免费额度，异常时由网关自动回退。
+
 ## [1.6.2] - 2026-12-05
 
 ### Fixed
