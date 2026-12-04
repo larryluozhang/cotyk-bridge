@@ -936,17 +936,44 @@ async def send_prompt(session_id: str, body: dict):
         # 而 origin 仍空、SDK 注册表永远不在册——第二条 prompt 到达此处
         # 被旧口径误判 native 漏判，assert 炸断续聊（本次任务实证）。
         # last_permission_mode 非空即"桥已代理过"的铁证，豁免断言。
+        # 旧档续聊（2026-12-05）：断言收窄到有 native 证据（原生持有或
+        # ~/.kimi-code 有档案目录）的会话——ACP 时代的桥自建旧会话被
+        # origin 兜底判 native 却两处皆无档案，旧口径把它一并断言 500
+        # （mac 9102 实证），而它恰恰只能走 SDK 续聊。
         m = session_meta.get(session_id)
         if session_meta.exists(session_id):
+            from . import kimi_native_lock as _knl
+            from . import wire_canonical as _wc
             assert not (
                 _origin_of(m, session_id) == "native"
                 and session_id not in getattr(_registry(), "sessions", {})
                 and not m.get("last_permission_mode")
+                and (_knl.native_holder(session_id) is not None
+                     or _wc.find_session_dir(session_id) is not None)
             ), \
                 f"auto-name must not run for native session {session_id}"
+        # 旧档续聊（2026-12-05）：ACP 时代旧会话首次续聊——迁出旧档并
+        # 把转录前置进首条 prompt（原生/SDK 两处皆无此会话的上下文）。
+        from . import kimi_sdk_backend as _ksb
+        try:
+            _carry = await asyncio.to_thread(_ksb.adopt_legacy, session_id)
+        except OSError as e:
+            return JSONResponse(
+                status_code=500,
+                content=envelope({"status": "error"}, code=50001,
+                                 msg=f"旧会话档迁移失败：{e}"))
+        # 自动命名取用户原文（carry 前置会污染标题，同 2026-11-29 前科）
+        _first_txt = next((b.get("text", "") for b in content
+                           if b.get("type") == "text" and b.get("text")), "")
+        if _carry:
+            for _i, _b in enumerate(content):
+                if _b.get("type") == "text":
+                    content[_i] = {**_b, "text": _carry + _b.get("text", "")}
+                    break
+            else:
+                content.insert(0, {"type": "text", "text": _carry})
         if not m.get("title") and not m.get("title_pinned"):
-            first_txt = next((b.get("text", "") for b in content
-                              if b.get("type") == "text" and b.get("text")), "")
+            first_txt = _first_txt
             if first_txt:
                 session_meta.update(session_id, title=first_txt.split("\n")[0][:30])
     sess = _registry().get(session_id)

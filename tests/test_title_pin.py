@@ -61,7 +61,8 @@ except Exception:
     sys.modules["fastapi"] = fastapi
     sys.modules["fastapi.responses"] = responses
 
-from bridge import api_sessions, backend, kimi_native_listing, session_meta  # noqa: E402
+from bridge import (api_sessions, backend, kimi_native_listing,  # noqa: E402
+                   kimi_sdk_backend as ksb, session_meta, wire_canonical)
 
 
 class FakeSession:
@@ -101,12 +102,19 @@ class TitlePinBase(unittest.TestCase):
         self._old_backend = backend.BACKEND
         self._old_registry = api_sessions._registry
         self._old_scan_root = kimi_native_listing._root
+        self._old_wc_root = wire_canonical.SESSIONS_ROOT
+        self._old_msg_dir = ksb._MSG_DIR
         session_meta.SESSIONS_META_DIR = tmp / "bridge-meta"
         session_meta.SESSIONS_META_DIR.mkdir()
         backend.BACKEND = "kimi"
         self.kimi_sessions = tmp / "kimi-sessions"
         self.kimi_sessions.mkdir()
         kimi_native_listing._root = lambda: self.kimi_sessions
+        # 档案目录两处真源同桩（旧档续聊断言/路由经 wire_canonical 查目录，
+        # 只桩 listing 根会让用例泄漏查真实 ~/.kimi-code）
+        wire_canonical.SESSIONS_ROOT = self.kimi_sessions
+        ksb._MSG_DIR = tmp / "messages"
+        ksb._MSG_DIR.mkdir()
         kimi_native_listing.invalidate()
         self.fake = FakeRegistry()
         api_sessions._registry = lambda: self.fake
@@ -116,6 +124,8 @@ class TitlePinBase(unittest.TestCase):
         backend.BACKEND = self._old_backend
         api_sessions._registry = self._old_registry
         kimi_native_listing._root = self._old_scan_root
+        wire_canonical.SESSIONS_ROOT = self._old_wc_root
+        ksb._MSG_DIR = self._old_msg_dir
         kimi_native_listing.invalidate()
         self._tmp.cleanup()
 
@@ -281,3 +291,67 @@ class TestAutoNameGuard(TitlePinBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLegacyCarry(TitlePinBase):
+    """旧档续聊（2026-12-05）：ACP 时代桥自建旧会话（桥 messages 有档、
+    ~/.kimi-code 两处皆无）——origin 兜底判 native，旧口径 auto-name 断言
+    500；应走 SDK 续聊并把旧转录前置进首条 prompt。"""
+
+    def _make_legacy(self, sid, n=3):
+        path = ksb._MSG_DIR / f"{sid}.jsonl"
+        with open(path, "w", encoding="utf-8") as f:
+            for i in range(n):
+                f.write(json.dumps({"role": "user" if i % 2 == 0 else "assistant",
+                                    "content": f"旧消息{i}",
+                                    "created_at": f"2026-11-20T10:0{i}:00Z"}) + "\n")
+
+    def test_adopt_migrates_and_returns_carry(self):
+        sid = "3072a197-01e3-488a-a807-5cc83a7ceda0"
+        self._make_legacy(sid)
+        carry = ksb.adopt_legacy(sid)
+        self.assertIn("旧消息0", carry)
+        self.assertIn("旧消息2", carry)
+        self.assertFalse((ksb._MSG_DIR / f"{sid}.jsonl").exists())
+        self.assertTrue((ksb._MSG_DIR / f"{sid}.legacy.jsonl").is_file())
+        # 只携带一次：已迁出后再调不动文件、回空
+        self.assertEqual(ksb.adopt_legacy(sid), "")
+        self.assertEqual([r["content"][0]["text"]
+                          for r in ksb.legacy_records(sid)],
+                         ["旧消息0", "旧消息1", "旧消息2"])
+
+    def test_adopt_noop_without_archive(self):
+        self.assertEqual(ksb.adopt_legacy("no-such-session"), "")
+        self.assertEqual(ksb.legacy_records("no-such-session"), [])
+
+    def test_send_carries_transcript_and_names(self):
+        sid = "fc8d07b7-ffb8-4dac-8b96-41575e5e8122"
+        self._make_legacy(sid)
+        session_meta.update(sid, origin="")
+        # 路由漏不到代理（两处皆无档案）→ 原生路径不接
+        self.assertIsNone(asyncio.run(api_sessions._route_native_prompt(
+            sid, [{"type": "text", "text": "hi"}], {})))
+        r = self.send(sid, {"content": [{"type": "text", "text": "继续上次的工作"}]})
+        self.assertEqual(r["data"]["status"], "running")  # 不再 AssertionError
+        sent = self.fake.sessions[sid].sent[0]["content"][0]["text"]
+        self.assertIn("<历史记录>", sent)
+        self.assertIn("[user]\n旧消息0", sent)
+        self.assertTrue(sent.endswith("以下是我的新消息：\n继续上次的工作"))
+        self.assertEqual(session_meta.get(sid)["title"], "继续上次的工作")
+        # 续聊后：SDK context 与旧档合并可读；首条 carry 只剥包裹、
+        # 用户原文保留
+        sess = self.fake.sessions[sid]
+        _old_ctx = ksb.read_sdk_context
+        ksb.read_sdk_context = lambda _sid: [
+            {"id": "sdk0", "role": "user", "content": [{"type": "text",
+              "text": ksb.LEGACY_CARRY_HEAD + "x" + ksb.LEGACY_CARRY_TAIL
+                     + "继续上次的工作"}]},
+            {"id": "sdk2", "role": "assistant",
+             "content": [{"type": "text", "text": "收到"}]}]
+        self.addCleanup(setattr, ksb, "read_sdk_context", _old_ctx)
+        real = ksb.KimiSdkSession(sid)
+        items, total = asyncio.run(real.read_messages(page_size=100))
+        self.assertEqual(total, 5)  # 旧档 3 + 用户原文 1 + 回复 1
+        texts = [i["content"][0]["text"] for i in items]
+        self.assertEqual(texts[:2], ["收到", "继续上次的工作"])
+        self.assertNotIn("【会话历史迁入】", "".join(texts))

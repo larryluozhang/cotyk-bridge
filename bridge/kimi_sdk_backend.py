@@ -259,6 +259,81 @@ def _write_messages_jsonl(session_id: str, records: list[dict]) -> int:
     return len(records)
 
 
+# ---------- 旧档续聊（ACP 时代桥消息档，2026-12-05） ----------
+# 背景（mac 9102 实证）：kimi 切 SDK 适配前桥自建的会话（ACP 子进程
+# 时代）转录只在桥 messages/<sid>.jsonl，~/.kimi-code 无档案、原生服务
+# 也不认。列表兜底标成 native → 发消息 500（auto-name 断言）；断言被
+# 绕过则 SDK Session.create 同 id 建零历史空壳，且 read_messages 的档
+# 重建会覆盖旧档——"能列不能聊、聊了丢历史"。处置：旧档迁出为
+# .legacy.jsonl（防覆盖）+ 历史并入读取 + 首条 prompt 携带转录续上下文。
+LEGACY_TRANSCRIPT_BUDGET = 60000
+LEGACY_CARRY_HEAD = (
+    "【会话历史迁入】本会话此前运行在旧版引擎上，原上下文无法原样恢复。"
+    "下面是本会话已经发生过的完整对话记录，请把它当作你亲自参与的"
+    "既有对话，在此基础上接着工作（不要复述、总结或评价它）：\n\n"
+    "<历史记录>\n")
+LEGACY_CARRY_TAIL = "\n</历史记录>\n\n以下是我的新消息：\n"
+
+
+def _legacy_path(session_id: str) -> Path:
+    return _MSG_DIR / f"{session_id}.legacy.jsonl"
+
+
+def _parse_legacy_file(path: Path) -> list[dict]:
+    """桥 messages 档（{role, content, created_at}）→ bridge 记录，旧→新，
+    id=legacy-<行号>（与 wire 记录的行号 id 不撞）。坏行/非消息行跳过。"""
+    records: list[dict] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for lineno, line in enumerate(f, 1):
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (not isinstance(d, dict)
+                        or d.get("role") not in ("user", "assistant")):
+                    continue
+                text = _text_of(d.get("content"))
+                if not text:
+                    continue
+                records.append({"id": f"legacy-{lineno}", "role": d["role"],
+                                "content": [{"type": "text", "text": text}],
+                                "created_at": d.get("created_at") or ""})
+    except OSError:
+        return []
+    return records
+
+
+def legacy_records(session_id: str) -> list[dict]:
+    """会话的旧版桥消息档记录（旧→新）：已迁出的 .legacy.jsonl 优先；
+    其次尚未迁出的 <sid>.jsonl——仅当会话还没有 wire 档时才看（有 wire
+    时该文件是 read_messages 的重建缓存，不是旧档）。皆无回 []。"""
+    recs = _parse_legacy_file(_legacy_path(session_id))
+    if recs or find_sdk_wire(session_id) is not None:
+        return recs
+    return _parse_legacy_file(_MSG_DIR / f"{session_id}.jsonl")
+
+
+def adopt_legacy(session_id: str) -> str:
+    """旧档会话首次续聊：把 messages/<sid>.jsonl 迁出为 .legacy.jsonl
+    （SDK 落档后 read_messages 重建会覆盖它），返回要前置进首条 prompt
+    的转录前言；非旧档会话（已有 wire / 无旧档）回 "" 且不动任何文件。
+    只在首条 prompt 携带一次——转录随该条消息落进 wire，后续 resume 自带。"""
+    if find_sdk_wire(session_id) is not None:
+        return ""
+    plain = _MSG_DIR / f"{session_id}.jsonl"
+    recs = _parse_legacy_file(plain)
+    if not recs:
+        return ""
+    plain.replace(_legacy_path(session_id))
+    transcript = "\n\n".join(
+        f"[{r['role']}]\n{r['content'][0]['text']}" for r in recs)
+    if len(transcript) > LEGACY_TRANSCRIPT_BUDGET:
+        transcript = ("（更早的记录已省略）\n…"
+                      + transcript[-LEGACY_TRANSCRIPT_BUDGET:])
+    return LEGACY_CARRY_HEAD + transcript + LEGACY_CARRY_TAIL
+
+
 class _SdkHandle:
     """SDK 会话句柄：lazy 创建/恢复 + spawn 配置记账。
 
@@ -418,12 +493,26 @@ class KimiSdkSession:
         """SDK wire 直读分页（真源在 ~/.kimi-code，无需经桥 messages 档）。
         顺带幂等重建桥 messages 档：桥重启后 WS transcript.reset 快照读档，
         保持历史可见（档内容与 wire 一致，覆盖写不重复）。"""
+        # 旧档续聊（2026-12-05）：ACP 时代的桥消息档并入——旧档在前、
+        # 新档在后。尚无 wire 的旧会话此前恒空。
+        legacy = legacy_records(self.session_id)
         path = find_sdk_wire(self.session_id)
         if path is None:
-            return [], 0
+            # 无 wire（in-process SDK 只落 context.jsonl）：旧档 + context。
+            # 非空旧档曾在此直接返回、挡住调用方的 context.jsonl 兜底，
+            # 续聊后的新轮次从读径消失（mac 9102 实证）。
+            records = legacy + self._context_records()
+            items = records[::-1]
+            if before_id:
+                for i, m in enumerate(items):
+                    if m.get("id") == before_id:
+                        items = items[i + 1:]
+                        break
+            return items[:page_size], len(records)
         records = _wire_to_records(path)
         if not records:
-            return [], 0
+            return legacy[::-1][:page_size], len(legacy)
+        records = legacy + records
         try:
             _write_messages_jsonl(self.session_id, records)
         except OSError:
@@ -435,6 +524,22 @@ class KimiSdkSession:
                     items = items[i + 1:]
                     break
         return items[:page_size], len(records)
+
+    def _context_records(self) -> list[dict]:
+        """SDK context.jsonl 记录（旧→新）。首条 prompt 携带的旧档转录
+        （adopt_legacy 前置文本——旧档本身已并入，留着即整段重复）只剥
+        包裹、保留用户当时真正发的原文。"""
+        recs = list(read_sdk_context(self.session_id) or [])
+        if (legacy_records(self.session_id) and recs
+                and recs[0]["role"] == "user"
+                and recs[0]["content"][0].get("text", "").startswith(
+                    LEGACY_CARRY_HEAD)):
+            txt = recs[0]["content"][0]["text"]
+            user_txt = txt.split(LEGACY_CARRY_TAIL, 1)[-1] if LEGACY_CARRY_TAIL in txt else ""
+            first = dict(recs[0])
+            first["content"] = [dict(recs[0]["content"][0], text=user_txt)]
+            recs[0] = first
+        return recs
 
     # ---------- 生命周期 ----------
     async def ensure_proc(self, model: str = "", permission_mode: str = "auto",
