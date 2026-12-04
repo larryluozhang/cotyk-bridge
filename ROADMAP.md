@@ -61,5 +61,6 @@
 - [x] 附带战果：Mac 审批卡死根因修复（settings env 加 ANTHROPIC_SMALL_FAST_MODEL=
       gemini-3.5-flash-lite，CLI 自读 settings 全进程生效，端到端 2/2）
 - [ ] E2 待 acpx 验证后评估
+- [ ] 待办小件见 `BACKLOG.md`（B1 /version 版本号脱节、B2 auto:kimi 网关 429）
 - [x] E3 立项 + 实施（2026-11-11）：`deck:/home/deck/.openclaw/workspace-yunxia-technician/scripts/handoff.py`，
       实测 create 生成含 git diff_stat 的交接件落盘 `~/.openclaw/handoffs/`
