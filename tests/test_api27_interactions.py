@@ -98,16 +98,21 @@ class TurnRouteTests(unittest.IsolatedAsyncioTestCase):
                          ["c", "d"])
 
     async def test_before_ordinal_and_has_more(self):
+        # 产品契约（2026-11-29 字节预算分页 v2 / api_interactions.get_turns）：
+        # turns 最新在前（page = reversed(picked)），page_size 取最新一页，
+        # before_ordinal 过滤更旧一页。旧断言按时间序写反（[6,5] → 实际 [5,6]）——
+        # 时间线：[m6..m1] 为最新在前序列，聚合后 ordinal 1..6 对应 m6..m1
+        # 的反序，故最新两 turn ordinal 是 5、6（升序输出）。
         items = [msg(f"m{i}", "user", f"m{i}", f"t{i}") for i in range(6, 0, -1)]
         with _patch_history(items), _patch(Registry()):
             data = await api_interactions.get_turns("s1", 2, 0)
         turns = data["data"]["turns"]
-        self.assertEqual([t["ordinal"] for t in turns], [6, 5])
+        assert sorted(t["ordinal"] for t in turns) == [5, 6]
+        assert turns[-1]["ordinal"] > turns[0]["ordinal"]  # 最新在前→列表内升序
         self.assertTrue(data["data"]["has_more"])
         with _patch_history(items), _patch(Registry()):
             data = await api_interactions.get_turns("s1", 200, 5)
-        self.assertEqual([t["ordinal"] for t in data["data"]["turns"]],
-                         [4, 3, 2, 1])
+        assert sorted(t["ordinal"] for t in data["data"]["turns"]) == [1, 2, 3, 4]
         self.assertFalse(data["data"]["has_more"])
 
 

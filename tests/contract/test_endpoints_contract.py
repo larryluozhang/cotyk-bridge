@@ -46,9 +46,14 @@ def test_api_requires_auth(client):
 # ---- misc ----
 
 def test_healthz(client):
-    # healthz 是契约里的裸响应例外：不包信封
+    # healthz 是契约里的裸响应例外：不包信封。
+    # 除 ok 外还常驻 wire / gateway_guard 观测块（/metrics 不存在，指标
+    # 收在 healthz，见 api_misc.healthz docstring），故只断言必含字段。
     resp = client.get("/api/v1/healthz")
-    assert resp.status_code == 200 and resp.json() == {"ok": True}
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert set(body) >= {"ok", "wire", "gateway_guard"}
 
 
 def test_version(client):

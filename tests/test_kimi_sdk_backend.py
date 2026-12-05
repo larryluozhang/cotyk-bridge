@@ -436,16 +436,18 @@ async def test_read_messages_rebuilds_bridge_file(monkeypatch, tmp_path,
 def test_registry_dispatch_env(monkeypatch):
     """灰度分发：BRIDGE_BACKEND/KIMI_CLI_ADAPTER 驱动 backend.registry()。
 
-    关键隔离：monkeypatch 只还原 env，但 importlib.reload 会把
-    bridge.backend.BACKEND 定格成 kimi——authz.current_backend() 读的就是
-    这个模块属性，不还原就污染后续所有模块（实测：单跑 p3_grants 4 passed，
-    与本测试同跑就 2 failed "no grant for backend 'kimi'"）。故在 finally
-    里同时还原模块属性与 env。"""
+    关键隔离： importlib.reload(backend) 会从 env 重新求值 BACKEND，把模块
+    属性定格成 kimi；authz.current_backend() 读的就是这个属性。monkeypatch
+    要到测试结束后才还 env，所以 finally 里必须先还原 env 再 reload，否则
+    残留 BACKEND=kimi 污染后续模块（实测：单跑 p3_grants 4 passed，与本测试
+    同跑就 2 failed "no grant for backend 'kimi'"）。"""
     import importlib
+    import os as _os
     import bridge.backend as backend
     from bridge import kimi_backend
 
-    saved_backend = getattr(backend, "BACKEND", None)
+    saved_env_backend = _os.environ.get("BRIDGE_BACKEND")
+    saved_env_adapter = _os.environ.get("KIMI_CLI_ADAPTER")
     try:
         monkeypatch.setenv("BRIDGE_BACKEND", "kimi")
         monkeypatch.setenv("KIMI_CLI_ADAPTER", "acp")
@@ -459,12 +461,17 @@ def test_registry_dispatch_env(monkeypatch):
 
         monkeypatch.setattr(ksb, "SDK_AVAILABLE", False)  # SDK 缺失回落 ACP
         assert backend.registry() is kimi_backend.registry
-        importlib.reload(backend)
     finally:
-        if saved_backend is not None:
-            backend.BACKEND = saved_backend
+        # 先还原 env，再 reload —— reload 只认 env，直接设模块属性会被覆盖
+        if saved_env_backend is None:
+            monkeypatch.delenv("BRIDGE_BACKEND", raising=False)
+        else:
+            monkeypatch.setenv("BRIDGE_BACKEND", saved_env_backend)
+        if saved_env_adapter is None:
+            monkeypatch.delenv("KIMI_CLI_ADAPTER", raising=False)
+        else:
+            monkeypatch.setenv("KIMI_CLI_ADAPTER", saved_env_adapter)
         importlib.reload(backend)
-        print("DIAG backend.BACKEND after restore:", backend.BACKEND)
 
 
 # ---------- SDK share 目录治理（kimi_sdk_config） ----------
