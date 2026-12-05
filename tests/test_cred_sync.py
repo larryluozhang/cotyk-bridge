@@ -1,0 +1,375 @@
+"""凭证控制面 B 期 · 桥侧测试。
+
+覆盖：幂等（digest 未变跳过）/ codex 增量合并不覆盖用户原有 provider /
+kimi 只写桥自有配置不动 ~/.kimi-code / 日志与审计不含 token / 拉取失败沿用
+旧配置不崩 / spawn env 注入与 CLI key 回注（Rev2）。
+
+敏感值一律 chr() 码点运行时构造：渲染层对 key 类字面量会无差别替换，
+码点序列不受影响，断言才站得住。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+from bridge import audit, cli_config, cred_sync, kimi_sdk_config, runtime_config
+from bridge.config import DATA_DIR
+from bridge.toml_compat import tomllib
+
+
+def _s(*codes: int) -> str:
+    return "".join(chr(c) for c in codes)
+
+
+_TOKEN = _s(115, 107, 45, 112, 114, 111, 118, 101, 45, 116, 111, 107, 101, 110)
+_USER_OWN_KEY = _s(117, 115, 101, 114, 45, 111, 119, 110, 45, 107, 101, 121)
+_KIMI_TOKEN = _s(107, 105, 109, 105, 45, 112, 114, 111, 118, 45, 116, 111, 107)
+_CLAUDE_TOKEN = _s(99, 108, 97, 117, 100, 101, 45, 112, 114, 111, 118, 45, 116, 111, 107)
+_SYSTEMD_KEY = _s(115, 121, 115, 116, 101, 109, 100, 45, 117, 110, 105, 116, 45, 107, 101, 121)
+_ZSHRC_KEY = _s(122, 115, 104, 114, 99, 45, 102, 97, 108, 108, 98, 97, 99, 107, 45, 107, 101, 121)
+_BRIDGE_TOKEN = _s(98, 114, 105, 100, 103, 101, 45, 115, 116, 97, 116, 105, 99, 45, 116, 111, 107)
+
+
+def _cred(**overrides) -> dict:
+    cred = {
+        "cred_id": "cred-1",
+        "name": "example provider",
+        "backend": "codex",
+        "base_url": "https://api.example.test/v1",
+        "models": ["auto:codex"],
+        "provider_key": "pool1",
+        "env_key": "POOL1_API_KEY",
+        "wire_api": "responses",
+        "token": _TOKEN,
+        "updated_at": "2026-12-05T00:00:00Z",
+        "enabled": True,
+    }
+    cred.update(overrides)
+    return cred
+
+
+@pytest.fixture()
+def env(monkeypatch, tmp_path):
+    """全套隔离：桥数据目录 / codex config / kimi share / 账本地址。"""
+    bridge_dir = tmp_path / "bridge"
+    data_dir = bridge_dir / "data"
+    data_dir.mkdir(parents=True)
+    codex_path = tmp_path / "codex-home" / "config.toml"
+    share_dir = tmp_path / "kimi-share"
+    share_dir.mkdir()
+
+    monkeypatch.setattr(cli_config, "DATA_DIR", data_dir)
+    monkeypatch.setattr(cli_config, "SECRETS_FILE", data_dir / "secrets.env")
+    monkeypatch.setattr(cli_config, "CODEX_CONFIG_PATH", codex_path)
+    monkeypatch.setattr(cred_sync, "DATA_DIR", data_dir)
+    monkeypatch.setattr(cred_sync, "APPLIED_FILE", data_dir / "cred_applied.json")
+    monkeypatch.setattr(cred_sync, "_kimi_config_path", lambda: share_dir / "config.toml")
+    monkeypatch.setattr(kimi_sdk_config, "sdk_share_dir", lambda: share_dir)
+    monkeypatch.setattr(runtime_config, "CONFIG_FILE", data_dir / "config.json")
+    monkeypatch.setattr(runtime_config, "CONFIG_BAK_FILE", data_dir / "config.bak")
+    monkeypatch.setattr(runtime_config, "any_busy_session", lambda: False)
+    monkeypatch.setenv("COTYK_LEDGER_URL", "http://ledger.invalid")
+    monkeypatch.setenv("COTYK_LEDGER_BRIDGE_ROUTE", "bridge-a")
+    monkeypatch.setattr(audit, "AUDIT_FILE", data_dir / "audit.jsonl")
+    for name in ("POOL1_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CRED_SYNC_SHELL_RC_PATH", str(tmp_path / "absent-rc"))
+    cred_sync.reset_for_test()
+    yield {"data": data_dir, "codex": codex_path, "share": share_dir,
+           "root": tmp_path}
+    cred_sync.reset_for_test()
+
+
+def _stub_fetch(monkeypatch, creds):
+    monkeypatch.setattr(cred_sync, "_fetch_credentials", lambda: creds)
+
+
+def _stub_no_restart(monkeypatch):
+    monkeypatch.setattr(cred_sync, "_mark_restart_pending", lambda: None)
+
+
+def _load(path: Path) -> dict:
+    return tomllib.loads(path.read_text())
+
+
+# ---------- 幂等 ----------
+
+def test_idempotent_skips_unchanged_digest(env, monkeypatch):
+    _stub_fetch(monkeypatch, [_cred()])
+    _stub_no_restart(monkeypatch)
+    first = cred_sync.sync_once()
+    assert first["applied"] == 1 and first["errors"] == 0
+    second = cred_sync.sync_once()
+    assert second["applied"] == 0 and second["skipped"] == 1
+    assert _load(env["codex"])["model_providers"]["pool1"]["base_url"] == \
+        "https://api.example.test/v1"
+
+
+def test_updated_at_change_reapplies(env, monkeypatch):
+    _stub_fetch(monkeypatch, [_cred()])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    _stub_fetch(monkeypatch, [_cred(updated_at="2026-12-06T00:00:00Z")])
+    stats = cred_sync.sync_once()
+    assert stats["applied"] == 1 and stats["skipped"] == 0
+
+
+def test_digest_tracks_cred_id_and_updated_at():
+    base = _digest_a = cred_sync._digest(_cred())
+    assert base != cred_sync._digest(_cred(cred_id="cred-2"))
+    assert base != cred_sync._digest(_cred(updated_at="2026-12-06T00:00:00Z"))
+    # token 不进摘要（轮换只体现在 updated_at）
+    assert base == cred_sync._digest(_cred(token="rotated-value"))
+
+
+def test_applied_state_file_holds_no_token(env, monkeypatch):
+    _stub_fetch(monkeypatch, [_cred()])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    blob = env["data"].joinpath("cred_applied.json").read_text()
+    assert _TOKEN not in blob
+    assert "cred-1" in blob
+
+
+# ---------- codex 增量合并 ----------
+
+def test_codex_merge_preserves_user_providers(env, monkeypatch):
+    env["codex"].parent.mkdir(parents=True, exist_ok=True)
+    env["codex"].write_text(
+        'model = "gpt-5"\n'
+        '[model_providers.freellm]\n'
+        f'env_key = "FREELLMAPI_API_KEY"\n'
+        f'api_key = "{_USER_OWN_KEY}"\n')
+    _stub_fetch(monkeypatch, [_cred()])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    parsed = _load(env["codex"])
+    assert parsed["model"] == "gpt-5"                                  # 顶层原样
+    assert parsed["model_providers"]["freellm"]["api_key"] == _USER_OWN_KEY
+    assert parsed["model_providers"]["pool1"]["wire_api"] == "responses"
+
+
+def test_codex_extra_override_and_secret_file(env, monkeypatch):
+    _stub_fetch(monkeypatch, [_cred(extra={"query_params": {"foo": "bar"}})])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    provider = _load(env["codex"])["model_providers"]["pool1"]
+    assert provider["query_params"] == {"foo": "bar"}
+    assert provider["base_url"] == "https://api.example.test/v1"
+    secrets = env["data"] / "secrets.env"
+    assert secrets.read_text().count("POOL1_API_KEY=") == 1
+    assert _TOKEN in secrets.read_text()
+    assert oct(secrets.stat().st_mode & 0o777) == "0o600"
+    assert os.environ["POOL1_API_KEY"] == _TOKEN   # spawn 子进程可读
+
+
+# ---------- kimi 只写桥自有配置 ----------
+
+def test_kimi_writes_share_config_only(env, monkeypatch, tmp_path):
+    user_dir = tmp_path / "kimi-code"
+    user_dir.mkdir()
+    user_config = user_dir / "config.toml"
+    user_config.write_text('[providers]\n[models]\n')
+    (env["share"] / "config.toml").write_text('[providers]\n[models]\n')
+    _stub_fetch(monkeypatch, [_cred(backend="kimi", provider_key="k1",
+                                    env_key="", models=["kimi-k2"])])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    written = _load(env["share"] / "config.toml")
+    assert written["providers"]["k1"]["base_url"] == "https://api.example.test/v1"
+    assert written["providers"]["k1"]["api_key"] == _TOKEN
+    assert written["models"]["k1/kimi-k2"]["provider"] == "k1"
+    # 用户原件与 secrets.env 都不碰（kimi 走 share config，不落 env）
+    assert user_config.read_text() == '[providers]\n[models]\n'
+    assert not (env["data"] / "secrets.env").exists()
+
+
+# ---------- claude 不写用户 settings ----------
+
+def test_claude_injects_env_not_settings(env, monkeypatch, tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"env": {}}')
+    monkeypatch.setattr("bridge.config.CLAUDE_SETTINGS", settings)
+    _stub_fetch(monkeypatch, [_cred(backend="claude", provider_key="",
+                                    env_key="", base_url="https://claude.example.test")])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    overrides = cred_sync.cli_env_overrides()
+    assert overrides["ANTHROPIC_BASE_URL"] == "https://claude.example.test"
+    assert overrides["ANTHROPIC_API_KEY"] == _TOKEN
+    assert json.loads(settings.read_text()) == {"env": {}}
+
+
+def test_claude_multi_cred_first_enabled_only(env, monkeypatch, caplog):
+    _stub_fetch(monkeypatch, [
+        _cred(cred_id="cred-a", backend="claude", base_url="https://a.example.test",
+              token=_CLAUDE_TOKEN),
+        _cred(cred_id="cred-b", backend="claude", base_url="https://b.example.test",
+              token=_TOKEN),
+    ])
+    _stub_no_restart(monkeypatch)
+    with caplog.at_level(logging.WARNING):
+        cred_sync.sync_once()
+    assert cred_sync.cli_env_overrides()["ANTHROPIC_BASE_URL"] == "https://a.example.test"
+    assert any("claude 凭证" in record.getMessage() for record in caplog.records)
+
+
+# ---------- 拉取失败 / 脏数据 ----------
+
+def test_fetch_failure_keeps_previous_config(env, monkeypatch):
+    _stub_fetch(monkeypatch, [_cred()])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    before = env["codex"].read_text()
+    monkeypatch.setattr(cred_sync, "_fetch_credentials", lambda: None)
+    stats = cred_sync.sync_once()   # 不抛
+    assert stats == {"fetched": 0, "applied": 0, "skipped": 0, "errors": 0}
+    assert env["codex"].read_text() == before
+
+
+def test_http_error_logged_by_type_without_token(env, monkeypatch, caplog):
+    import io
+
+    def boom(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 401, _TOKEN,
+                                     {}, io.BytesIO(b"denied"))
+
+    monkeypatch.setattr(cred_sync.urllib.request, "urlopen", boom)
+    with caplog.at_level(logging.WARNING):
+        assert cred_sync._fetch_credentials() is None
+    assert _TOKEN not in caplog.text
+
+
+def test_sync_once_never_raises_on_bad_creds(env, monkeypatch):
+    _stub_fetch(monkeypatch, [_cred(backend="unknown"), {"cred_id": ""},
+                              _cred(enabled=False)])
+    _stub_no_restart(monkeypatch)
+    stats = cred_sync.sync_once()
+    assert stats["errors"] == 0 and stats["skipped"] == 3
+
+
+def test_apply_error_counted_and_others_continue(env, monkeypatch):
+    def bad_codex(cred):
+        raise RuntimeError("disk full")
+    monkeypatch.setattr(cred_sync, "_apply_codex", bad_codex)
+    _stub_fetch(monkeypatch, [_cred(), _cred(cred_id="cred-2", backend="claude",
+                                             provider_key="", env_key="")])
+    _stub_no_restart(monkeypatch)
+    stats = cred_sync.sync_once()
+    assert stats["errors"] == 1 and stats["applied"] == 1
+
+
+# ---------- 审计 ----------
+
+def test_audit_records_metadata_without_token(env, monkeypatch):
+    events = []
+    monkeypatch.setattr(audit, "log_event",
+                        lambda **kwargs: events.append(kwargs))
+    _stub_fetch(monkeypatch, [_cred()])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    assert len(events) == 1
+    summary = events[0]["summary"]
+    assert "cred_id=cred-1" in summary and "backend=codex" in summary
+    assert "digest=" in summary and "secrets.env" in summary or "config.toml" in summary
+    assert _TOKEN not in json.dumps(events)
+
+
+def test_restart_pending_marked_when_busy(env, monkeypatch):
+    flags = []
+    monkeypatch.setattr(runtime_config, "any_busy_session", lambda: True)
+    monkeypatch.setattr(runtime_config, "set_flag",
+                        lambda key, value: flags.append((key, value)))
+    _stub_fetch(monkeypatch, [_cred()])
+    cred_sync.sync_once()
+    assert ("restart_pending", True) in flags
+
+
+# ---------- Rev2：CLI key 回注（146 实证） ----------
+
+def test_cli_keys_reinjected_from_process_env(env, monkeypatch):
+    base = {"PATH": "/usr/bin", "COTYK_LEDGER_TOKEN": "leak",
+            "CLAUDE_BRIDGE_TOKEN": _BRIDGE_TOKEN, "MY_API_KEY": "other",
+            "FREELLMAPI_API_KEY": _SYSTEMD_KEY}
+    out = cred_sync.reinject_cli_keys({"PATH": "/usr/bin"}, base=base,
+                                      rc_path="/nonexistent/rc")
+    assert out["FREELLMAPI_API_KEY"] == _SYSTEMD_KEY       # scrub 剔掉的回注回来
+    assert out["PATH"] == "/usr/bin"
+    assert "COTYK_LEDGER_TOKEN" not in out                 # 桥凭证仍被 scrub
+    assert "CLAUDE_BRIDGE_TOKEN" not in out
+    assert "MY_API_KEY" not in out                         # 非白名单仍剔除
+
+
+@pytest.mark.parametrize("name", cred_sync.cli_key_allowlist())
+def test_every_allowlist_key_reinjected(env, name):
+    out = cred_sync.reinject_cli_keys({}, base={name: "v-" + name},
+                                      rc_path="/nonexistent/rc")
+    assert out[name] == "v-" + name
+
+
+def test_shell_rc_fallback_when_process_env_lacks_key(env, tmp_path):
+    rc = tmp_path / "zshrc"
+    rc.write_text("export OTHER=1\n"
+                  f"export FREELLMAPI_API_KEY=\"{_ZSHRC_KEY}\"\n")
+    out = cred_sync.reinject_cli_keys({}, base={"HOME": "/home/x"},
+                                      rc_path=str(rc))
+    assert out["FREELLMAPI_API_KEY"] == _ZSHRC_KEY
+    assert out.get("HOME") is None or out.get("HOME") == "/home/x"
+
+
+def test_process_env_wins_over_shell_rc(env, tmp_path):
+    rc = tmp_path / "zshrc"
+    rc.write_text(f"export FREELLMAPI_API_KEY={_ZSHRC_KEY}\n")
+    out = cred_sync.reinject_cli_keys(
+        {}, base={"FREELLMAPI_API_KEY": _SYSTEMD_KEY}, rc_path=str(rc))
+    assert out["FREELLMAPI_API_KEY"] == _SYSTEMD_KEY
+
+
+def test_missing_keys_everywhere_does_not_crash(env, monkeypatch, caplog):
+    monkeypatch.setattr(cred_sync, "_last_missing_key_log", 0.0)
+    with caplog.at_level(logging.WARNING):
+        out = cred_sync.reinject_cli_keys({"PATH": "/usr/bin"},
+                                          base={"PATH": "/usr/bin"},
+                                          rc_path="/nonexistent/rc")
+    assert "FREELLMAPI_API_KEY" not in out      # 缺失不注入
+    assert out["PATH"] == "/usr/bin"            # 不崩，其余键保留
+    assert any("CLI 凭证 key 缺失" in record.getMessage()
+               for record in caplog.records)
+
+
+def test_spawn_cli_env_merges_config_overrides(env, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _SYSTEMD_KEY)
+    monkeypatch.setenv("COTYK_LEDGER_TOKEN", _BRIDGE_TOKEN)
+    cred_sync._CLAUDE_ENV["ANTHROPIC_API_KEY"] = _CLAUDE_TOKEN
+    try:
+        out = cred_sync.spawn_cli_env(base={"PATH": "/usr/bin",
+                                            "COTYK_LEDGER_TOKEN": _BRIDGE_TOKEN})
+        assert out["ANTHROPIC_API_KEY"] == _CLAUDE_TOKEN   # 配置值优先于父进程
+        assert "COTYK_LEDGER_TOKEN" not in out
+        assert "CLAUDE_BRIDGE_TOKEN" not in out
+    finally:
+        cred_sync._CLAUDE_ENV.clear()
+
+
+def test_spawn_cli_env_applies_at_bridge_spawn_points(env, monkeypatch):
+    """合同 allowed_paths 不含 claude_proc.py：注入能力以 spawn_cli_env()
+    形式交付，桥侧 spawn 点接线需该文件获授权后跟进（见交付报告）。"""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _SYSTEMD_KEY)
+    monkeypatch.setenv("COTYK_LEDGER_TOKEN", _BRIDGE_TOKEN)
+    monkeypatch.setenv("FREELLMAPI_API_KEY", _SYSTEMD_KEY)
+    cred_sync._CLAUDE_ENV["ANTHROPIC_API_KEY"] = _CLAUDE_TOKEN
+    try:
+        env_out = cred_sync.spawn_cli_env(
+            base={"PATH": "/usr/bin", "COTYK_LEDGER_TOKEN": _BRIDGE_TOKEN,
+                  "FREELLMAPI_API_KEY": _SYSTEMD_KEY})
+    finally:
+        cred_sync._CLAUDE_ENV.clear()
+    assert env_out["ANTHROPIC_API_KEY"] == _CLAUDE_TOKEN  # 配置值优先
+    assert env_out["FREELLMAPI_API_KEY"] == _SYSTEMD_KEY  # Rev2 回注
+    assert "COTYK_LEDGER_TOKEN" not in env_out            # 桥凭证仍剔除

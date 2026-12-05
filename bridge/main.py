@@ -86,6 +86,10 @@ async def _startup():
     # 才启动后台线程（60s 刷新 + 启动/每日能力上报）；未配置零行为变化
     from . import model_pool_cache
     model_pool_cache.start_background()
+    # 凭证控制面 B 期：后台线程启动即 sync 拉取本桥授权凭证（codex/kimi
+    # 配置落地 + claude spawn env），之后每 5 分钟一次；未配置账本零行为
+    from . import cred_sync
+    cred_sync.start_background()
 
 
 @app.on_event("shutdown")
