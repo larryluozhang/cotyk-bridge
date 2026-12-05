@@ -1,29 +1,5 @@
 # Changelog
 
-## [1.6.5] - 2026-12-05
-
-### Fixed
-- 桥 SDK 自建会话（origin=bridge_owned）在 app 发消息恒被标「未送达
-  （服务端已丢弃）」，而消息其实都被正常处理回复（会话 94e4a849 实证：
-  context.jsonl 758 行、三条测试消息均在且被回复）。根因链三处：
-  1. `find_sdk_wire` 只认 native 布局（`agents/main/wire.jsonl`），不认
-     in-process SDK 落盘布局 `~/.kimi-code/sessions/<cwd哈希>/<sid>/
-     context.jsonl` → 恒 None，turns/history 读不到该会话历史，app
-     reconcile 拉不到用户消息与回复，60s 后走 undelivered 兜底误标丢弃。
-     现补 SDK 布局候选（`*/<sid>/context.jsonl`、`*/session_<sid>/
-     context.jsonl`，含 sdk-share 同店根，多候选取 mtime 最新），并让
-     `read_messages` 对 context.jsonl 走转录直读（read_sdk_context 只扫
-     sdk-share 根，新增同语义回落覆盖 native sessions 直录）。
-  2. `adopt_legacy` 对已是 SDK 会话的会话误判旧档：每条新消息都触发
-     【会话历史迁入】恢复 prompt（LEGACY_CARRY 60KB 前置）。现加 SDK
-     短路（find_sdk_wire 命中或 sessions/*/<sid>/context.jsonl 存在即
-     返回 ""），旧档 ACP 会话判定与转录携带逻辑不变。
-  3. 单条 prompt 无执行上限：一条 LEGACY_CARRY 恢复 prompt 从 05:18 跑
-     到 13:00+（僵死/极慢），busy 恒 True 堵死整条队列。现加看门狗
-     （默认 600s，`KIMI_SDK_TURN_TIMEOUT_S` 可调，<=0 关闭）：超时即标
-     turn failed、取消 SDK 运行、复位 busy（队列继续）、落
-     audit.jsonl 事件并广播 turn_timeout。
-
 ## [1.6.4] - 2026-12-05
 
 ### Changed
