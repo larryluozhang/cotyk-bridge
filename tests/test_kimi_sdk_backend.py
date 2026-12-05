@@ -434,24 +434,37 @@ async def test_read_messages_rebuilds_bridge_file(monkeypatch, tmp_path,
 # ---------- 灰度分发 ----------
 
 def test_registry_dispatch_env(monkeypatch):
+    """灰度分发：BRIDGE_BACKEND/KIMI_CLI_ADAPTER 驱动 backend.registry()。
+
+    关键隔离：monkeypatch 只还原 env，但 importlib.reload 会把
+    bridge.backend.BACKEND 定格成 kimi——authz.current_backend() 读的就是
+    这个模块属性，不还原就污染后续所有模块（实测：单跑 p3_grants 4 passed，
+    与本测试同跑就 2 failed "no grant for backend 'kimi'"）。故在 finally
+    里同时还原模块属性与 env。"""
     import importlib
     import bridge.backend as backend
     from bridge import kimi_backend
-    monkeypatch.setenv("BRIDGE_BACKEND", "kimi")
-    monkeypatch.setenv("KIMI_CLI_ADAPTER", "acp")
-    importlib.reload(backend)
-    assert backend.registry() is kimi_backend.registry
 
-    monkeypatch.setenv("KIMI_CLI_ADAPTER", "sdk")
-    importlib.reload(backend)
-    monkeypatch.setattr(ksb, "SDK_AVAILABLE", True)
-    assert backend.registry() is ksb.registry
+    saved_backend = getattr(backend, "BACKEND", None)
+    try:
+        monkeypatch.setenv("BRIDGE_BACKEND", "kimi")
+        monkeypatch.setenv("KIMI_CLI_ADAPTER", "acp")
+        importlib.reload(backend)
+        assert backend.registry() is kimi_backend.registry
 
-    monkeypatch.setattr(ksb, "SDK_AVAILABLE", False)   # SDK 缺失回落 ACP
-    assert backend.registry() is kimi_backend.registry
-    importlib.reload(backend)
-    monkeypatch.delenv("KIMI_CLI_ADAPTER")
-    monkeypatch.delenv("BRIDGE_BACKEND")
+        monkeypatch.setenv("KIMI_CLI_ADAPTER", "sdk")
+        importlib.reload(backend)
+        monkeypatch.setattr(ksb, "SDK_AVAILABLE", True)
+        assert backend.registry() is ksb.registry
+
+        monkeypatch.setattr(ksb, "SDK_AVAILABLE", False)  # SDK 缺失回落 ACP
+        assert backend.registry() is kimi_backend.registry
+        importlib.reload(backend)
+    finally:
+        if saved_backend is not None:
+            backend.BACKEND = saved_backend
+        importlib.reload(backend)
+        print("DIAG backend.BACKEND after restore:", backend.BACKEND)
 
 
 # ---------- SDK share 目录治理（kimi_sdk_config） ----------
