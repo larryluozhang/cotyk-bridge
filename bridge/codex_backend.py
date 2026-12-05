@@ -33,12 +33,12 @@ WORKTREE_CWD_MARK = ".claude-bridge/worktrees/"
 
 
 def _offpeak_model() -> str:
-    """东八区免费额度窗口返回 auto:codex，否则空串（用默认）。
+    """东八区免费额度窗口返回 auto:146codex，否则空串（用默认）。
 
     窗口：每日 23:00-09:00 + 周末加长（周五 23:00 至周一 09:00，
     2026-11-13 起 GLM 周末额度促销）。显式 model 永远优先。
 
-    窗口内走网关 auto:codex 路由组（zcode shim → conatus-free → glm…）：
+    窗口内走网关 auto:146codex 路由组（zcode shim → conatus-free → glm…）：
     首选仍是 zcode 免费额度，grant 异常时由网关自动回退，不直指单路由。
     2026-12-05 起作废两处直指：zcode-glm-5.3-flash 不在 grant 内（shim
     "active grant covers: GLM-5.4" 拒答且 error=null 假成功）；降级目标
@@ -52,7 +52,7 @@ def _offpeak_model() -> str:
     weekend = (wd == 4 and h >= 23) or wd in (5, 6) or (wd == 0 and h < 9)
     nightly = h >= 23 or h < 9
     if weekend or nightly:
-        return "auto:codex"
+        return "auto:146codex"
     return ""
 
 # turn/start 的 approvalPolicy 枚举（实测 codex 0.167.0）无 on-failure：
@@ -651,15 +651,15 @@ async def session_usage(thread_id: str) -> tuple[int, int]:
 
 
 async def list_models() -> list[dict]:
-    """只暴露网关的 auto:codex 一个模型。
+    """只暴露网关的 auto:146codex 一个模型。
 
     此前列 freellmapi 池子全量模型（/v1/models 几十个 id）+ 失败时回退 codex 官方注册表，
     app 模型下拉被灌成多选列表；实际路由由 codex CLI（CC-Switch → freellmapi 池）自行决定，
-    桥只应提供唯一选项 auto:codex。
+    桥只应提供唯一选项 auto:146codex。
     """
     limit = _context_limit()
-    return [{"provider": "freellmapi", "model": "auto:codex",
-             "display_name": "auto:codex", "max_context_size": limit}]
+    return [{"provider": "freellmapi", "model": "auto:146codex",
+             "display_name": "auto:146codex", "max_context_size": limit}]
 
 
 async def list_workspaces() -> list[dict]:

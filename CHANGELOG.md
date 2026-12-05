@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.6.4] - 2026-12-05
+
+### Changed
+- codex 桥默认模型由网关 `auto:codex` 链切换为 `auto:146codex` 链：
+  夜间/周末免费窗口（`_offpeak_model`）与 app 模型下拉唯一选项
+  （`list_models`）同步切换。146 的 codex CLI 默认模型
+  （CODEX_HOME/config.toml）已先行改为 `auto:146codex` 并实测通过
+  （路由 zcode146-5.4）。
+
 ## [1.6.3] - 2026-12-05
 
 ### Changed
