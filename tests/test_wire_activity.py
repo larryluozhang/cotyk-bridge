@@ -25,6 +25,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from bridge import wire_activity
 
 
+def _purge_local_jsonl() -> None:
+    """清掉本地降级 JSONL。
+
+    wire_activity.reset() 只清节流状态/队列，不碰 data/wire_activity.jsonl；
+    而 local_events() 读的正是这个持久文件——不移除则跨用例累积（实测：
+    test_webhook_failure_degrades_locally 单跑 passed，与
+    test_endpoint_unconfigured_logs_local 连跑就因读到前者的 sess-4 而挂）。"""
+    path = wire_activity.DATA_DIR / "wire_activity.jsonl"
+    path.unlink(missing_ok=True)
+
+
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     # worker 循环以 endpoint_url() 决定走 webhook 还是本地降级；
@@ -32,8 +43,10 @@ def _clean(monkeypatch):
     monkeypatch.setattr(wire_activity, "endpoint_url",
                         lambda: "http://ledger.test/wire-activity")
     wire_activity.reset()
+    _purge_local_jsonl()
     yield
     wire_activity.reset()
+    _purge_local_jsonl()
 
 
 def _wait_queue_empty(timeout: float = 3.0) -> None:
