@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.6.5] - 2026-12-06
+
+### Fixed
+- zcode 套餐/授权拒绝（`Start Plan package does not include …` /
+  `active grant covers` / `Start Plan balance is insufficient`）此前被
+  shim 包装成 assistant 文本（error=None），codex 与桥都当正常完成，账本
+  判 empty_delivery 白烧 attempt（1831755f 508 次实证）。现判为
+  turn 失败：不自动续跑（同模型重试必然再失败，与 429 冷却不同），
+  log.error 明确报原因并发射 model_auth_rejected 事件交人工处置。
+  网关侧 auto:codex / auto:146codex fallback 经实测正常（落到
+  Qwen4-35B-A3B），本修的是「假成功」而非回退链。
+
 ## [1.6.4] - 2026-12-05
 
 ### Changed
