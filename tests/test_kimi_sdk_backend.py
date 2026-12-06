@@ -581,3 +581,225 @@ def test_canonical_model_key_reads_native_config(monkeypatch, tmp_path):
     monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
     assert ksc.kimi_declared_model_keys() == ["auto:kimi"]
     assert ksc.canonical_model_key("auto:kimi") == "auto:kimi"
+
+# ---------- SDK 布局（context.jsonl）定位与 adopt_legacy 短路 ----------
+# 背景（2026-12-05 桥 SDK 会话 94e4a849 实证）：in-process SDK 自建会话只落
+# sessions/<cwd 哈希>/<sid>/context.jsonl（无 agents/main/wire.jsonl）。
+# 旧口径 find_sdk_wire 恒 None → turns/history 读不到历史（app 误标"未送达"）、
+# adopt_legacy 把已是 SDK 的会话误判旧档反复灌【会话历史迁入】恢复 prompt。
+
+@pytest.fixture
+def isolated_kimi_roots(monkeypatch, tmp_path):
+    """native 会话根 / native 配置根 / SDK share 全部隔离到临时目录。"""
+    import bridge.kimi_sdk_config as ksc
+    import bridge.wire_canonical as wc
+    native = tmp_path / "kimi-code" / "sessions"
+    native.mkdir(parents=True)
+    share = tmp_path / "sdk-share"
+    share.mkdir()
+    monkeypatch.setattr(ksb, "_sdk_sessions_root", lambda: native)
+    monkeypatch.setattr(ksc, "native_sessions_root", lambda: native)
+    monkeypatch.setattr(ksc, "sdk_share_dir", lambda: share)
+    monkeypatch.setattr(wc, "SESSIONS_ROOT", native)
+    monkeypatch.setenv("KIMI_NATIVE_SESSIONS_ROOT", str(native))
+    monkeypatch.setenv("KIMI_SDK_SHARE_DIR", str(share))
+    return tmp_path
+
+def test_find_sdk_wire_hits_sdk_context_layout(isolated_kimi_roots):
+    """SDK 布局 sessions/<cwd 哈希>/<sid>/context.jsonl 必须被定位到。"""
+    ctx = isolated_kimi_roots / "kimi-code" / "sessions" / (
+        "68348572c9685d0f96e13d488dddcb3f") / "sid-a" / "context.jsonl"
+    ctx.parent.mkdir(parents=True)
+    ctx.write_text(json.dumps({"role": "user", "content": "ping"}) + "\n"
+                   + json.dumps({"role": "assistant",
+                                 "content": [{"type": "text", "text": "pong"}]})
+                   + "\n", encoding="utf-8")
+    assert ksb.find_sdk_wire("sid-a") == ctx
+    assert ksb.find_sdk_wire("session_sid-a") == ctx   # native 前缀 id 同口径
+
+def test_find_sdk_wire_still_hits_native_layout(isolated_kimi_roots):
+    """native 布局（agents/main/wire.jsonl）识别行为不变，且优先于 context。"""
+    native_dir = (isolated_kimi_roots / "kimi-code" / "sessions"
+                  / "wd_a" / "session_nat1" / "agents" / "main")
+    native_dir.mkdir(parents=True)
+    wire = native_dir / "wire.jsonl"
+    wire.write_text(json.dumps(
+        {"type": "user.message",
+         "message": [{"type": "text", "text": "hi"}]}) + "\n",
+        encoding="utf-8")
+    assert ksb.find_sdk_wire("nat1") == wire
+    assert ksb.find_sdk_wire("session_nat1") == wire
+
+def test_find_sdk_wire_none_for_unknown_session(isolated_kimi_roots):
+    assert ksb.find_sdk_wire("no-such-session") is None
+    assert ksb.find_sdk_context("no-such-session") is None
+
+def test_find_sdk_wire_picks_newest_context_candidate(isolated_kimi_roots):
+    """多候选（同 id 两处档案）取 mtime 最新。"""
+    root = isolated_kimi_roots / "kimi-code" / "sessions"
+    old_ctx = root / "wd_old" / "sid-multi" / "context.jsonl"
+    new_ctx = root / "wd_new" / "sid-multi" / "context.jsonl"
+    for d in (old_ctx.parent, new_ctx.parent):
+        d.mkdir(parents=True)
+        (d / "context.jsonl").write_text("{}\n", encoding="utf-8")
+    import os as _os
+    _os.utime(old_ctx, (1000, 1000))
+    _os.utime(new_ctx, (2000, 2000))
+    assert ksb.find_sdk_wire("sid-multi") == new_ctx
+
+async def test_turns_history_reads_sdk_context_session(isolated_kimi_roots,
+                                                       monkeypatch, tmp_path,
+                                                       anyio_backend):
+    """SDK 会话 read_messages 走 wire 直读路径返回完整历史（不再只剩 1 条）。"""
+    ctx = isolated_kimi_roots / "kimi-code" / "sessions" / "wd_x" / (
+        "sid-hist") / "context.jsonl"
+    ctx.parent.mkdir(parents=True)
+    ctx.write_text("\n".join([
+        json.dumps({"role": "_usage", "token_count": 100}),
+        json.dumps({"role": "user", "content": "第一问"}),
+        json.dumps({"role": "assistant",
+                    "content": [{"type": "text", "text": "第一答"}]}),
+        json.dumps({"role": "user", "content": "第二问"}),
+        json.dumps({"role": "assistant",
+                    "content": [{"type": "text", "text": "第二答"}]}),
+    ]) + "\n", encoding="utf-8")
+    monkeypatch.setattr(ksb, "_MSG_DIR", tmp_path / "messages")
+    monkeypatch.setattr(ksb.session_meta, "get",
+                        lambda sid: {"worktree_state": "", "cwd": ""})
+    monkeypatch.setattr(ksb.session_meta, "update", lambda sid, **kw: None)
+    sess = ksb.KimiSdkSession("sid-hist")
+    sess.hub = FakeHub()
+    items, total = await sess.read_messages(10)
+    assert total == 4
+    assert [i["role"] for i in items] == ["assistant", "user",
+                                          "assistant", "user"]
+    assert items[0]["content"][0]["text"] == "第二答"
+    assert items[-1]["content"][0]["text"] == "第一问"
+
+def test_adopt_legacy_skips_sdk_session(isolated_kimi_roots, monkeypatch,
+                                        tmp_path):
+    """已是 SDK 会话（有 context.jsonl）→ 不生成恢复 prompt、不动旧档。"""
+    ctx = isolated_kimi_roots / "kimi-code" / "sessions" / "wd_a" / (
+        "sid-legacy") / "context.jsonl"
+    ctx.parent.mkdir(parents=True)
+    ctx.write_text(json.dumps({"role": "user", "content": "hi"}) + "\n",
+                   encoding="utf-8")
+    monkeypatch.setattr(ksb, "_MSG_DIR", tmp_path / "messages")
+    (tmp_path / "messages").mkdir(parents=True, exist_ok=True)
+    plain = tmp_path / "messages" / "sid-legacy.jsonl"
+    plain.write_text(json.dumps({"role": "user", "content": "旧档消息"}) + "\n",
+                     encoding="utf-8")
+    assert ksb.adopt_legacy("sid-legacy") == ""
+    assert plain.exists() and not (
+        tmp_path / "messages" / "sid-legacy.legacy.jsonl").exists()
+
+def test_adopt_legacy_still_carries_acp_archive(isolated_kimi_roots,
+                                                monkeypatch, tmp_path):
+    """旧档 ACP 会话（两处皆无转录）判定不变：仍迁出并返回恢复前言。"""
+    monkeypatch.setattr(ksb, "_MSG_DIR", tmp_path / "messages")
+    (tmp_path / "messages").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "messages" / "sid-acp.jsonl").write_text(
+        json.dumps({"role": "user", "content": "旧消息"}) + "\n",
+        encoding="utf-8")
+    carry = ksb.adopt_legacy("sid-acp")
+    assert carry.startswith(ksb.LEGACY_CARRY_HEAD)
+    assert "旧消息" in carry
+    assert (tmp_path / "messages" / "sid-acp.legacy.jsonl").is_file()
+
+# ---------- turn 超时保护（2026-12-05 8 小时僵死实证） ----------
+
+def test_turn_timeout_env_defaults_and_override(monkeypatch):
+    monkeypatch.delenv("KIMI_SDK_TURN_TIMEOUT_S", raising=False)
+    assert ksb.turn_timeout_s() == 600.0
+    monkeypatch.setenv("KIMI_SDK_TURN_TIMEOUT_S", "42")
+    assert ksb.turn_timeout_s() == 42.0
+    monkeypatch.setenv("KIMI_SDK_TURN_TIMEOUT_S", "0")
+    assert ksb.turn_timeout_s() == 0.0        # <=0 关闭看门狗
+    monkeypatch.setenv("KIMI_SDK_TURN_TIMEOUT_S", "abc")
+    assert ksb.turn_timeout_s() == 600.0      # 坏值回落默认
+
+
+class SlowHandle(FakeHandle):
+    """run() 挂死（模拟 8 小时僵死 prompt），cancel 时置取消标志。"""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.cancelled = False
+
+    def run(self, content):
+        self.runs += 1
+        handle = self
+
+        async def gen():
+            await asyncio.sleep(30)
+            yield FakeWireMsg("TurnEnd")
+        return gen()
+
+    def cancel(self):
+        self.cancelled = True
+        if self.session is not None:
+            self.session.cancelled = True
+
+    async def ensure(self, session_id, cwd, model, permission_mode):
+        self.ensure_calls.append((session_id, cwd, model, permission_mode))
+        if self.session is None:
+            self.session = FakeSdkSession(self.with_steer)
+            self.session.id = session_id
+
+
+async def test_turn_timeout_resets_busy_and_drains_queue(monkeypatch, tmp_path,
+                                                         anyio_backend):
+    """超时 → 标 failed + 复位 busy + 队列继续（不堵后续消息）+ 广播超时事件。"""
+    monkeypatch.setenv("KIMI_SDK_TURN_TIMEOUT_S", "0.05")
+    handle = SlowHandle()
+    sess = make_session(handle, monkeypatch, tmp_path)
+    status = await sess.send([{"type": "text", "text": "恢复 prompt"}],
+                             "", False, "manual")
+    assert status == "running"
+    await _drain(sess, timeout=3.0)
+    assert sess.busy is False and sess.active is None and sess._task is None
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert "failed" in states
+    assert handle.cancelled is True           # SDK 运行已被取消
+    # 超时后新消息立即可跑（旧口径下 busy 恒 True → 只入队不执行）
+    handle.wire_script = [FakeWireMsg("TurnBegin"), TextPartMsg("ok"),
+                          FakeWireMsg("TurnEnd")]
+    assert await sess.send([{"type": "text", "text": "下一条"}],
+                           "", False, "manual") == "running"
+    await _drain(sess, timeout=3.0)
+    assert sess.busy is False
+    assert handle.runs == 2
+
+
+async def test_turn_timeout_does_not_flush_queue_immediately(monkeypatch,
+                                                             tmp_path,
+                                                             anyio_backend):
+    """超时轮不吞队列：pending 消息留在队列，等下一次发送/调度续跑。"""
+    monkeypatch.setenv("KIMI_SDK_TURN_TIMEOUT_S", "0.05")
+    handle = SlowHandle()
+    sess = make_session(handle, monkeypatch, tmp_path)
+    await sess.send([{"type": "text", "text": "恢复 prompt"}], "", False,
+                    "manual")
+    assert await sess.send([{"type": "text", "text": "排队消息"}], "", False,
+                           "manual") == "queued"
+    await _drain(sess, timeout=3.0)
+    assert [q["content"][0]["text"] for q in sess.queue] == ["排队消息"]
+    assert sess.busy is False                 # busy 已复位，队列不堵
+    assert handle.runs == 1                   # 超时轮未被续跑
+
+
+async def test_turn_completes_before_timeout_is_untouched(monkeypatch, tmp_path,
+                                                          anyio_backend):
+    """未超时的正常轮：无 failed、无 cancel（既有行为不变）。"""
+    monkeypatch.setenv("KIMI_SDK_TURN_TIMEOUT_S", "30")
+    handle = FakeHandle(wire_script=[FakeWireMsg("TurnBegin"),
+                                     TextPartMsg("pong"),
+                                     FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    await sess.send([{"type": "text", "text": "ping"}], "", False, "manual")
+    await _drain(sess, timeout=3.0)
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert states == ["running", "completed"]
+    assert getattr(handle, "cancelled", False) is False
