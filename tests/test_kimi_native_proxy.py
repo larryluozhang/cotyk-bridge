@@ -5,7 +5,8 @@
    content/model/permission_mode，回传原生响应；
 2. 原生不可达 → HTTP 503 明确报错；原生 5xx → 同状态透传；原生 4xx →
    502 带原生 msg——均不回落 SDK；
-3. 空壳防御断言：native 会话进 _SdkHandle.ensure → RuntimeError，
+3. 空壳防御断言：native 会话进 _SdkHandle.ensure → NativeSessionBusyError
+   （RuntimeError 子类，api 层映射 40913），
    Session.resume/create 零调用；
 4. origin=bridge（SDK 自建）会话不受影响：仍走 SDK 注册表路径。
 
@@ -357,7 +358,7 @@ class TestShellGuard(unittest.TestCase):
         with patch.object(self.ksb, "_sdk") as sdk_mock:
             with self.assertRaises(RuntimeError) as ctx:
                 self._ensure(sid)
-        self.assertIn("空壳防御", str(ctx.exception))
+        self.assertIn("Native 活跃", str(ctx.exception))
         sdk_mock.Session.resume.assert_not_called()
         sdk_mock.Session.create.assert_not_called()
 
@@ -369,7 +370,7 @@ class TestShellGuard(unittest.TestCase):
         with patch.object(self.ksb, "_sdk") as sdk_mock:
             with self.assertRaises(RuntimeError) as ctx:
                 self._ensure(sid)
-        self.assertIn("空壳防御", str(ctx.exception))
+        self.assertIn("Native 活跃", str(ctx.exception))
         sdk_mock.Session.resume.assert_not_called()
         sdk_mock.Session.create.assert_not_called()
 
@@ -381,7 +382,7 @@ class TestShellGuard(unittest.TestCase):
         try:
             self._ensure(sid)
         except RuntimeError as e:
-            self.assertNotIn("空壳防御", str(e))
+            self.assertNotIn("Native 活跃", str(e))
         except Exception:
             pass  # SDK 未装/其他环境错误均可，关键是非防御拦截
 

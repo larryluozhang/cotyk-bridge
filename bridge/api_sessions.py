@@ -767,7 +767,36 @@ async def get_messages(
     return envelope({"items": items, "raw_count": raw})
 
 
-# ---------- kimi-native-proxy-01：native 会话代理转发 ----------
+# ---------- native-active-lock-01（2026-12-05 owner 立项）：活跃锁检测 ----------
+
+NATIVE_BUSY_CODE = 40913
+NATIVE_BUSY_MSG = "会话在 Native 活跃中，请关闭原生服务后再试"
+
+def _native_active_busy(session_id: str) -> bool:
+    """kimi native 会话是否被 :58627 原生服务活跃占用（2026-12-05 立项）。
+
+    判定口径与 _SdkHandle.ensure 空壳防御同源：kimi_native_lock 锁探针
+    （持锁进程存活=活跃占用；陈旧锁=未占用）+ ~/.kimi-code 档案在场。
+    探针异常按"未知"放行——交给 native 代理路径与 ensure 防御兜底，
+    本函数只做早拦，不替代权威判定。"""
+    try:
+        from . import kimi_native_lock as _knl
+        if _knl.native_holder(session_id) is not None:
+            return True
+        from . import kimi_native_listing as _knlst
+        from . import wire_canonical as _wc
+        if any(n["id"] == session_id for n in _knlst.scan()):
+            return True
+        return _wc.find_session_dir(session_id) is not None
+    except Exception:
+        return False
+
+def _native_busy_registry_cleanup(session_id: str) -> None:
+    """40913 路径清理：把本次请求惰性建出的空壳注册项弹出，绝不残留。"""
+    try:
+        _registry().sessions.pop(session_id, None)
+    except Exception:
+        pass
 
 async def _route_native_prompt(session_id: str, content: list, body: dict):
     """native 会话 → 代理转发原生服务；bridge/SDK 会话 → None（走原路径）。
@@ -908,6 +937,29 @@ async def send_prompt(session_id: str, body: dict):
                     continue
     if not content:
         return envelope({"status": "error"}, code=40000, msg="empty content")
+    # native-active-lock-01（2026-12-05 owner 立项）：打开/发送 native
+    # 会话前检测 :58627 原生服务活跃占用——被占用时明确报错
+    # （code=40913，前端经桥错误透传机制展示），绝不建空壳。
+    # 豁免：origin=bridge_owned / 注册表在册（桥自建同名会话，占用判定
+    # 不适用于桥自有会话——它们本就走 SDK/ACP 正常路径）。
+    if backend.is_kimi() and _native_active_busy(session_id):
+        from . import kimi_native_proxy as _knp0
+        _m = session_meta.get(session_id)
+        _bridge_owned = (_m.get("origin") == "bridge_owned"
+                         or session_id in getattr(_registry(), "sessions", {}))
+        # 原生服务在册（:58627 可达且持有该会话）→ 维持 kimi-native-proxy-01
+        # 代理转发语义（原生持有=原生能续），不拦。
+        _native_reachable = False
+        try:
+            _native_reachable = (
+                _knp0.get_session(session_id) is not None)
+        except Exception:
+            _native_reachable = False
+        if not _bridge_owned and not _native_reachable:
+            return JSONResponse(
+                status_code=409,
+                content=envelope({"status": "native_active"},
+                                 code=NATIVE_BUSY_CODE, msg=NATIVE_BUSY_MSG))
     # kimi-native-proxy-01（2026-11-27 owner e2e 定案）：native 会话续聊
     # 走代理转发原生服务。格式鸿沟实证：SDK 会话（context.jsonl）与
     # native 会话（agents/main/wire.jsonl）不同构，Session.resume(native ID)
@@ -986,12 +1038,23 @@ async def send_prompt(session_id: str, body: dict):
     deny = await _model_gate(eff_model)
     if deny is not None:
         return deny
-    status = await sess.send(
-        content=content,
-        model=eff_model,
-        plan_mode=bool(body.get("plan_mode", False)),
-        permission_mode=eff_mode,
-    )
+    from . import kimi_sdk_backend as _ksb
+    try:
+        status = await sess.send(
+            content=content,
+            model=eff_model,
+            plan_mode=bool(body.get("plan_mode", False)),
+            permission_mode=eff_mode,
+        )
+    except _ksb.NativeSessionBusyError as e:
+        # native-active-lock-01 兜底（2026-12-05）：路由漏判落入 SDK 路径
+        # 被 ensure 空壳防御拦截——明确 40913 信封透传前端，绝不建空壳
+        # 也不 500；弹出本次惰性建出的空壳注册项，不留残留。
+        _native_busy_registry_cleanup(session_id)
+        return JSONResponse(
+            status_code=409,
+            content=envelope({"status": "native_active"},
+                             code=NATIVE_BUSY_CODE, msg=str(e)))
     # 受理即记录实际生效值进 session_meta（会话级运行方式真源）；
     # claude/codex/kimi 的 send 均汇聚此端点，一处记录三端同源。
     session_meta.update(session_id,
