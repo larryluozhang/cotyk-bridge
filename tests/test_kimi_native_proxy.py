@@ -205,8 +205,10 @@ class TestProxyForward(ProxyRouteBase):
         self.assertEqual(self.fake.get_calls, [])
 
     def test_native_lock_holder_proxied_not_409(self):
-        """活跃锁语义修正：锁被 native 持有 → 走代理，不再 409。"""
+        """活跃锁语义修正：锁被 native 持有且原生可达 → 走代理，不再 409。"""
         self._stub_proxy_ok()
+        # 锁在场即原生服务在场——早拦探针口径同步（原生在册→代理）
+        kimi_native_proxy.get_session = lambda sid: {"id": sid}
         self._write_lock(self.SID, os.getpid())  # 当前进程必存活
         resp = self.send(self.SID, dict(self.BODY))
         self.assertEqual(len(self.proxy_calls), 1)
