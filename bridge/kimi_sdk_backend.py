@@ -394,6 +394,23 @@ def adopt_legacy(session_id: str) -> str:
     return LEGACY_CARRY_HEAD + transcript + LEGACY_CARRY_TAIL
 
 
+class NativeSessionBusyError(RuntimeError):
+    """native 会话正被原生服务（:58627）活跃占用——API 层据此回 40913
+    （2026-12-05 owner 立项「native 会话活跃锁检测」）。
+
+    与 _SdkHandle.ensure 内通用 RuntimeError 空壳防御区分：api_sessions
+    send_prompt 对 busy 档必须 HTTP 层明确报错（绝不回落 SDK 建空壳），
+    对普通防御断言维持原 500 语义不变。
+    """
+
+    def __init__(self, session_id: str, pid: int = 0):
+        self.session_id = session_id
+        self.pid = pid
+        pid_txt = f"（pid {pid}）" if pid else ""
+        super().__init__(
+            f"会话在 Native 活跃中{pid_txt}，请关闭原生服务后再试")
+
+
 class _SdkHandle:
     """SDK 会话句柄：lazy 创建/恢复 + spawn 配置记账。
 
@@ -422,10 +439,10 @@ class _SdkHandle:
         # 正常路由下 native 会话在 api_sessions 已被代理分流，走到这里
         # 说明路由失效，必须 loud fail 而非静默空壳。
         from . import kimi_native_listing, kimi_native_lock
-        if kimi_native_lock.native_holder(session_id) is not None:
-            raise RuntimeError(
-                f"空壳防御：native 会话 {session_id} 正被原生进程持有，"
-                "禁止 SDK resume/create（应走 native 代理转发）")
+        _holder = kimi_native_lock.native_holder(session_id)
+        if _holder is not None:
+            raise NativeSessionBusyError(
+                session_id, int(_holder.get("pid") or 0))
         meta = session_meta.get(session_id)
         if meta.get("origin") != "bridge_owned":
             archived = any(n["id"] == session_id
@@ -434,9 +451,9 @@ class _SdkHandle:
                 # 扫描有 TTL 缓存且要求 state+wire 双全；直查目录兜底
                 archived = wire_canonical.find_session_dir(session_id) is not None
             if archived:
-                raise RuntimeError(
-                    f"空壳防御：native 档案会话 {session_id} 禁止 SDK "
-                    "resume/create（应走 native 代理转发）")
+                # 2026-12-05 锁检测扩展：档案在场但锁探针未命中（原生服务
+                # 不持锁/未起）——同样明确报错，绝不静默建空壳。
+                raise NativeSessionBusyError(session_id)
         self.spawn_pending = True
         try:
             # native-resume 接线（2026-11-27 owner 直修）：SDK 会话操作前

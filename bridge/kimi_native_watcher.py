@@ -94,8 +94,18 @@ class NativeWatcher:
         await self.flush()
 
     async def flush(self) -> None:
-        """等待所有在途广播任务落地（测试/停机排水用）。"""
+        """等待所有在途广播任务落地（测试/停机排水用）。
+
+        排水前先剔掉已完成的广播任务：其 done_callback（_pending.discard）
+        可能在主任务被取消收尾时随循环退出而丢失，导致 _pending 残留已完成
+        任务、下方 gather 空等不返回，flush 死循环自旋（watcher 单测实证：
+        stop 时广播与取消竞态 → FlipBroadcastTest 全套跑挂门禁 G0）。"""
         while self._pending:
+            done = [t for t in self._pending if t.done()]
+            if done:
+                self._pending.difference_update(done)
+                if not self._pending:
+                    break
             await asyncio.gather(*list(self._pending), return_exceptions=True)
 
     # ---------- 主循环 ----------
