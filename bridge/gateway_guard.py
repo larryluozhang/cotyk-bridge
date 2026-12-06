@@ -126,6 +126,26 @@ def is_cooldown_message(message: str) -> bool:
     return any(m in msg for m in _COOLDOWN_MARKERS)
 
 
+# zcode shim 授权/套餐错误（2026-12-06 实证）：shim 把"套餐不含该模型"
+# 包装成 assistant 文本回复（error=None），codex 与桥都当成正常完成，账本
+# 只看到"完成但零提交"→ 判 empty_delivery，白烧 attempt（1831755f 508 次+
+# 8686a5f4/09e2a576 24 次实证）。这些不是可自动重试的冷却：模型名与账号
+# 当前 grant 不匹配，重试同一模型必然再失败，必须暴露为 turn 失败交人工。
+_SHIM_AUTH_MARKERS = (
+    "start plan package does not include",
+    "active grant covers",
+    "start plan balance is insufficient",
+    "no active model quota",
+    "providerbusinesserror",
+)
+
+
+def is_shim_auth_error(message: str) -> bool:
+    """assistant 文本是否为 zcode shim 的套餐/授权拒绝（非 429/503 冷却）。"""
+    m = (message or "").lower()
+    return any(k in m for k in _SHIM_AUTH_MARKERS)
+
+
 def check_rollout_tail(thread_id: str) -> dict:
     """检查 rollout 尾行：task_complete 且 error.message 命中冷却特征 → 冷却死亡。
 
@@ -147,6 +167,13 @@ def check_rollout_tail(thread_id: str) -> dict:
         msg = _message_of(payload)
         if is_cooldown_message(msg):
             return {"cooldown": True, "message": msg, "reason": "cooldown"}
+        # 无 error 字段但末条 assistant 文本是 shim 套餐拒绝：按失败上报，
+        # 不能当正常完成（否则账本判 empty_delivery，工人白跑）。
+        last_agent = str(payload.get("last_agent_message") or "")
+        if is_shim_auth_error(msg) or is_shim_auth_error(last_agent):
+            return {"cooldown": False,
+                    "message": msg or last_agent,
+                    "reason": "shim_auth_error"}
         return {"cooldown": False, "message": msg,
                 "reason": "task_complete_no_cooldown"}
     return {"cooldown": False, "message": "", "reason": "no_task_complete"}
@@ -259,6 +286,24 @@ async def on_turn_end(session_id: str, last_prompt: str = "") -> dict:
         tail = await asyncio.get_event_loop().run_in_executor(
             None, check_rollout_tail, session_id)
         verdict.update(tail)
+        if tail.get("reason") == "shim_auth_error":
+            # zcode 套餐/授权拒绝：重试同一模型必然再失败，不续跑；显式告警
+            # 交人工（改 CLI 模型或修账号 grant）。此前被当正常完成 → 账本
+            # 判 empty_delivery，白烧 attempt（2026-12-06 实证）。
+            verdict["action"] = "shim_auth_error_no_retry"
+            _counters["shim_auth_errors"] = _counters.get("shim_auth_errors", 0) + 1
+            log.error("gateway-guard: %s 模型套餐/授权拒绝，不自动续跑：%s",
+                      session_id, str(tail.get("message"))[:200])
+            try:
+                from . import execution_registry
+                await execution_registry.registry._emit(
+                    {"session_id": session_id}, "model_auth_rejected",
+                    {"session_id": session_id,
+                     "message": str(tail.get("message"))[:300],
+                     "note": "zcode 套餐不含所选模型；需人工改 CLI 模型或修 grant"})
+            except Exception:
+                pass
+            return verdict
         if not tail.get("cooldown"):
             # 非冷却死亡：若是正常完成（有真实 assistant 交付），复位连续计数
             if tail.get("reason") == "task_complete_no_cooldown":
