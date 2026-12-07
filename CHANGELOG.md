@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.7.2] - 2026-12-07
+
+### Added
+- kimi 桥会话首条 prompt 前的 memos 回忆注入（ACP/SDK 两路径共用）：
+  kimi ACP 子进程不触发 SessionStart/UserPromptSubmit hook（实证
+  $TMPDIR/memos-hook-stdin.jsonl 无 ACP 条目），claude/codex 由 hook
+  注入的「记忆速览·memos」对 kimi 桥会话缺失。现于桥侧在首条 prompt
+  （last_permission_mode 尚空）转发给 kimi 前，先 POST
+  http://192.168.2.146:8000/product/search（Header Authorization:
+  Bearer，token 读 ~/.claude/mcp/.memos_token；body user_id=daike-user、
+  query=用户消息、mode=fast、top_k=6、readable_cube_ids=daike-user,
+  shared,daike；超时 8 秒），把命中记忆按 metadata.relativity 降序取
+  前 6 拼成「记忆速览·memos」文本块附加到 prompt 前部（格式对齐
+  ~/.claude/hooks/memos-sync.mjs）。检索超时/无命中/异常一律 fail-open
+  直接放行，绝不阻塞对话。
+- 新增 bridge/memos_recall.py（parse_hits/format_block/recall_block）与
+  bridge/api_sessions.py send_prompt 注入接线；tests/test_memos_recall.py
+  9 例覆盖解析/排序/去重/top_k 截断/超时与不可达 fail-open。
+
 ## [1.7.1] - 2026-12-07
 
 ### Fixed
