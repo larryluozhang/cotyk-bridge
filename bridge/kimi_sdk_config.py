@@ -113,6 +113,31 @@ def canonical_model_key(model: str, declared: list[str] | None = None) -> str:
         return "kimi-code/" + m
     return m
 
+def default_sdk_model(declared: list[str] | None = None) -> str:
+    """返回 SDK 会话可解析的默认模型键（config.models 声明过）。
+
+    背景（2026-12-07 LLMNotSet 复发，会话 85363469 实证）：客户端 model 传
+    空串（安卓 1.1.25「跟随 CLI」）或传 CLI 别名（auto:kimi——native 配置
+    default_model 被 build_sdk_config 净化为空）时，SDK 会话拿不到可用 LLM →
+    turn 报「LLM not set」零产出。空/未知别名统一回落桥注册默认。
+    优先 native 配置的 default_model（若为声明键）；否则回落 DEFAULT_MODEL_KEY
+    （kimi-code/kimi-for-coding，官方命名空间必在声明内）。declared 为 None 时
+    现取 native 配置；声明不可得返回空串（SDK 自行报明确错误）。"""
+    keys = declared if declared is not None else kimi_declared_model_keys()
+    if not keys:
+        return ""
+    cfg_default = ""
+    try:
+        data = tomllib.loads(native_config_file().read_bytes().decode("utf-8"))
+        cfg_default = (data.get("default_model") or "").strip()
+    except Exception:
+        pass
+    for cand in (cfg_default, DEFAULT_MODEL_KEY):
+        if cand and cand in keys:
+            return cand
+    return ""
+
+
 def kimi_declared_model_keys() -> list[str] | None:
     """native config.toml 的 [models] 键全量（CLI 原生 model_id，含
     provider 前缀如 kimi-code/kimi-for-coding——上报账本的能力清单

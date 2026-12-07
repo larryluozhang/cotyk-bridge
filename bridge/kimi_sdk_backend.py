@@ -482,9 +482,16 @@ class _SdkHandle:
             # LLMNotSet turn 零产出。初修一律补 kimi-code/ 前缀，但把第三方别名
             # auto:kimi 误写成 kimi-code/auto:kimi 同样查不到（2026-12-04 复发）。
             # 现改为精确命中优先、补前缀兜底（kimi_sdk_config.canonical_model_key）。
+            from . import kimi_sdk_config as _ksc
             if m:
-                from . import kimi_sdk_config as _ksc
                 m = _ksc.canonical_model_key(m) or None
+            # 2026-12-07 LLMNotSet 复发（会话 85363469 实证）：客户端(1.1.25)
+            # model 传空串（跟随 CLI）或传 CLI 别名 auto:kimi 时，m 为 None 或
+            # 非 config.models 声明键 → SDK 无可用 LLM → turn 报「LLM not set」
+            # 零产出（ac9ff16 兜底只覆盖非空且正典可命中的路径）。空/未知别名
+            # 统一回落桥注册默认（声明过、SDK 可解析的键），保住首轮与续聊。
+            if not m or m not in (_ksc.kimi_declared_model_keys() or []):
+                m = _ksc.default_sdk_model() or None
             resumed = await _sdk.Session.resume(
                 _KaosPath(cwd), session_id=session_id, model=m, yolo=yolo)
             if resumed is None:

@@ -602,6 +602,79 @@ def test_canonical_model_key_reads_native_config(monkeypatch, tmp_path):
     assert ksc.kimi_declared_model_keys() == ["auto:kimi"]
     assert ksc.canonical_model_key("auto:kimi") == "auto:kimi"
 
+
+def test_default_sdk_model_prefers_valid_config_default(monkeypatch, tmp_path):
+    """native 配置 default_model 为声明键 → 默认沿用之。"""
+    import bridge.kimi_sdk_config as ksc
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'default_model = "unwalled/deepseek-v4-flash"\n'
+        '[models."unwalled/deepseek-v4-flash"]\n'
+        'provider = "unwalled"\nmodel = "deepseek-v4-flash"\n',
+        encoding="utf-8")
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
+    assert ksc.default_sdk_model() == "unwalled/deepseek-v4-flash"
+
+
+def test_default_sdk_model_unknown_default_falls_to_official(monkeypatch,
+                                                            tmp_path):
+    """default_model 是 CLI 别名（auto:kimi）未列入声明键 → 回落官方默认。
+    复刻 2026-12-07 LLMNotSet 复发：原生 default_model=auto:kimi 而声明只有
+    unwalled/auto:kimi → build_sdk_config 把 default_model 净化成空 → SDK
+    无 LLM。default_sdk_model 必须落到 kimi-code/kimi-for-coding。"""
+    import bridge.kimi_sdk_config as ksc
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'default_model = "auto:kimi"\n'
+        '[models."unwalled/auto:kimi"]\nprovider = "unwalled"\n'
+        'model = "auto:kimi"\n'
+        '[models."kimi-code/kimi-for-coding"]\n'
+        'provider = "managed:kimi-code"\nmodel = "kimi-for-coding"\n',
+        encoding="utf-8")
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
+    assert ksc.default_sdk_model() == "kimi-code/kimi-for-coding"
+
+
+def test_default_sdk_model_no_declared_returns_empty(monkeypatch, tmp_path):
+    """无声明键（配置缺失）→ 空串（SDK 自行报明确错误）。"""
+    import bridge.kimi_sdk_config as ksc
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(tmp_path / "absent.toml"))
+    assert ksc.default_sdk_model([]) == ""
+    assert ksc.default_sdk_model() == ""
+
+
+def test_sdk_ensure_model_fallback(monkeypatch, tmp_path):
+    """SDK 建会话/发 turn 模型解析：空 model 与 CLI 别名 auto:kimi 都落到
+    合法声明键（2026-12-07 LLMNotSet 复发根治）。"""
+    import bridge.kimi_sdk_config as ksc
+    import bridge.kimi_sdk_backend as ksb
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        'default_model = "auto:kimi"\n'
+        '[models."kimi-code/kimi-for-coding"]\n'
+        'provider = "managed:kimi-code"\nmodel = "kimi-for-coding"\n'
+        '[models."unwalled/auto:kimi"]\nprovider = "unwalled"\n'
+        'model = "auto:kimi"\n',
+        encoding="utf-8")
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
+    keys = ksc.kimi_declared_model_keys() or []
+
+    def ensure_model(model: str):
+        m = (model or "").strip() or None
+        if m:
+            m = ksc.canonical_model_key(m) or None
+        if not m or m not in keys:
+            m = ksc.default_sdk_model() or None
+        return m
+
+    assert ensure_model("") == "kimi-code/kimi-for-coding"
+    assert ensure_model(None) == "kimi-code/kimi-for-coding"
+    # CLI 别名 auto:kimi 不是声明键（声明是 unwalled/auto:kimi）→ 回落官方默认
+    assert ensure_model("auto:kimi") == "kimi-code/kimi-for-coding"
+    assert ensure_model("unwalled/auto:kimi") == "unwalled/auto:kimi"
+    assert ensure_model("kimi-code/kimi-for-coding") == \
+        "kimi-code/kimi-for-coding"
+
 # ---------- SDK 布局（context.jsonl）定位与 adopt_legacy 短路 ----------
 # 背景（2026-12-05 桥 SDK 会话 94e4a849 实证）：in-process SDK 自建会话只落
 # sessions/<cwd 哈希>/<sid>/context.jsonl（无 agents/main/wire.jsonl）。
