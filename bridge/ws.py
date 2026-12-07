@@ -343,6 +343,23 @@ async def _send_reset(ws: WebSocket, session_id: str) -> None:
     sess = hub.sessions.get(session_id)
     frames = sess.translator.snapshot_frames() if sess else []
     busy = sess.busy if sess else False
+    if not busy and sess is None:
+        # NATIVE-BUSY：kimi native 会话非桥启动，不在 hub.sessions——忙闲
+        # 真源是原生 activity，与列表端点/session_info/list_prompts 同源
+        # （api_sessions NATIVE-BUSY）。否则进入已在运行的 native 会话时
+        # reset 快照恒报 ended，客户端 onPhase 把侧栏带入的 busy 误清，
+        # 「工作中」永不亮；watcher 只广播翻面，已在跑的 turn 无翻面事件
+        # 可补救（owner 2026-12-07 主控会话实测）。list_session_states
+        # 自带 2s TTL 缓存，订阅路径代价可忽略。
+        from . import backend as _backend
+        if _backend.is_kimi():
+            from . import kimi_native_proxy as _knp
+            try:
+                _st = (await asyncio.to_thread(_knp.list_session_states)).get(session_id) or {}
+                _act = _st.get("activity") or ""
+                busy = bool(_act) and _act != "idle"
+            except Exception:
+                busy = False
     phase = {"kind": "running" if busy else "ended", "stream": ""}
     log = hub.logs[session_id]
     payload = {
