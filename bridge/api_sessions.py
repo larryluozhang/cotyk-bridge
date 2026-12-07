@@ -296,11 +296,20 @@ def _origin_of(m: dict, sid: str) -> str:
 
 
 def _last_run_fields(m: dict) -> dict:
-    """会话级运行方式（session_meta 真源）随列表/详情下发：
-    last_permission_mode / last_model，空串=未知——native 存量会话从未经桥
-    受理 prompt 时保持空，不做臆测回填，由客户端决定回落。"""
-    return {"permission_mode": m.get("last_permission_mode") or "",
-            "model": m.get("last_model") or ""}
+    """会话级运行方式（session_meta 真源）随列表/详情下发。
+
+    model 优先级（FIX-MODEL-ECHO 2026-12-07）：显式选择（meta.model，
+    用户经 profile 端点设置）> 最近受理记录（last_model）。旧实现只报
+    last_model——用户手改模型后、新模型尚未随 prompt 实际受理前，API
+    仍回旧运行值，客户端重进会话显示"改不了"（owner 实证：手选
+    auto:kimi，重进显示 k3——k3 是此前一条显式带 k3 的测试 prompt
+    记下的受理值）。last_model 保留"实际生效记录"语义不动。
+    permission_mode 同理取显式设置优先。空串=未知——native 存量会话
+    从未经桥受理 prompt 且未显式设置时保持空，不做臆测回填。"""
+    return {"permission_mode": (m.get("permission_mode") if m.get(
+                "permission_mode_set") else "") or
+            (m.get("last_permission_mode") or ""),
+            "model": m.get("model") or (m.get("last_model") or "")}
 
 
 @router.get("/sessions")
