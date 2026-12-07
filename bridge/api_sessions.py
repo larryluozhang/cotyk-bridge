@@ -1243,6 +1243,22 @@ def list_prompts(session_id: str, status: str = Query("")):
                                  "active": data.get("active")})
         except Exception:
             pass  # 原生不可达不拖垮端点，回落空态
+    # claude/codex 外部会话（registry 查不到）没有原生状态表可回落，与列表
+    # busy 同源判定（列表对 claude/codex 只用 _registry().busy）：忙则合成
+    # active，否则空态——app 靠 active 字段点亮"工作中"，不忙保持原空态。
+    # 合成 active 的 content text 必须非空（安卓 Api.kt 解析 content 时 text
+    # 为空等效 active=null），否则合成无效。
+    if _registry().busy(session_id):
+        return envelope({
+            "queued": [],
+            "active": {
+                "prompt_id": "external-turn",
+                "user_message_id": "external-turn",
+                "status": "running",
+                "content": [{"type": "text",
+                             "text": "（外部发起的执行中 turn）"}],
+            },
+        })
     return envelope({"queued": [], "active": None})
 
 
