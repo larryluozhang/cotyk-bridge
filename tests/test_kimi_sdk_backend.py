@@ -177,7 +177,8 @@ class FakeHub:
         self.work.append((session_id, busy))
 
 
-def make_session(handle=None, monkeypatch=None, tmp_path=None):
+def make_session(handle=None, monkeypatch=None, tmp_path=None,
+                 dispatch_id=""):
     sess = ksb.KimiSdkSession.__new__(ksb.KimiSdkSession)   # 跳过 hub 单例
     sess.session_id = "s1"
     sess.hub = FakeHub()
@@ -199,7 +200,8 @@ def make_session(handle=None, monkeypatch=None, tmp_path=None):
                                          "worktree_path": "", "title": "t",
                                          "kimi_adapter": "",
                                          "kimi_capabilities": "",
-                                         "kimi_sdk_session_id": ""})
+                                         "kimi_sdk_session_id": "",
+                                         "dispatch_id": dispatch_id})
         monkeypatch.setattr(ksb.session_meta, "update", lambda sid, **kw: None)
     return sess
 
@@ -845,7 +847,8 @@ async def test_turn_timeout_resets_busy_and_drains_queue(monkeypatch, tmp_path,
     """超时 → 标 failed + 复位 busy + 队列继续（不堵后续消息）+ 广播超时事件。"""
     monkeypatch.setenv("KIMI_SDK_TURN_TIMEOUT_S", "0.05")
     handle = SlowHandle()
-    sess = make_session(handle, monkeypatch, tmp_path)
+    sess = make_session(handle, monkeypatch, tmp_path,
+                        dispatch_id="disp-test")
     status = await sess.send([{"type": "text", "text": "恢复 prompt"}],
                              "", False, "manual")
     assert status == "running"
@@ -871,7 +874,8 @@ async def test_turn_timeout_does_not_flush_queue_immediately(monkeypatch,
     """超时轮不吞队列：pending 消息留在队列，等下一次发送/调度续跑。"""
     monkeypatch.setenv("KIMI_SDK_TURN_TIMEOUT_S", "0.05")
     handle = SlowHandle()
-    sess = make_session(handle, monkeypatch, tmp_path)
+    sess = make_session(handle, monkeypatch, tmp_path,
+                        dispatch_id="disp-test")
     await sess.send([{"type": "text", "text": "恢复 prompt"}], "", False,
                     "manual")
     assert await sess.send([{"type": "text", "text": "排队消息"}], "", False,
@@ -896,3 +900,90 @@ async def test_turn_completes_before_timeout_is_untouched(monkeypatch, tmp_path,
               if op.get("op") == "turn.upsert"]
     assert states == ["running", "completed"]
     assert getattr(handle, "cancelled", False) is False
+
+
+# ---------- 看门狗分流（2026-12-08 owner 裁定：只砍账本工人，普通对话不限） ----------
+
+def test_user_turn_timeout_env_defaults_and_override(monkeypatch):
+    monkeypatch.delenv("KIMI_SDK_USER_TURN_TIMEOUT_S", raising=False)
+    assert ksb.user_turn_timeout_s() == 0.0       # 默认关闭=不设限
+    monkeypatch.setenv("KIMI_SDK_USER_TURN_TIMEOUT_S", "42")
+    assert ksb.user_turn_timeout_s() == 42.0
+    monkeypatch.setenv("KIMI_SDK_USER_TURN_TIMEOUT_S", "0")
+    assert ksb.user_turn_timeout_s() == 0.0       # <=0 关闭
+    monkeypatch.setenv("KIMI_SDK_USER_TURN_TIMEOUT_S", "abc")
+    assert ksb.user_turn_timeout_s() == 0.0       # 坏值回落默认（与工人档不同）
+
+
+def test_turn_timeout_for_routes_by_dispatch_id(monkeypatch):
+    """有 dispatch_id=工人时限（600 默认）；空=用户时限（0 默认）。"""
+    monkeypatch.delenv("KIMI_SDK_TURN_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("KIMI_SDK_USER_TURN_TIMEOUT_S", raising=False)
+    assert ksb.turn_timeout_for("disp-1") == 600.0
+    assert ksb.turn_timeout_for("") == 0.0
+    assert ksb.turn_timeout_for("   ") == 0.0     # 空白视作普通对话
+    monkeypatch.setenv("KIMI_SDK_USER_TURN_TIMEOUT_S", "90")
+    assert ksb.turn_timeout_for("") == 90.0       # 管理员可给普通对话加限
+
+
+class SlowCompletingHandle(FakeHandle):
+    """0.3s 后才吐脚本的慢速 handle（比工人看门狗 0.05s 长，但必然完成）。"""
+
+    def run(self, content):
+        self.runs += 1
+        script = list(self.wire_script)
+
+        async def gen():
+            await asyncio.sleep(0.3)
+            for msg in script:
+                yield msg
+        return gen()
+
+
+async def test_user_session_not_timed_out_by_worker_watchdog(
+        monkeypatch, tmp_path, anyio_backend):
+    """普通对话（dispatch_id 空）：工人看门狗（0.05s）不生效，慢轮照跑完。
+
+    2026-12-08 实证场景：owner 手开对话跑整树重建/全量 pytest，单轮超 600s
+    被误杀（审计 6ff5c4a9×2、2559b361×1）——owner 裁定普通对话不设限。
+    """
+    monkeypatch.setenv("KIMI_SDK_TURN_TIMEOUT_S", "0.05")
+    monkeypatch.delenv("KIMI_SDK_USER_TURN_TIMEOUT_S", raising=False)
+    handle = SlowCompletingHandle(
+        wire_script=[FakeWireMsg("TurnBegin"), TextPartMsg("pong"),
+                     FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)   # dispatch_id 默认空
+    await sess.send([{"type": "text", "text": "重活 prompt"}], "",
+                    False, "manual")
+    await _drain(sess, timeout=3.0)
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert states == ["running", "completed"]     # 正常跑完，无 failed
+    assert getattr(handle, "cancelled", False) is False   # 未被看门狗砍
+    assert sess.busy is False
+
+
+async def test_worker_session_still_timed_out_after_split(
+        monkeypatch, tmp_path, anyio_backend):
+    """对照组：同样慢轮，dispatch_id 非空（账本工人）→ 照样被 600s 档砍。
+
+    防回归：分流只豁免普通对话，工人看门狗（12-05 LEGACY_CARRY 僵死 8h
+    事故的产物）必须继续生效。
+    """
+    monkeypatch.setenv("KIMI_SDK_TURN_TIMEOUT_S", "0.05")
+    handle = SlowCompletingHandle(
+        wire_script=[FakeWireMsg("TurnBegin"), TextPartMsg("pong"),
+                     FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path,
+                        dispatch_id="disp-test")
+    await sess.send([{"type": "text", "text": "工人长轮"}], "", False,
+                    "manual")
+    await _drain(sess, timeout=3.0)
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert "failed" in states                     # 工人照旧被砍
+    assert handle.session.cancelled is True       # cancel 委托到 SDK 会话
+    errs = [op["turn"].get("error", "") for op in sess.hub.ops
+            if op.get("op") == "turn.upsert" and op["turn"]["state"] == "failed"]
+    assert "KIMI_SDK_TURN_TIMEOUT_S" in errs[0]   # 工人档提示正确的 env 名
+    assert sess.busy is False                     # busy 复位，队列继续

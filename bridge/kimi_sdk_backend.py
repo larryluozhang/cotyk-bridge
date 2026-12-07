@@ -54,13 +54,17 @@ QUEUE_LIMIT = 10
 
 
 def turn_timeout_s() -> float:
-    """单条 prompt 执行上限（秒）。
+    """单条 prompt 执行上限（秒）——**仅账本派工会话**（dispatch_id 非空）。
 
     2026-12-05 实证：单条 LEGACY_CARRY 恢复 prompt 从 05:18 跑到 13:00+
     （僵死/极慢），busy 恒 True 堵死整条队列——app 每条新消息只入队不执行，
     且会话被判"未送达"。现加看门狗：超时即标 failed + 取消 SDK 运行 +
     复位 busy（队列继续），并向 hub/账本广播超时事件。
-    KIMI_SDK_TURN_TIMEOUT_S 可调；<=0 关闭看门狗（默认 600s）。"""
+    KIMI_SDK_TURN_TIMEOUT_S 可调；<=0 关闭看门狗（默认 600s）。
+
+    2026-12-08 owner 裁定：看门狗只管账本工人。owner 手开的普通对话跑重活
+    （整树重建/全量 pytest）单轮超 600s 属正常，昨夜被误杀 3 刀（审计
+    6ff5c4a9×2、2559b361×1）。普通对话时限见 user_turn_timeout_s()。"""
     raw = os.environ.get("KIMI_SDK_TURN_TIMEOUT_S", "").strip()
     if not raw:
         return 600.0
@@ -68,6 +72,25 @@ def turn_timeout_s() -> float:
         return max(0.0, float(raw))
     except ValueError:
         return 600.0
+
+
+def user_turn_timeout_s() -> float:
+    """普通对话（非账本派工）单轮时限（秒），默认 0=不设限。
+
+    owner 手开对话有人在旁盯着，僵死可手动取消/中断，不需要工人级看门狗；
+    真要防长挂可设 KIMI_SDK_USER_TURN_TIMEOUT_S（<=0 关闭）。"""
+    raw = os.environ.get("KIMI_SDK_USER_TURN_TIMEOUT_S", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 0.0
+
+
+def turn_timeout_for(dispatch_id: str) -> float:
+    """按会话来源路由看门狗：派工→工人时限；普通对话→用户时限（默认关闭）。"""
+    return turn_timeout_s() if (dispatch_id or "").strip() else user_turn_timeout_s()
 
 
 def _utc_now() -> str:
@@ -728,7 +751,16 @@ class KimiSdkSession:
         aggregator = _MessageAggregator(self)
         cancelled = False
         timed_out = False
-        limit = turn_timeout_s()
+        # 看门狗按会话来源分流（2026-12-08 owner 裁定）：账本派工（dispatch_id
+        # 非空）保留 600s 工人时限；owner 手开普通对话默认不设限，跑重活不被砍。
+        try:
+            from . import session_meta as _sm
+            _disp = ((_sm.get(self.session_id) or {}).get("dispatch_id")
+                     or "")
+        except Exception:
+            _disp = ""
+        kind = "worker" if (_disp or "").strip() else "user"
+        limit = turn_timeout_for(_disp)
         try:
             if limit > 0:
                 await asyncio.wait_for(self._consume(aggregator, content),
@@ -737,7 +769,7 @@ class KimiSdkSession:
                 await self._consume(aggregator, content)
         except asyncio.TimeoutError:
             timed_out = True
-            await self._on_turn_timeout(limit)
+            await self._on_turn_timeout(limit, kind, _disp)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -792,13 +824,16 @@ class KimiSdkSession:
         async for msg in self._handle.run(content):
             await aggregator.feed_async(msg)
 
-    async def _on_turn_timeout(self, limit: float) -> None:
+    async def _on_turn_timeout(self, limit: float, kind: str = "worker",
+                               dispatch_id: str = "") -> None:
         """turn 超时处置：广播 failed、取消 SDK 运行、落审计事件（队列续跑）。"""
+        env_name = ("KIMI_SDK_TURN_TIMEOUT_S" if kind == "worker"
+                    else "KIMI_SDK_USER_TURN_TIMEOUT_S")
         await self.hub.broadcast_ops(self.session_id, [
             {"op": "turn.upsert", "turn": {
                 "state": "failed",
                 "error": (f"kimi turn 超时（>{int(limit)}s，"
-                          f"KIMI_SDK_TURN_TIMEOUT_S 可调）——已取消本轮，"
+                          f"{env_name} 可调）——已取消本轮，"
                           "队列继续；长任务请拆分或调大阈值")}}])
         try:
             self._handle.cancel()
@@ -809,6 +844,8 @@ class KimiSdkSession:
             audit.log_event(event="kimi_turn_timeout",
                             endpoint="kimi_sdk_backend",
                             summary=(f"turn timeout sid={self.session_id[:8]} "
+                                     f"kind={kind} "
+                                     f"dispatch_id={dispatch_id or '-'} "
                                      f"limit={int(limit)}s"),
                             session_id=self.session_id,
                             timeout_s=int(limit))
