@@ -318,6 +318,10 @@ def test_compact_kimi_busy_40911(client, monkeypatch):
     class FakeReg:
         sessions = {"s-busy": SimpleNamespace(busy=True, _mode="auto")}
 
+        @staticmethod
+        def get(sid):
+            return FakeReg.sessions[sid]
+
     monkeypatch.setattr(backend_mod, "registry", lambda: FakeReg())
     monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
     import bridge.api_sessions as api_sessions_mod
@@ -353,6 +357,10 @@ def test_compact_kimi_sdk_soul_ok(client, monkeypatch):
 
     class FakeReg:
         sessions = {"s-ok": FakeSess()}
+
+        @staticmethod
+        def get(sid):
+            return FakeReg.sessions[sid]
 
     monkeypatch.setattr(backend_mod, "registry", lambda: FakeReg())
     monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)

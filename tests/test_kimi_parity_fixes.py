@@ -137,14 +137,19 @@ class ForkCompactTest(unittest.TestCase):
         self.assertEqual(res["code"], 40911)
         self.assertIn("不支持 fork", res["msg"])
 
-    def test_compact_not_activated(self):
-        """SDK 会话未激活（registry 无档）→ 40911 提示先发送消息。
-
-        2026-12-08 SDK 路径补全：不再一律「不支持 compact」（此前显式
-        拒绝致 app /compact 全被拒）；未激活档仍 40911 但语义不同。"""
-        res = asyncio.run(api_sessions.compact_session("s1"))
+    def test_compact_busy_rejected(self):
+        """SDK 会话 busy → 40911 提示稍后再压（2026-12-08 SDK 路径补全：
+        不再一律「不支持 compact」；未激活会话走 registry.get 惰性恢复）。"""
+        from types import SimpleNamespace
+        old_registry = self._backend.registry
+        self._backend.registry = lambda: SimpleNamespace(
+            get=lambda sid: SimpleNamespace(busy=True, _mode="auto"))
+        try:
+            res = asyncio.run(api_sessions.compact_session("s1"))
+        finally:
+            self._backend.registry = old_registry
         self.assertEqual(res["code"], 40911)
-        self.assertIn("未激活", res["msg"])
+        self.assertIn("忙碌", res["msg"])
 
 
 class GetMessagesNoArchiveTest(unittest.TestCase):

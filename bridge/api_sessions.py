@@ -1291,7 +1291,9 @@ async def compact_session(session_id: str):
         # SDK 会话（bridge_owned）：直连常驻 SDK soul 的 compact_context
         # （2026-12-08——此前显式 40911「不支持」，app /compact 全被拒；
         # 与 CLI /compact 同口径：soul.compact_context(manual=True)）。
-        sess = _registry().sessions.get(session_id)
+        # registry.get 惰性建档（与 prompts 路由同口径），重启后未激活
+        # 会话也能 resume 后压缩，而非 40911 拒收。
+        sess = _registry().get(session_id)
         if sess is None:
             return envelope({}, code=40911,
                             msg="会话未激活，先发送任意消息再 /compact")
