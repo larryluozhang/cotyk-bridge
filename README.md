@@ -122,3 +122,26 @@ app 侧 kimi 会话统一走 **mac:9102**（cotyk-bridge 门面，
   `docs/kimi-bridge-unify-sop.md`
 - 三桥能力对照与 `KIMI_CLI_ADAPTER` 回退开关：`docs/kimi-sdk-bridge.md`
 - 变更记录：`CHANGELOG.md`
+
+## 运维：kimi SDK venv 补丁（2026-12-08，FIX-SELECT-TOOLS-400）
+
+mac 原生 daemon 2.9.0 会注入动态工具加载工具 `select_tools`，其参数 schema
+顶层缺 `type:"object"`。kosong（`kosong>=0.53,<0.54`，装于 SDK venv
+`~/.venvs/kimi-sdk`）的 `ensure_property_types` 原设计只补嵌套 property 的
+type、不碰顶层，导致该 schema 原样透传给 Kimi → HTTP 400
+`tools.function.parameters.type is required and must be "object"`。
+
+`scripts/patch-kosong-toptype.py` 为幂等补丁脚本，给外层 schema 缺 `type`
+时补 `"type": "object"`（只在外层缺 type 时补，不破坏既有语义）。**venv 被
+pip 升级覆盖后需重跑**。
+
+```bash
+python3 scripts/patch-kosong-toptype.py            # 自动探测 ~/.venvs/kimi-sdk
+python3 scripts/patch-kosong-toptype.py --venv /path/to/venv
+```
+
+- 已自动在 `~/.venvs/kimi-sdk` 生效（kosong 0.53.0，备份
+  `jsonschema.py.bak-0.53.0` / `jsonschema.py.bak-toptype`）。
+- 桥（9102）重启后 SDK 路径即免疫；上游 issue 跟踪见
+  MoonshotAI/kimi-code（root-cause 根治，select_tools 注入处补顶层 type）。
+- 关停开关结论见 `docs/kimi-select-tools-toggle.md`（若上游无开关）。
