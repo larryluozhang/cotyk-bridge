@@ -1124,10 +1124,82 @@ async def steer_prompts(session_id: str, body: dict):
     return envelope({"steered": True, "prompt_ids": steered})
 
 
+async def _native_action_call(session_id: str, what: str, fn):
+    """native 会话动作统一转发 + 错误映射（:abort 模式，与
+    api_interact.abort_session 同构，2026-12-07 提取供
+    compact/fork/undo/archive/restore 共用）。
+
+    fn：无参 callable，worker 线程执行（kimi_native_proxy 为同步 HTTP）。
+    返回 (parsed, None) 成功；(None, 响应) 失败。映射：连接失败→503/50301；
+    原生 5xx→HTTP e.status + 50201；4xx / 200 包业务错误码→透传原生
+    code（int 时，如 compact 空历史 40910、undo 越界 40911）否则 40001，
+    msg 透传——绝不假成功。
+    """
+    from . import kimi_native_proxy
+    try:
+        _status, parsed = await asyncio.to_thread(fn)
+    except kimi_native_proxy.NativeProxyError as e:
+        log = logging.getLogger("uvicorn")
+        if e.status is None:
+            log.warning("native %s unreachable for %s: %s",
+                        what, session_id, e.detail)
+            return None, JSONResponse(
+                status_code=503,
+                content=envelope({"status": "native_unreachable"},
+                                 code=50301,
+                                 msg=f"原生 kimi 服务不可达，{what} 暂时"
+                                     "无法执行，请稍后重试"))
+        if e.status >= 500:
+            log.warning("native %s %s for %s: %s",
+                        what, e.status, session_id, e.detail)
+            return None, JSONResponse(
+                status_code=e.status,
+                content=envelope(
+                    {"status": "native_error", "native_status": e.status},
+                    code=50201,
+                    msg=f"原生 kimi 服务错误（{e.status}）"))
+        # 原生拒绝（4xx / 200 包业务错误码）：透传原生 code 与 msg
+        parsed_err = getattr(e, "parsed", None) or {}
+        native_msg = parsed_err.get("msg") or e.detail
+        native_code = parsed_err.get("code")
+        code = (native_code if isinstance(native_code, int) and native_code
+                else 40001)
+        return None, envelope(code=code, msg=native_msg)
+    return parsed, None
+
+
 @router.post("/sessions/{session_id}:undo")
 async def undo_session(session_id: str, body: dict):
     count = int((body or {}).get("count", 1))
-    if backend.is_codex() or backend.is_kimi():
+    if backend.is_codex():
+        ok, msg = await backend.undo(session_id, count)
+        return envelope({"msg": msg}, code=0 if ok else 40911, msg="" if ok else msg)
+    if backend.is_kimi():
+        # NATIVE-ACTIONS 2026-12-07：native 会话转发原生 :undo（实测原生
+        # 只收 turn_id——桥契约 count 映射为倒数第 count 个 turn；越
+        # compaction 边界等拒绝由原生 msg 透传，绝不假成功）。
+        if is_native_session(session_id):
+            from . import kimi_native_proxy
+
+            def _undo():
+                turns = kimi_native_proxy.list_turns(session_id)
+                if count < 1 or count > len(turns):
+                    err = kimi_native_proxy.NativeProxyError(
+                        200, b"",
+                        f"可撤销轮数不足（原生现有 {len(turns)} 轮，"
+                        f"请求撤销 {count} 轮）")
+                    err.parsed = {"code": 40911, "msg": err.detail}  # type: ignore[attr-defined]
+                    raise err
+                turn_id = turns[-count].get("turn_id") or ""
+                return kimi_native_proxy.run_session_action(
+                    session_id, "undo", {"turn_id": turn_id})
+
+            parsed, err = await _native_action_call(session_id, "undo", _undo)
+            if err is not None:
+                return err
+            removed = ((parsed.get("data") or {}).get("removed_turn_ids")
+                       if isinstance(parsed, dict) else None) or []
+            return envelope({"msg": f"已撤销 {len(removed)} 轮"})
         ok, msg = await backend.undo(session_id, count)
         return envelope({"msg": msg}, code=0 if ok else 40911, msg="" if ok else msg)
     sess = _registry().sessions.get(session_id)
@@ -1147,8 +1219,22 @@ async def fork_session(session_id: str):
                         code=0 if new_id else 40404,
                         msg="" if new_id else "fork 失败")
     if backend.is_kimi():
-        # FIX-20261121-7：显式拒绝，替代落入 claude jsonl 路径返回的
-        # 误导性 40404"会话不存在"（对齐 undo 的 kimi 先例）
+        # NATIVE-ACTIONS 2026-12-07：native 会话转发原生 :fork（实测原生
+        # 支持，data 即新会话 dict）；SDK 会话保持显式拒绝（FIX-20261121-7
+        # 先例：优于落入 claude jsonl 路径的误导性 40404）。
+        if is_native_session(session_id):
+            from . import kimi_native_proxy
+            parsed, err = await _native_action_call(
+                session_id, "fork",
+                lambda: kimi_native_proxy.run_session_action(
+                    session_id, "fork"))
+            if err is not None:
+                return err
+            data = (parsed.get("data") or {}) if isinstance(parsed, dict) else {}
+            new_id = data.get("id") or ""
+            if not new_id:
+                return envelope({}, code=50201, msg="原生 fork 未返回新会话 id")
+            return envelope({"id": new_id, "new_session_id": new_id})
         return envelope({}, code=40911, msg="kimi 会话不支持 fork")
     sess = _registry().sessions.get(session_id)
     if sess and sess.busy:
@@ -1176,8 +1262,19 @@ async def compact_session(session_id: str):
         await backend.compact(session_id)
         return envelope({})
     if backend.is_kimi():
-        # FIX-20261121-7：显式拒绝，替代落入 claude headless 路径返回的
-        # 误导性 40910"空历史无法 compact"（kimi 会话无 claude jsonl）
+        # NATIVE-ACTIONS 2026-12-07：native 会话转发原生 :compact（实测
+        # 原生支持，wire 落 full_compaction.begin/complete 痕迹——owner
+        # 实测 /compact 不可用的根治）；SDK 会话保持显式拒绝
+        # （FIX-20261121-7 先例：优于落入 claude headless 路径的 40910）。
+        if is_native_session(session_id):
+            from . import kimi_native_proxy
+            _parsed, err = await _native_action_call(
+                session_id, "compact",
+                lambda: kimi_native_proxy.run_session_action(
+                    session_id, "compact"))
+            if err is not None:
+                return err
+            return envelope({})
         return envelope({}, code=40911, msg="kimi 会话不支持 compact")
     if not jsonl_store.find_session_file(session_id):
         return envelope({}, code=40910, msg="空历史无法 compact")
@@ -1195,6 +1292,19 @@ async def archive_session(session_id: str):
     if backend.is_codex():
         await backend.archive(session_id)
         return envelope({})
+    if backend.is_kimi() and is_native_session(session_id):
+        # NATIVE-ACTIONS 2026-12-07：native 归档转发原生 :archive（修复前
+        # 只写桥 meta——桥列表消失但原生/CLI 侧仍活跃，半生效）；meta 同步
+        # 置位（桥列表以 meta 为驱动），两侧一致才报成功，原生失败即报错。
+        from . import kimi_native_proxy
+        _parsed, err = await _native_action_call(
+            session_id, "archive",
+            lambda: kimi_native_proxy.run_session_action(
+                session_id, "archive"))
+        if err is not None:
+            return err
+        session_meta.update(session_id, archived=True)
+        return envelope({})
     session_meta.update(session_id, archived=True)
     return envelope({})
 
@@ -1202,7 +1312,11 @@ async def archive_session(session_id: str):
 @router.post("/sessions/{session_id}:delete")
 def delete_session(session_id: str):
     """bridge-only：软删除会话（session_meta.deleted 标志，幂等）；
-    jsonl/线程数据不动，可经 :restore 恢复。官方 kimi 服务端无此端点。"""
+    jsonl/线程数据不动，可经 :restore 恢复。官方 kimi 服务端无此端点。
+
+    NATIVE-ACTIONS 2026-12-07：原生 :delete 实测为**硬删除**（会话立即
+    40401，/sessions:restore 救不回），与桥软删除语义不同构——刻意不
+    转发，native 会话删除仅落桥 meta（原生档案保留，:restore 可恢复）。"""
     known = session_meta.exists(session_id)
     if not known and not backend.is_codex():
         known = bool(jsonl_store.find_session_file(session_id))
@@ -1213,10 +1327,23 @@ def delete_session(session_id: str):
 
 
 @router.post("/sessions/{session_id}:restore")
-def restore_session(session_id: str):
-    """bridge-only：恢复会话（清除 deleted 与 archived 标志）"""
+async def restore_session(session_id: str):
+    """bridge-only：恢复会话（清除 deleted 与 archived 标志）。
+
+    NATIVE-ACTIONS 2026-12-07：native 会话的归档修复后双写（原生+meta），
+    恢复需同步解除原生归档（/sessions:restore，实测幂等）；桥软删
+    （meta.deleted）从未动过原生数据，仅清 meta 不转发。"""
     if not session_meta.exists(session_id):
         return envelope({}, code=40404, msg="会话不存在")
+    m = session_meta.get(session_id)
+    if (backend.is_kimi() and not m.get("deleted")
+            and is_native_session(session_id)):
+        from . import kimi_native_proxy
+        _parsed, err = await _native_action_call(
+            session_id, "restore",
+            lambda: kimi_native_proxy.restore_sessions([session_id]))
+        if err is not None:
+            return err
     session_meta.update(session_id, deleted=False, archived=False, deleted_at=0.0)
     return envelope({})
 

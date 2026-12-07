@@ -304,6 +304,88 @@ def cancel_session(session_id: str) -> tuple[int, dict]:
     return status, parsed
 
 
+def _checked(status: int, body: bytes) -> tuple[int, dict]:
+    """统一错误语义（与 send_prompt/steer_prompts/cancel_session 一致）：
+    5xx / 4xx / HTTP 200 包业务错误码（code!=0，原生实测一律 200 包错误）
+    均抛 NativeProxyError（带 parsed 供调用方透传原生 code/msg）。"""
+    try:
+        parsed = json.loads(body) if body else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    if status >= 500:
+        raise NativeProxyError(status, body, f"原生服务 {status}")
+    if status >= 400:
+        err = NativeProxyError(status, body,
+                               parsed.get("msg") or f"原生服务 {status}")
+        err.parsed = parsed  # type: ignore[attr-defined]
+        raise err
+    if isinstance(parsed, dict) and parsed.get("code") not in (0, None):
+        err = NativeProxyError(200, body,
+                               parsed.get("msg") or "原生服务业务错误")
+        err.parsed = parsed  # type: ignore[attr-defined]
+        raise err
+    return status, parsed
+
+
+def run_session_action(session_id: str, action: str,
+                       payload: dict | None = None) -> tuple[int, dict]:
+    """转发会话动作到原生服务 POST /api/v1/sessions/{sid}:{action}。
+
+    NATIVE-ACTIONS 2026-12-07（openapi + 探针会话实测，CLI 2.7.x）：
+    - :compact 支持——成功 wire.jsonl 落 full_compaction.begin/complete +
+      context.apply_compaction；空历史回 200 包 40910"No messages to
+      compact"；
+    - :fork 支持——data 即新会话 dict（含新 id）；
+    - :undo 支持但只收 turn_id（桥 count 语义由调用方映射）；越过
+      compaction 边界回 200 包 40911；
+    - :archive 支持（archived:true）；恢复走集合端点 /sessions:restore；
+    - :delete 是**硬删除**（会话直接 40401，:restore 救不回）——与桥
+      :delete 软删除语义不同构，禁止经本函数转发 delete；
+    - 另有 :cancel/:reload/:takeover/:wait（:cancel 见 cancel_session）。
+    """
+    status, body = _request(
+        "POST", f"/api/v1/sessions/{session_id}:{action}", payload or {})
+    return _checked(status, body)
+
+
+def restore_sessions(session_ids: list) -> tuple[int, dict]:
+    """原生恢复（解除归档）POST /api/v1/sessions:restore {ids}。
+
+    实测幂等（未归档会话 ok:true）；逐项结果里 ok:false（如会话原生侧
+    已不存在 40401）折叠为 NativeProxyError 透传该项 code/message——
+    绝不把逐项失败当整体成功。
+    """
+    status, body = _request("POST", "/api/v1/sessions:restore",
+                            {"ids": list(session_ids)})
+    status, parsed = _checked(status, body)
+    results = ((parsed.get("data") or {}).get("results")) or []
+    for item in results:
+        if isinstance(item, dict) and item.get("ok") is False:
+            error = item.get("error") or {}
+            err = NativeProxyError(
+                200, body,
+                error.get("message") or "原生 restore 单项失败")
+            err.parsed = {"code": error.get("code"),  # type: ignore[attr-defined]
+                          "msg": error.get("message") or ""}
+            raise err
+    return status, parsed
+
+
+def list_turns(session_id: str, page_size: int = 200) -> list:
+    """原生 turn 列表（最新页，时间正序，实测默认即最新页）。
+
+    用于桥 :undo 的 count → 原生 turn_id 映射（原生 :undo 只收 turn_id）。
+    失败抛 NativeProxyError（调用方按代理错误语义映射，绝不假成功）。
+    """
+    status, body = _request(
+        "GET",
+        f"/api/v1/sessions/{session_id}/agents/main/turns"
+        f"?page_size={min(max(int(page_size), 1), 200)}",
+        timeout=10.0)
+    _status, parsed = _checked(status, body)
+    return ((parsed.get("data") or {}).get("turns")) or []
+
+
 _states_cache: tuple[float, dict] = (0.0, {})
 _STATES_TTL = 2.0  # 秒；双端轮询列表时防抖，原生侧代价一次本地 HTTP
 

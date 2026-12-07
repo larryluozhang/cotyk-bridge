@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.7.0] - 2026-12-07
+
+### Fixed
+- NATIVE-ACTIONS：kimi native 会话动作端点按 :abort 模式（581fec8）补
+  代理转发，根治 owner 实测「/compact 都不行」——修复前 :compact/:fork/
+  :undo 对 native 一律 40911「kimi 会话不支持」，:archive/:restore 只写
+  桥 meta 半生效（桥列表消失但原生/CLI 侧依旧）。原生（kimi-code CLI
+  2.7.x，openapi+探针会话实测）支持 :compact（wire 落
+  full_compaction.begin/complete + context.apply_compaction）、:fork、
+  :undo（只收 turn_id，桥 count 映射为倒数第 N 轮）、:archive 与
+  /sessions:restore（幂等），现全部转发真生效；原生拒绝（HTTP 200 包
+  业务错误码，如 compact 空历史 40910、undo 越 compaction 边界 40911）
+  透传原生 code+msg，绝不假成功。:delete 原生为硬删除（不可恢复）与桥
+  软删除语义不同构，刻意不转发（代码注释记档）。SDK bridge_owned 会话
+  保持显式 40911 拒绝不变。
+- 新增 bridge/kimi_native_proxy.py：run_session_action / restore_sessions
+  （逐项 ok:false 折叠为错误）/ list_turns / _checked 统一错误语义；
+  bridge/api_sessions.py：_native_action_call 共享转发+错误映射
+  （503/50301、5xx→50201、4xx 与 200 包错误码透传原生 code）。
+- tests/test_native_actions.py：25 例覆盖转发/拒绝/映射/回退/meta 一致性。
+
 ## [1.6.5] - 2026-12-06
 
 ### Fixed
