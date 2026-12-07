@@ -1000,23 +1000,6 @@ async def send_prompt(session_id: str, body: dict):
             first_txt = _first_txt
             if first_txt:
                 session_meta.update(session_id, title=first_txt.split("\n")[0][:30])
-        # ACP/SDK 会话不触发 kimi memos hook（实证 $TMPDIR/memos-hook-stdin.jsonl
-        # 无 ACP 条目），claude/codex 由 hook 注入的「记忆速览·memos」对 kimi
-        # 桥会话缺失。首条 prompt（last_permission_mode 尚空）在转发给 kimi
-        # 前于桥侧补一次 memos 回忆注入；fail-open——检索超时/无命中/异常一律
-        # 放行，绝不阻塞或阻断对话。
-        if not m.get("last_permission_mode"):
-            from . import memos_recall
-            _recall = await asyncio.to_thread(
-                memos_recall.recall_block, _first_txt)
-            if _recall:
-                for _i, _b in enumerate(content):
-                    if _b.get("type") == "text":
-                        content[_i] = {**_b,
-                                       "text": _recall + "\n" + _b.get("text", "")}
-                        break
-                else:
-                    content.insert(0, {"type": "text", "text": _recall})
     sess = _registry().get(session_id)
     # prompt 显式带 > 桥 meta（app 显式设置过）> manual（SDK 会话无 CLI 侧）
     _meta = session_meta.get(session_id)
@@ -1295,8 +1278,7 @@ async def compact_session(session_id: str):
     if backend.is_kimi():
         # NATIVE-ACTIONS 2026-12-07：native 会话转发原生 :compact（实测
         # 原生支持，wire 落 full_compaction.begin/complete 痕迹——owner
-        # 实测 /compact 不可用的根治）；SDK 会话保持显式拒绝
-        # （FIX-20261121-7 先例：优于落入 claude headless 路径的 40910）。
+        # 实测 /compact 不可用的根治）。
         if is_native_session(session_id):
             from . import kimi_native_proxy
             _parsed, err = await _native_action_call(
@@ -1306,7 +1288,27 @@ async def compact_session(session_id: str):
             if err is not None:
                 return err
             return envelope({})
-        return envelope({}, code=40911, msg="kimi 会话不支持 compact")
+        # SDK 会话（bridge_owned）：直连常驻 SDK soul 的 compact_context
+        # （2026-12-08——此前显式 40911「不支持」，app /compact 全被拒；
+        # 与 CLI /compact 同口径：soul.compact_context(manual=True)）。
+        sess = _registry().sessions.get(session_id)
+        if sess is None:
+            return envelope({}, code=40911,
+                            msg="会话未激活，先发送任意消息再 /compact")
+        if getattr(sess, "busy", False):
+            return envelope({}, code=40911, msg="会话忙碌中，稍后再 /compact")
+        try:
+            cfg = getattr(sess._handle, "cfg", None) or (
+                "", getattr(sess, "_mode", None) or "auto")
+            await sess.ensure_proc(cfg[0], cfg[1], False)
+            soul = getattr(getattr(sess._handle.session, "_cli", None),
+                           "soul", None)
+            if soul is None:
+                raise RuntimeError("SDK soul 未就绪")
+            await soul.compact_context(manual=True)
+        except Exception as e:
+            return envelope({}, code=50001, msg=f"compact 失败:{e}")
+        return envelope({})
     if not jsonl_store.find_session_file(session_id):
         return envelope({}, code=40910, msg="空历史无法 compact")
     from .ledger_token import scrub_credentials_env

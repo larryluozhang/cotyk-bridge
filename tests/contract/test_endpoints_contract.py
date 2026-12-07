@@ -301,3 +301,64 @@ def test_approvals_and_questions_empty(client):
 
 def test_abort_nonexistent_session_is_silent_success(client):
     assert _ok(client.post("/api/v1/sessions/ghost:abort", headers=AUTH)) == {}
+
+
+# ---- :compact（app /compact 斜杠命令；2026-12-08 SDK 路径补全）----
+
+def test_compact_claude_empty_history_40910(client):
+    """claude 后端无档会话 → 既有 40910 空历史路径（本仓 claude 测试环境）。"""
+    body = _code(client.post("/api/v1/sessions/ghost:compact", headers=AUTH))
+    assert body["code"] == 40910
+
+
+def test_compact_kimi_busy_40911(client, monkeypatch):
+    from types import SimpleNamespace
+    import bridge.backend as backend_mod
+
+    class FakeReg:
+        sessions = {"s-busy": SimpleNamespace(busy=True, _mode="auto")}
+
+    monkeypatch.setattr(backend_mod, "registry", lambda: FakeReg())
+    monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
+    import bridge.api_sessions as api_sessions_mod
+    monkeypatch.setattr(api_sessions_mod, "is_native_session",
+                        lambda sid: False)
+    body = _code(client.post("/api/v1/sessions/s-busy:compact", headers=AUTH))
+    assert body["code"] == 40911
+    assert "忙碌" in body["msg"]
+
+
+def test_compact_kimi_sdk_soul_ok(client, monkeypatch):
+    from types import SimpleNamespace
+    import bridge.backend as backend_mod
+
+    calls = {}
+
+    class FakeSoul:
+        async def compact_context(self, *, manual=False,
+                                  custom_instruction=""):
+            calls["manual"] = manual
+
+    class FakeHandle:
+        cfg = ("m1", "auto")
+        session = SimpleNamespace(_cli=SimpleNamespace(soul=FakeSoul()))
+
+    class FakeSess:
+        busy = False
+        _mode = "auto"
+        _handle = FakeHandle()
+
+        async def ensure_proc(self, model, permission_mode, plan_mode):
+            calls["cfg"] = (model, permission_mode)
+
+    class FakeReg:
+        sessions = {"s-ok": FakeSess()}
+
+    monkeypatch.setattr(backend_mod, "registry", lambda: FakeReg())
+    monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
+    import bridge.api_sessions as api_sessions_mod
+    monkeypatch.setattr(api_sessions_mod, "is_native_session",
+                        lambda sid: False)
+    assert _ok(client.post("/api/v1/sessions/s-ok:compact", headers=AUTH)) == {}
+    assert calls["manual"] is True
+    assert calls["cfg"] == ("m1", "auto")
