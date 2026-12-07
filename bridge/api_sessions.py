@@ -995,6 +995,23 @@ async def send_prompt(session_id: str, body: dict):
             first_txt = _first_txt
             if first_txt:
                 session_meta.update(session_id, title=first_txt.split("\n")[0][:30])
+        # ACP/SDK 会话不触发 kimi memos hook（实证 $TMPDIR/memos-hook-stdin.jsonl
+        # 无 ACP 条目），claude/codex 由 hook 注入的「记忆速览·memos」对 kimi
+        # 桥会话缺失。首条 prompt（last_permission_mode 尚空）在转发给 kimi
+        # 前于桥侧补一次 memos 回忆注入；fail-open——检索超时/无命中/异常一律
+        # 放行，绝不阻塞或阻断对话。
+        if not m.get("last_permission_mode"):
+            from . import memos_recall
+            _recall = await asyncio.to_thread(
+                memos_recall.recall_block, _first_txt)
+            if _recall:
+                for _i, _b in enumerate(content):
+                    if _b.get("type") == "text":
+                        content[_i] = {**_b,
+                                       "text": _recall + "\n" + _b.get("text", "")}
+                        break
+                else:
+                    content.insert(0, {"type": "text", "text": _recall})
     sess = _registry().get(session_id)
     # prompt 显式带 > 桥 meta（app 显式设置过）> manual（SDK 会话无 CLI 侧）
     _meta = session_meta.get(session_id)
