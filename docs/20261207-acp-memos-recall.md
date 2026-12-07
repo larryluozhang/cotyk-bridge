@@ -1,16 +1,16 @@
 # 20261207 kimi 桥 ACP 会话 memos 回忆注入 —— 阶段一实测 + 阶段二实现报告
 
-日期：2026-12-07
-桥：kimi 9102（launchd `com.cherrot.kimi-bridge`，工作目录 `/Users/cherrot/cotyk-bridge`，
-`BRIDGE_BACKEND=kimi`，适配器=SDK（kimi-agent-sdk in-process），SDK 底层子进程驱动 kimi CLI）。
-hook：`~/.kimi-code/hooks/memos-sync.mjs`，配置 `MEMOS_HOOK_DEBUG=1`，
-每触发一次会把 stdin 追加到 `$TMPDIR/memos-hook-stdin.jsonl`。
+- 日期：2026-12-07
+- 桥：kimi 9102（launchd `com.cherrot.kimi-bridge`，工作目录 `/Users/cherrot/cotyk-bridge`，
+  `BRIDGE_BACKEND=kimi`，适配器=SDK（kimi-agent-sdk in-process），SDK 底层子进程驱动 kimi CLI）。
+- hook：`~/.kimi-code/hooks/memos-sync.mjs`，配置 `MEMOS_HOOK_DEBUG=1`，
+  每触发一次会把 stdin 追加到 `$TMPDIR/memos-hook-stdin.jsonl`。
 
 ## 阶段一 实测定性：kimi ACP 模式是否触发 memos hook
 
 ### 方法
-1. 通过桥 API（`http://127.0.0.1:9102`，Bearer 桥 token）创建一个测试会话。
-2. 向该会话发一条含明确检索词的消息（询问 memos 里 FreeLLMAPI 部署位置）。
+1. 通过桥 API（`http://127.0.0.1:9102`，Bearer 桥 token）创建测试会话。
+2. 向会话发一条含明确检索词的消息（询问 memos 里 FreeLLMAPI 部署位置）。
 3. 等待 turn 完成。
 4. 检查 `$TMPDIR/memos-hook-stdin.jsonl` 是否新增该会话的
    `SessionStart` / `UserPromptSubmit` 记录。
@@ -43,10 +43,11 @@ poll 9 17:10:38 busy=False hook=     157
 会话消息（确认真实 kimi 会话，assistant 给出正确检索答案）：
 ```
 --- assistant ---
-FreeLLMAPI 部署在 **work-memos 服务器（146）**：内网地址是 192.168.2.146，Tailscale 地址是 100.111.255.71，**端口为 3001**；...
+FreeLLMAPI 部署在 **work-memos 服务器（146）**：内网地址是 192.168.2.146，
+Tailscale 地址是 100.111.255.71，**端口为 3001**；...
 ```
 
-发送前后 hook 文件行数与条目核查：
+发送前后 hook 文件条目核查：
 ```
 $ grep -c "495fa048" $TMPDIR/memos-hook-stdin.jsonl
 0
@@ -63,8 +64,8 @@ DeliverPending sid= None
 **kimi ACP 模式不触发 hooks。**
 桥会话（ACP/SDK 子进程驱动的 kimi CLI）`SessionStart` 与 `UserPromptSubmit`
 hook 均未触发：测试会话 `495fa048` 全程（建会话→发消息→turn 完成）hook 文件
-行数恒为 157、无任何该会话的条目；文件末条仍是更早 codex 测试的 `abc123`
-条目。与任务背景“已实证 ACP 会话不触发 SessionStart hook”一致。
+行数恒为 157、无任何该会话条目；文件末条仍是更早 codex 测试的 `abc123` 条目。
+与任务背景“已实证 ACP 会话不触发 SessionStart hook”一致。
 
 ## 阶段二 实现 memos 检索注入（fail-open）
 
@@ -96,12 +97,21 @@ memos 检索注入。
 - 模块级自测：真实 `recall_block("FreeLLMAPI 部署在哪个主机、哪个端口？")`
   返回含 `【记忆速览·memos】` 锚点的注入块（命中 `FreeLLMAPI 项目…部署在
   work-memos 服务器…`）；不可达地址/缺 token/短查询均 `""` fail-open。
-- 部署：`origin main` 与 `github main` 双推至 `4513209`；mac `com.cherrot.kimi-bridge`
-  launchd 已重启（PID 57873→83797）加载新代码。
+- 部署：`origin main` 与 `github main` 双推（`4513209` → `337eba4`）；146
+  `kimi-bridge.service` 已重启（Main PID 276536→2602651，version=1.7.2）。
 - 禁区遵守：未改审批通道与权限逻辑；未碰 zcode-shim；未碰 ZCode app 配置；
   检索注入 fail-open。
 
 ## 说明
-- 检索注入仅对桥会话生效（claude/codex 由既有 hook 负责，不做二次注入）。
-- memos fast 检索稳态约 8–13s，8s 超时下偶发超时即 fail-open 放行——符合
-  任务“超时 8 秒、任何异常直接放行不阻塞对话”的显式约定。
+- 检索注入仅对 kimi 桥会话生效（claude/codex 由既有 hook 负责，不做二次注入）。
+- memos fast 检索稳态约 8–13s（hook 注释）；实测 mac 本机 3.5–7.4s 可命中、
+  146 需 ~19s。8s 超时下 146 会常态超时即 fail-open 放行（不阻塞对话）——
+  符合任务“超时 8 秒、任何异常直接放行不阻塞对话”的显式约定；mac 侧可正常
+  命中注入。若需 146 更可靠命中，可调 `MEMOS_RECALL_TIMEOUT_S` 环境变量。
+- 146 部署验证：`kimi-bridge.service`（port 9102，BRIDGE_BACKEND=kimi）重启后
+  memos_recall 导入 OK、version=1.7.2、`/product/search` 从 146 可达（HTTP 200）。
+  本机 146 测试会话 `8a1cf5ea-61e3-47bc-9163-0a483aa9770d` 已删。
+- 本机 mac main clone（`/Users/cherrot/cotyk-bridge`）为合同主克隆、禁改，
+  本任务未改动其工作树；mac launchd `com.cherrot.kimi-bridge` 已单独重启
+  （PID 57873→83797），但其工作目录（主克隆工作树）停在新代码提交前的
+  版本，需后续在主克隆正常 `git pull` 后才加载 memos_recall 注入。
