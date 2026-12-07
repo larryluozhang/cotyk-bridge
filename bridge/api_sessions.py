@@ -1375,8 +1375,33 @@ def list_prompts(session_id: str, status: str = Query("")):
             code, parsed = _knp.get_prompts(session_id)
             if code == 200 and isinstance(parsed, dict):
                 data = parsed.get("data") or {}
-                return envelope({"queued": data.get("queued") or [],
-                                 "active": data.get("active")})
+                queued = data.get("queued") or []
+                active = data.get("active")
+                # NATIVE-TURN-ACTIVE 2026-12-07：原生队列只看得见经服务 API
+                # 排队的 prompt——TUI/终端直接触发的 turn 执行期间 activity=turn
+                # 但队列 active=null，app 对话页轮询不到"工作中"，且 app 的
+                # busy→闲判定会把列表带入的 busy 误清（owner 实测主控会话
+                # 列表"运行中"而对话页不亮，两信号分叉）。与列表 busy 同源
+                # （原生 activity，见 session_info NATIVE-BUSY）：activity
+                # != "idle" 且队列空时合成 active。与 ccfd6a1（claude/codex
+                # registry busy 合成 active，见下）同构互引；真值优先——
+                # 队列已有 active/queued 时原样透传不覆盖。
+                # 合成 text 必须非空（安卓 Api.kt 空 text 等效 active=null）。
+                if not active and not queued:
+                    try:
+                        _st = _knp.list_session_states().get(session_id) or {}
+                    except Exception:
+                        _st = {}  # 状态表不可达不拖垮端点，按 idle 处理
+                    _act = _st.get("activity") or ""
+                    if _act and _act != "idle":
+                        active = {
+                            "prompt_id": "native-turn",
+                            "user_message_id": "native-turn",
+                            "status": "running",
+                            "content": [{"type": "text",
+                                         "text": "（外部触发的执行中 turn）"}],
+                        }
+                return envelope({"queued": queued, "active": active})
         except Exception:
             pass  # 原生不可达不拖垮端点，回落空态
     # claude/codex 外部会话（registry 查不到）没有原生状态表可回落，与列表
@@ -1384,6 +1409,8 @@ def list_prompts(session_id: str, status: str = Query("")):
     # active，否则空态——app 靠 active 字段点亮"工作中"，不忙保持原空态。
     # 合成 active 的 content text 必须非空（安卓 Api.kt 解析 content 时 text
     # 为空等效 active=null），否则合成无效。
+    # 同构互引：kimi native 分支 NATIVE-TURN-ACTIVE（上文）以原生 activity
+    # 为源做同一合成；本段即 ccfd6a1。
     if _registry().busy(session_id):
         return envelope({
             "queued": [],
