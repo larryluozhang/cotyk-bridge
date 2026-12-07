@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.7.1] - 2026-12-07
+
+### Fixed
+- 桌面端「中断会话」HTTP 405（`{"detail":"Method Not Allowed"}`）根治：
+  桌面 Api.abortSession 先 POST `:cancel`（v2.7.0 首选），仅 404 回退
+  `:abort`、405 直接抛错；桥此前无 `:cancel` 会话级路由，Starlette 把
+  路径按 `GET /api/v1/sessions/{session_id}`（路径参数 `[^/]+` 吞冒号
+  后缀）部分匹配，方法不符回 405（Allow: GET 实测锁定，与 :abort 幸存
+  无关注册顺序——FULL 命中恒胜 PARTIAL）。修复：`cancel_turn` 同函数
+  挂 `/{session_id}/cancel` 与 `/{session_id}:cancel` 两式（同 handler
+  同语义）；native 会话先行判定并代理转发原生 `:cancel`
+  （`kimi_native_proxy.cancel_session` 内部对老版 CLI 回退原生
+  `:abort`），错误映射与 `:abort` 端点同构（不可达 503/50301、5xx
+  透传 HTTP+50201、原生拒绝透传原生 code+msg，绝不假成功）；bridge/SDK
+  会话保持 registry interrupt 原语义——修复前 `/cancel` 对 native 会话
+  恒 `ok:false` 的假成功一并根治。
+- 冒号动作覆盖审计：App 会调的 `:compact`/`:fork`/`:undo`/`:archive`/
+  `:restore`/`:delete` 六动作桥侧路由齐全（TestClient 实证无 405），
+  仅 `:cancel` 缺失，已补齐。
+- tests/test_session_cancel_routes.py：11 例——两式 openapi 共存、
+  `:cancel` 不再 405 且与 `/cancel` 同响应、busy 桥会话双式真 interrupt、
+  native 转发成功/不可达 503/5xx 透传/业务错误码透传。
+
 ## [1.7.0] - 2026-12-07
 
 ### Fixed

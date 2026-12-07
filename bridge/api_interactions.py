@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from fastapi import APIRouter, Query
+from fastapi.responses import JSONResponse
 
 from . import backend
 from .config import envelope
@@ -262,8 +264,59 @@ async def get_turns_alias(session_id: str, page_size: int = Query(_PAGE_DEFAULT,
 
 # ---------- cancel：中断进行中的 turn（幂等） ----------
 
+async def _cancel_native(session_id: str):
+    """native 会话取消 → 代理转发原生 :cancel（与 api_interact.abort_session
+    同构，2026-12-07）。kimi_native_proxy.cancel_session 内部对老版本 CLI
+    回退原生 :abort；错误映射一致：不可达 503/50301、5xx 透传 HTTP 状态
+    +50201、原生拒绝透传原生 code（int 时）+msg（否则桥契约 40001）
+    ——绝不假成功。"""
+    from . import kimi_native_proxy
+    try:
+        await asyncio.to_thread(kimi_native_proxy.cancel_session,
+                                session_id)
+    except kimi_native_proxy.NativeProxyError as e:
+        log = logging.getLogger("uvicorn")
+        if e.status is None:
+            log.warning("native cancel unreachable for %s: %s",
+                        session_id, e.detail)
+            return JSONResponse(
+                status_code=503,
+                content=envelope({"ok": False}, code=50301,
+                                 msg="原生 kimi 服务不可达，无法停止，"
+                                     "请稍后重试"))
+        if e.status >= 500:
+            log.warning("native cancel %s for %s: %s",
+                        e.status, session_id, e.detail)
+            return JSONResponse(
+                status_code=e.status,
+                content=envelope(
+                    {"ok": False, "native_status": e.status},
+                    code=50201,
+                    msg=f"原生 kimi 服务错误（{e.status}）"))
+        parsed_err = getattr(e, "parsed", None) or {}
+        native_msg = parsed_err.get("msg") or e.detail
+        native_code = parsed_err.get("code")
+        code = (native_code if isinstance(native_code, int) and native_code
+                else 40001)
+        return envelope({"ok": False}, code=code, msg=native_msg)
+    return envelope({"ok": True})
+
+
 @router.post("/{session_id}/cancel")
+@router.post("/{session_id}:cancel")
 async def cancel_turn(session_id: str):
+    # native 会话不在桥 registry（registry 只收 bridge/SDK 会话），必须先于
+    # registry 查询判定并代理转发，否则原生 turn 继续跑、桥返回假成功
+    # （修复前 /cancel 对 native 会话恒 ok:false 即此漏洞；:abort 端点
+    # api_interact.abort_session 同判定）。
+    # :cancel 是 v2.7.0 客户端「中断会话」首选端点（桌面 Api.abortSession
+    # 先 :cancel、仅 404 回退 :abort，405 直接抛错）——此前桥无此会话级
+    # 路由，Starlette 把路径按 GET /api/v1/sessions/{session_id}（路径
+    # 参数 [^/]+ 吞冒号后缀）部分匹配，方法不符回 405（2026-12-07 owner
+    # 实测「中断会话」HTTP 405 事故根因）。两个式同 handler 同语义。
+    from . import api_sessions
+    if api_sessions.is_native_session(session_id):
+        return await _cancel_native(session_id)
     sess = _registry().sessions.get(session_id)
     if sess and getattr(sess, "busy", False):
         await sess.interrupt()
