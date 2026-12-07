@@ -332,28 +332,24 @@ def test_compact_kimi_busy_40911(client, monkeypatch):
     assert "忙碌" in body["msg"]
 
 
-def test_compact_kimi_sdk_soul_ok(client, monkeypatch):
+def test_compact_kimi_sdk_via_send_ok(client, monkeypatch):
     from types import SimpleNamespace
     import bridge.backend as backend_mod
 
     calls = {}
 
-    class FakeSoul:
-        async def compact_context(self, *, manual=False,
-                                  custom_instruction=""):
-            calls["manual"] = manual
-
     class FakeHandle:
         cfg = ("m1", "auto")
-        session = SimpleNamespace(_cli=SimpleNamespace(soul=FakeSoul()))
 
     class FakeSess:
         busy = False
         _mode = "auto"
         _handle = FakeHandle()
 
-        async def ensure_proc(self, model, permission_mode, plan_mode):
+        async def send(self, content, model, plan_mode, permission_mode):
+            calls["content"] = content
             calls["cfg"] = (model, permission_mode)
+            return "running"
 
     class FakeReg:
         sessions = {"s-ok": FakeSess()}
@@ -368,5 +364,5 @@ def test_compact_kimi_sdk_soul_ok(client, monkeypatch):
     monkeypatch.setattr(api_sessions_mod, "is_native_session",
                         lambda sid: False)
     assert _ok(client.post("/api/v1/sessions/s-ok:compact", headers=AUTH)) == {}
-    assert calls["manual"] is True
+    assert calls["content"] == [{"type": "text", "text": "/compact"}]
     assert calls["cfg"] == ("m1", "auto")

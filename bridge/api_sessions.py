@@ -1288,28 +1288,23 @@ async def compact_session(session_id: str):
             if err is not None:
                 return err
             return envelope({})
-        # SDK 会话（bridge_owned）：直连常驻 SDK soul 的 compact_context
-        # （2026-12-08——此前显式 40911「不支持」，app /compact 全被拒；
-        # 与 CLI /compact 同口径：soul.compact_context(manual=True)）。
-        # registry.get 惰性建档（与 prompts 路由同口径），重启后未激活
-        # 会话也能 resume 后压缩，而非 40911 拒收。
+        # SDK 会话（bridge_owned）：把 "/compact" 走标准 prompt 路径送入
+        # soul（2026-12-08——此前显式 40911「不支持」，app /compact 全被
+        # 拒）。soul.run 内部对斜杠命令有原生分发且 wire 上下文齐备；
+        # 直连 compact_context 会报 "Wire is expected to be set"（实测）。
         sess = _registry().get(session_id)
-        if sess is None:
-            return envelope({}, code=40911,
-                            msg="会话未激活，先发送任意消息再 /compact")
         if getattr(sess, "busy", False):
             return envelope({}, code=40911, msg="会话忙碌中，稍后再 /compact")
         try:
             cfg = getattr(sess._handle, "cfg", None) or (
                 "", getattr(sess, "_mode", None) or "auto")
-            await sess.ensure_proc(cfg[0], cfg[1], False)
-            soul = getattr(getattr(sess._handle.session, "_cli", None),
-                           "soul", None)
-            if soul is None:
-                raise RuntimeError("SDK soul 未就绪")
-            await soul.compact_context(manual=True)
+            status = await sess.send(
+                [{"type": "text", "text": "/compact"}],
+                cfg[0], False, cfg[1])
         except Exception as e:
             return envelope({}, code=50001, msg=f"compact 失败:{e}")
+        if status not in ("running", "queued"):
+            return envelope({}, code=50001, msg=f"compact 未受理:{status}")
         return envelope({})
     if not jsonl_store.find_session_file(session_id):
         return envelope({}, code=40910, msg="空历史无法 compact")
