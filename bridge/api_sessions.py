@@ -673,6 +673,11 @@ async def close_worktree(session_id: str, body: dict):
 
 @router.get("/sessions/{session_id}")
 async def get_session(session_id: str):
+    # FIX-PROMPTS-QUEUE-CANON（2026-12-07）：归一裸 uuid → session_ 前缀，
+    # 与 POST /prompts 同口径。裸 id 访问 native 会话时 registry 查无此键
+    # + 原生状态表查不到 → busy 恒 false、active 恒 null（owner 实测裸 id
+    # 详情 busy=false 而 prefixed busy=true），客户端/调度器据此误判空闲。
+    session_id = _canon_sid(session_id)
     # backend 归属：claude/codex 共享 session meta 池，"会话存在"跨后端失真
     # （2026-11-17 路由漂移事故），调度器重派须以此字段校验归属
     meta = session_meta.get(session_id)
@@ -1378,6 +1383,13 @@ async def restore_session(session_id: str):
 def list_prompts(session_id: str, status: str = Query("")):
     if status != "queued":
         return envelope({"queued": [], "active": None})
+    # FIX-PROMPTS-QUEUE-CANON（2026-12-07）：与 POST /prompts 同口径归一
+    # 会话 id。POST 端 _canon_sid 把裸 uuid → session_ 前缀（原生真身），
+    # 而 GET 端此前直接用 session_id 查 registry / 转发原生——裸 id 访问
+    # native 会话时原生 GET 404 → 队列空/active null，客户端 reconcile 把
+    # 实际已入原生队列的 prompt 误标"未送达（服务端已丢弃）"。归一同
+    # _canon_sid 后与直连原生一致（原生 POST/GET 都认 session_ 前缀）。
+    session_id = _canon_sid(session_id)
     sess = _registry().sessions.get(session_id)
     if sess:
         return envelope(sess.queue_state())
