@@ -206,6 +206,15 @@ def send_prompt(session_id: str, content: list, model: str = "",
       校验错误包成 200+错误码，图片方言事故实证）：抛 NativeProxyError
       （调用方转 503/透传，绝不假成功——假成功=app 端'服务端已丢弃'）。
     """
+    model = (model or "").strip()
+    # MODEL-ALIAS 2026-12-07：账本模型池路由别名（auto:kimi/auto:claude/
+    # auto:codex 等，model-pool 的 kimi:auto:kimi 即此）是账本/网关层概念，
+    # 原生 config.toml 不识别。native 会话存 model=auto:*，此前被原样转发
+    # 导致原生 50202 "Model 'auto:kimi' is not configured"（owner 实测）。
+    # 别名剥掉后不传 model → 原生用其默认路由（正确行为）；真名
+    # （kimi-code/k3、kimi-for-coding 等）原样透传。
+    if model and model.startswith("auto:"):
+        model = ""
     payload: dict = {"content": _to_native_content(content)}
     if model:  # 原生 schema：model 需 ≥1 字符，空串被 40001 拒（实测）
         payload["model"] = model

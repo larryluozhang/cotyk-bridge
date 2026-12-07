@@ -424,6 +424,17 @@ class TestProxyClient(unittest.TestCase):
                                       model="kimi-k2", permission_mode="auto")
         self.assertEqual(self.requests[0]["payload"]["model"], "kimi-k2")
 
+    def test_auto_alias_omitted(self):
+        # MODEL-ALIAS 2026-12-07：账本模型池路由别名（auto:*）原生不认识，
+        # 剥掉后不传 model → 原生默认路由（防 50202 "Model ... not configured"）。
+        self._stub(200, b'{"code":0,"data":{"status":"running"}}')
+        kimi_native_proxy.send_prompt(
+            "session_x", [{"type": "text", "text": "hi"}],
+            model="auto:kimi", permission_mode="manual")
+        payload = self.requests[0]["payload"]
+        self.assertNotIn("model", payload)
+        self.assertEqual(payload["permission_mode"], "manual")
+
     def test_5xx_raises(self):
         self._stub(503, b"{}")
         with self.assertRaises(kimi_native_proxy.NativeProxyError) as ctx:
