@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.7.4] - 2026-12-12
+## [1.7.5] - 2026-12-13
 
 - **模型池下发链路两处断点**（客户端「模型池里没有 Auto Kimi、选什么都
   被拒」根因，服务端侧同步 v0.12.7）。
@@ -21,8 +21,11 @@
   桥短 token（aud=cotyk-bridge）一律 401，桥侧策略缓存永远为空，每次都
   走「无缓存且账本不可达，过渡期放行」——授予与 Deny 在发送路径上形同
   虚设。服务端 v0.12.7 改为桥感知依赖后，上述两处解析缺陷才暴露出来。
-- tests：`tests/test_model_pool_cache.py` 新增 5 例（model_key 形态 allow/
-  deny、后端过滤、旧格式兼容与优先级）。
+3. `/models` 池条目展示名改取 catalog `display_name`（人工别名如
+   「Auto Kimi」），为空回落模型名——此前一律用模型名，账本里配好的别名
+   到不了客户端下拉。
+- tests：`tests/test_model_pool_cache.py` 新增 7 例（model_key 形态 allow/
+  deny、后端过滤、旧格式兼容与优先级、展示名与回落）。
 
 ## [1.7.3] - 2026-12-07
 

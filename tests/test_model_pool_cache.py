@@ -4,12 +4,13 @@
 /models 合并清单（池 + CLI 原生回落）。"""
 from __future__ import annotations
 
+import asyncio
 import json
 import urllib.error
 
 import pytest
 
-from bridge import model_pool_cache
+from bridge import api_misc, model_pool_cache
 from bridge.model_pool_cache import (
     _reset_for_test,
     check_model_allowed,
@@ -687,3 +688,37 @@ def test_filter_keeps_legacy_entries_without_backend(monkeypatch):
     snap = refresh_if_due(max_age=0)
     assert [m["model_id"] for m in snap["models"]] == ["m-legacy"]
     assert snap["allowed"] == {"m-legacy"}
+
+
+def test_models_endpoint_uses_catalog_display_name(monkeypatch):
+    """池条目展示名取 catalog.display_name（人工别名，如「Auto Kimi」）；
+    此前一律用模型名，账本里配好的别名到不了客户端下拉。"""
+    monkeypatch.setattr(api_misc, "jsonl_store",
+                        type("S", (), {"context_limit": staticmethod(lambda: 1)}))
+    monkeypatch.setattr(model_pool_cache, "pool_policy",
+                        lambda: {"policy_mode": "ALLOWLIST",
+                                 "policy_version": "3",
+                                 "allowed": ["unwalled/auto:kimi"],
+                                 "denied": [],
+                                 "models": [{"model_id": "unwalled/auto:kimi",
+                                             "display_name": "Auto Kimi"}]})
+    monkeypatch.setattr(api_misc, "_cli_native_models", lambda: [])
+    resp = asyncio.run(api_misc.list_models())
+    item = resp["data"]["items"][0]
+    assert item["model"] == "unwalled/auto:kimi"
+    assert item["display_name"] == "Auto Kimi"
+
+
+def test_models_endpoint_display_name_falls_back_to_model(monkeypatch):
+    """catalog display_name 为空 → 回落模型名（旧账本行为不变）。"""
+    monkeypatch.setattr(api_misc, "jsonl_store",
+                        type("S", (), {"context_limit": staticmethod(lambda: 1)}))
+    monkeypatch.setattr(model_pool_cache, "pool_policy",
+                        lambda: {"policy_mode": "ALLOWLIST",
+                                 "policy_version": "3",
+                                 "allowed": ["m-a"], "denied": [],
+                                 "models": [{"model_id": "m-a",
+                                             "display_name": ""}]})
+    monkeypatch.setattr(api_misc, "_cli_native_models", lambda: [])
+    resp = asyncio.run(api_misc.list_models())
+    assert resp["data"]["items"][0]["display_name"] == "m-a"

@@ -268,13 +268,18 @@ async def list_models():
     allowed_set = set(pol["allowed"])
     denied_set = set(pol["denied"])
     limit = jsonl_store.context_limit()
+    # 池条目展示名（catalog display_name；为空则回落模型名）。此前一律用
+    # 模型名，账本里「Auto Kimi」这类人工别名到不了客户端下拉。
+    names = {m.get("model_id"): m.get("display_name") or m.get("model_id")
+             for m in (pol.get("models") or []) if isinstance(m, dict)}
     items: list[dict] = []
     seen: set[str] = set()
     # 1) 池 allow 清单（policy_mode 标注；Deny 名单不下发——app 无可选项）
     for model in pol["allowed"]:
         seen.add(model)
         items.append({"provider": backend.BACKEND, "model": model,
-                      "display_name": model, "max_context_size": limit,
+                      "display_name": names.get(model) or model,
+                      "max_context_size": limit,
                       "policy_mode": mode, "pool": "allow"})
     # 2) 桥自报能力 + CLI 原生回落：OPEN 全并入（除 Deny）；
     #    ALLOWLIST 只并入已在 allow 集内的（池外模型不显示为可选项）。
