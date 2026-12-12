@@ -1,23 +1,56 @@
 # Changelog
 
-## [1.7.2] - 2026-12-07
+## [1.7.4] - 2026-12-12
 
-### Added
-- kimi 桥会话首条 prompt 前的 memos 回忆注入（ACP/SDK 两路径共用）：
-  kimi ACP 子进程不触发 SessionStart/UserPromptSubmit hook（实证
-  $TMPDIR/memos-hook-stdin.jsonl 无 ACP 条目），claude/codex 由 hook
-  注入的「记忆速览·memos」对 kimi 桥会话缺失。现于桥侧在首条 prompt
-  （last_permission_mode 尚空）转发给 kimi 前，先 POST
-  http://192.168.2.146:8000/product/search（Header Authorization:
-  Bearer，token 读 ~/.claude/mcp/.memos_token；body user_id=daike-user、
-  query=用户消息、mode=fast、top_k=6、readable_cube_ids=daike-user,
-  shared,daike；超时 8 秒），把命中记忆按 metadata.relativity 降序取
-  前 6 拼成「记忆速览·memos」文本块附加到 prompt 前部（格式对齐
-  ~/.claude/hooks/memos-sync.mjs）。检索超时/无命中/异常一律 fail-open
-  直接放行，绝不阻塞对话。
-- 新增 bridge/memos_recall.py（parse_hits/format_block/recall_block）与
-  bridge/api_sessions.py send_prompt 注入接线；tests/test_memos_recall.py
-  9 例覆盖解析/排序/去重/top_k 截断/超时与不可达 fail-open。
+- **模型池下发链路两处断点**（客户端「模型池里没有 Auto Kimi、选什么都
+  被拒」根因，服务端侧同步 v0.12.7）。
+
+1. `_parse_grants` 只读 `model_id`/`model`，而账本 `/model-pool` 的
+   `grants[]` 下发的是 `{realm_id, model_key, decision, enabled}`——
+   **没有 `model_id` 字段**，于是每行都被丢弃，ALLOWLIST 读到空 allow 集，
+   池里明确授权的模型反被判 `MODEL_NOT_ALLOWED`。新增 `_grant_model_id()`
+   归一：`model_id` → `model` → `model_key` 去 backend 前缀。
+
+2. 池条目/授权行未按本桥后端过滤。账本 `/model-pool` 是 realm 全量视图，
+   `mac:kimi` 的 `/models` 因此混进 claude 的 `auto:cc-main`（选中 502）、
+   以及同名模型借别的后端授权误放行。新增 `_filter_for_backend()`，
+   在 `_parse_grants` 之前按 `model_key` 前缀过滤（解析会折叠掉后端信息）；
+   缺 backend 字段的旧条目一律保留。
+
+- 背景：服务端 `GET /model-pool` 此前只挂 `_authenticate`（账本 audience），
+  桥短 token（aud=cotyk-bridge）一律 401，桥侧策略缓存永远为空，每次都
+  走「无缓存且账本不可达，过渡期放行」——授予与 Deny 在发送路径上形同
+  虚设。服务端 v0.12.7 改为桥感知依赖后，上述两处解析缺陷才暴露出来。
+- tests：`tests/test_model_pool_cache.py` 新增 5 例（model_key 形态 allow/
+  deny、后端过滤、旧格式兼容与优先级）。
+
+## [1.7.3] - 2026-12-07
+
+- kimi SDK 桥 turn 看门狗按会话来源分流（owner 2026-12-08 裁定）：只看守
+  **账本派工会话**（session meta `dispatch_id` 非空），默认 600s
+  （`KIMI_SDK_TURN_TIMEOUT_S` 可调）——12-05 LEGACY_CARRY 僵死 8h 事故
+  的防护保留在工人 lane。owner 手开普通对话默认**不设限**
+  （`KIMI_SDK_USER_TURN_TIMEOUT_S`，<=0 关闭）：昨夜重活对话（整树重建+
+  全量 pytest）单轮超 600s 被误杀 3 刀（审计 6ff5c4a9×2、2559b361×1），
+  普通对话有人盯着、僵死可手动取消。超时事件审计 summary 增
+  kind/dispatch_id 便于统计。tests 5 例（env 默认/路由/用户豁免/工人对照）。
+
+- native 会话排队/详情会话 id 归一（FIX-PROMPTS-QUEUE-CANON）：`GET
+  /sessions/{id}/prompts?status=queued` 与 `GET /sessions/{id}` 此前未
+  像 `POST /prompts` 那样 `_canon_sid`（裸 uuid → session_ 前缀）。裸 id
+  访问 native 会话时：registry 查无此键 + 转发原生 GET 404 → 队列空 /
+  active null / busy false，客户端 reconcile 把实际已入原生队列的 prompt
+  误标「未送达（服务端已丢弃）」，调度器/详情页误判空闲。归一同 _canon_sid
+  后与 POST 端、与直连原生一致。tests/test_prompts_queue_canon.py 4 例。
+- 已知边界（上游 kimi-code #3127）：native 会话「子代理跑任务中发消息被
+  标已丢弃」根因在原生服务——`POST /prompts` 忙时入队（原生写
+  `prompt.steered` 并回 `queued`），但该待处理 prompt 不出现在原生
+  `GET /prompts?status=queued` 的 `queued[]`，仅当活跃 turn 结束才转为
+  `turn.prompt` 进历史（本会话实测排队 55 分钟、3 条批量在 turn 结束后
+  才执行）。客户端 reconcile 因「不在历史、不在队列、超 60s」误报
+  「未送达」。桥如实透传原生队列视图，无法由桥侧修复；规避：忙时等待
+  「工作中」信号（activity=turn）结束再发。详见 ~/task-ledger/backlog/
+  upstream-kimi-3127-steered-prompt-dropped.md。
 
 ## [1.7.1] - 2026-12-07
 

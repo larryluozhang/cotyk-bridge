@@ -73,6 +73,42 @@ def _http_json(method: str, url: str, headers: dict, body: dict | None = None,
         return json.loads(resp.read())
 
 
+def _norm_backend(value) -> str:
+    return str(value or "").strip().lower()
+
+
+def _filter_for_backend(models: list, raw_grants: list,
+                        backend_name: str) -> tuple[list, list]:
+    """只保留本桥后端的池条目与授权行（2026-12-12 实证修复）。
+
+    账本 /model-pool 是 realm 全量视图（kimi/claude/codex 混在一起），
+    而桥的 /models 把所有条目都标成自己的 provider、发送路径也按裸
+    model_id 查 allowed —— 于是 mac:kimi 的下拉会冒出 claude 的
+    auto:cc-main（选中 502），同名模型还会因别的后端授权而误放行。
+    后端字段缺失（旧账本/旧 catalog 行）一律保留。
+
+    必须在 _parse_grants 之前按 model_key 前缀过滤：解析会把
+    model_key 折成裸 model_id，后端归属信息随之丢失。
+    """
+    target = _norm_backend(backend_name)
+    if not target:
+        return models, raw_grants
+
+    def keep(be, fallback_key="") -> bool:
+        be = _norm_backend(be)
+        if not be or be == "unknown":
+            be = _norm_backend(str(fallback_key or "").split(":", 1)[0])
+        return be in ("", "unknown", target)
+
+    kept_models = [m for m in models
+                   if keep((m or {}).get("backend"),
+                           (m or {}).get("model_key", ""))]
+    kept_grants = [g for g in raw_grants
+                   if isinstance(g, dict)
+                   and keep("", g.get("model_key", ""))]
+    return kept_models, kept_grants
+
+
 def _fetch_pool(backend_name: str, timeout: float = 10.0) -> dict | None:
     """拉账本 model-pool；失败返回 None（不抛，缓存回落语义在上层）。"""
     base = ledger_url()
@@ -85,8 +121,9 @@ def _fetch_pool(backend_name: str, timeout: float = 10.0) -> dict | None:
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
         _log.warning("model-pool 拉取失败（用最后缓存/放行过渡）: %s", e)
         return None
-    models = data.get("models") or []
-    grants = _parse_grants(data, models)
+    models, raw_grants = _filter_for_backend(
+        data.get("models") or [], data.get("grants") or [], backend_name)
+    grants = _parse_grants(dict(data, grants=raw_grants), models)
     allowed = {g["model_id"] for g in grants
                if g["decision"] == "allow" and g["enabled"]}
     denied = {g["model_id"] for g in grants
@@ -113,6 +150,25 @@ def _parse_policy_mode(data: dict) -> str:
     return "ALLOWLIST" if (data.get("models") or []) else "OPEN"
 
 
+def _grant_model_id(g: dict) -> str:
+    """grant 行 → 裸 model_id（账本新格式只有 model_key=backend:model_id）。
+
+    2026-12-12 实证：账本 /model-pool 的 grants[] 下发
+    {realm_id, model_key, decision, enabled}，没有 model_id 字段。
+    桥侧此前只读 model_id/model → 每行都被丢弃 → ALLOWLIST 读到
+    空 allow 集 → 连模型池里明确授权的模型都被 MODEL_NOT_ALLOWED
+    拒（客户端表现为「模型池里没有 Auto Kimi」/选什么都被拒）。
+    归一顺序：model_id → model → model_key 去 backend 前缀（仅当
+    末段形状合法，避免把自由键误切成模型名）。"""
+    mid = str(g.get("model_id") or g.get("model") or "").strip()
+    if mid:
+        return mid
+    key = str(g.get("model_key") or "").strip()
+    if ":" in key:
+        return key.split(":", 1)[1].strip()
+    return key
+
+
 def _parse_grants(data: dict, models: list) -> list[dict]:
     """grants[{model_id, decision, enabled}]；旧账本未下发时由 models
     列表合成 allow 集（v1.5.0 兼容）。decision 非 allow/deny 的条目丢弃。"""
@@ -122,7 +178,7 @@ def _parse_grants(data: dict, models: list) -> list[dict]:
         for g in raw:
             if not isinstance(g, dict):
                 continue
-            mid = str(g.get("model_id") or g.get("model") or "").strip()
+            mid = _grant_model_id(g)
             decision = str(g.get("decision") or "").strip().lower()
             if not mid or decision not in ("allow", "deny"):
                 continue

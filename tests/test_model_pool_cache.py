@@ -588,3 +588,102 @@ def test_capability_failure_count_resets_on_success(monkeypatch):
     assert model_pool_cache._CAPABILITY_FAILURES == 1
     assert report_capabilities() is True
     assert model_pool_cache._CAPABILITY_FAILURES == 0
+
+
+# ---------- 账本 grants[] 真实形态：只有 model_key（2026-12-12 实证） ----------
+
+def test_grants_with_model_key_only_are_parsed(monkeypatch):
+    """账本 /model-pool 的 grants[] 下发 {realm_id, model_key, decision,
+    enabled}，没有 model_id。桥侧此前只读 model_id/model → 每行丢弃 →
+    ALLOWLIST 读到空 allow 集 → 池内已授权模型全被判 MODEL_NOT_ALLOWED
+    （客户端表现为「模型池里没有 Auto Kimi」）。
+
+    回归锚点：model_key 去 backend 前缀得到裸 model_id。"""
+    payload = _pool_payload(
+        models=("unwalled/auto:kimi", "kimi-code/kimi-for-coding"),
+        policy_mode="ALLOWLIST", policy_version="3",
+        grants=[
+            {"realm_id": "r", "model_key": "kimi:unwalled/auto:kimi",
+             "decision": "allow", "enabled": True},
+            {"realm_id": "r", "model_key": "kimi:kimi-code/kimi-for-coding",
+             "decision": "allow", "enabled": True},
+        ])
+    f = _Fetcher([payload])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    monkeypatch.setattr(model_pool_cache, "backend_name", lambda: "kimi")
+    snap = refresh_if_due(max_age=0)
+    assert snap["allowed"] == {"unwalled/auto:kimi",
+                               "kimi-code/kimi-for-coding"}
+    assert check_model_allowed("unwalled/auto:kimi") == (True, "")
+    assert check_model_allowed("kimi-code/kimi-for-coding") == (True, "")
+
+
+def test_grants_model_key_deny_is_honored(monkeypatch):
+    """model_key 形态的 deny 同样生效（不能只修 allow 半边）。"""
+    payload = _pool_payload(
+        models=("m-a", "m-bad"), policy_mode="ALLOWLIST",
+        grants=[
+            {"model_key": "kimi:m-a", "decision": "allow", "enabled": True},
+            {"model_key": "kimi:m-bad", "decision": "deny", "enabled": True},
+        ])
+    f = _Fetcher([payload])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    monkeypatch.setattr(model_pool_cache, "backend_name", lambda: "kimi")
+    allowed, msg = check_model_allowed("m-bad")
+    assert not allowed and "MODEL_DENIED" in msg
+    assert check_model_allowed("m-a") == (True, "")
+
+
+def test_grant_model_id_field_still_wins(monkeypatch):
+    """兼容旧格式：model_id/model 字段存在时优先，不被 model_key 覆盖。"""
+    mid = model_pool_cache._grant_model_id(
+        {"model_id": "explicit", "model_key": "kimi:from-key"})
+    assert mid == "explicit"
+    assert model_pool_cache._grant_model_id({"model_key": "kimi:x:y"}) == "x:y"
+
+
+# ---------- 按桥后端过滤（2026-12-12 实证：mac:kimi 下拉冒出 claude 别名） ----------
+
+def test_pool_entries_filtered_by_bridge_backend(monkeypatch):
+    """账本 /model-pool 是 realm 全量视图（kimi/claude/codex 混发）。桥若
+    不过滤，mac:kimi 的下拉会出现 claude 的 auto:cc-main（选中 502），
+    同名模型还会因别的后端授权而误放行。"""
+    payload = {
+        "revision": 1, "policy_mode": "ALLOWLIST", "policy_version": "3",
+        "models": [
+            {"model_id": "kimi-code/k3.1-pro", "backend": "kimi"},
+            {"model_id": "auto:cc-main", "backend": "claude"},
+            {"model_id": "glm-5.3-flash", "backend": "codex"},
+        ],
+        "grants": [
+            {"model_key": "kimi:kimi-code/k3.1-pro", "decision": "allow",
+             "enabled": True},
+            {"model_key": "claude:auto:cc-main", "decision": "allow",
+             "enabled": True},
+            {"model_key": "codex:glm-5.3-flash", "decision": "allow",
+             "enabled": True},
+        ],
+    }
+    f = _Fetcher([payload])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    monkeypatch.setattr(model_pool_cache, "backend_name", lambda: "kimi")
+    snap = refresh_if_due(max_age=0)
+    assert [m["model_id"] for m in snap["models"]] == ["kimi-code/k3.1-pro"]
+    assert snap["allowed"] == {"kimi-code/k3.1-pro"}
+    # 别的后端的模型即使同名也不能凭对方授权放行
+    assert check_model_allowed("auto:cc-main")[0] is False
+
+
+def test_filter_keeps_legacy_entries_without_backend(monkeypatch):
+    """旧账本条目无 backend 字段：保留（宽松兼容，不因升级静默清空）。"""
+    payload = {
+        "revision": 1, "policy_mode": "ALLOWLIST",
+        "models": [{"model_id": "m-legacy"}],
+        "grants": [{"model_id": "m-legacy", "decision": "allow"}],
+    }
+    f = _Fetcher([payload])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    monkeypatch.setattr(model_pool_cache, "backend_name", lambda: "kimi")
+    snap = refresh_if_due(max_age=0)
+    assert [m["model_id"] for m in snap["models"]] == ["m-legacy"]
+    assert snap["allowed"] == {"m-legacy"}
