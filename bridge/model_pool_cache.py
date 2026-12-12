@@ -285,7 +285,9 @@ def pool_policy() -> dict | None:
     return {"policy_mode": snap.get("policy_mode", "ALLOWLIST"),
             "policy_version": snap.get("policy_version", ""),
             "allowed": sorted(snap["allowed"]),
-            "denied": sorted(snap.get("denied", set()))}
+            "denied": sorted(snap.get("denied", set())),
+            # 池条目（含 catalog display_name；/models 展示名来源）
+            "models": snap.get("models") or []}
 
 
 def default_model() -> str:
