@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import authz, backend, jsonl_store
@@ -144,25 +144,54 @@ def _mark_restart_pending():
 
 
 @router.get("/cli-config")
-def get_cli_config(backend_name: str = "codex"):
-    """CLI 配置字段树（脱敏）。Operator/Viewer 只读放行；暂只支持 codex。"""
-    if backend_name != "codex":
-        return envelope({}, code=40001, msg=f"unsupported backend: {backend_name}")
+def get_cli_config(
+    backend: str | None = Query(None, description="后端名（推荐）"),
+    backend_name: str | None = Query(None, description="后端名别名"),
+):
+    """CLI 配置字段树（脱敏）。Operator/Viewer 只读放行。
+
+    E2-B1：按后端分派（codex / kimi / claude），并同时认 `backend` 与
+    `backend_name`——此前只声明 `backend_name`，桌面端传 `backend` 被
+    FastAPI 静默忽略，恒回落 codex（选 mac:kimi 看到 codex 的字段与取值）。
+    """
     from . import cli_config
-    return envelope({"backend": backend_name, "config": cli_config.get_masked()})
+    name, err = cli_config.resolve_backend(backend, backend_name)
+    if err:
+        return JSONResponse(envelope({}, code=40001, msg=err), 400)
+    if not cli_config.supported(name):
+        return envelope({}, code=40001,
+                        msg=f"unsupported backend: {name} "
+                            f"(bridge backend={backend_build()})")
+    return envelope({"backend": name, "config": cli_config.get_masked(name)})
+
+
+def backend_build() -> str:
+    from .backend import BACKEND
+    return BACKEND
 
 
 @router.patch("/cli-config")
-def patch_cli_config(body: dict, request: Request, backend_name: str = "codex"):
+def patch_cli_config(
+    body: dict,
+    request: Request,
+    backend: str | None = Query(None, description="后端名（推荐）"),
+    backend_name: str | None = Query(None, description="后端名别名"),
+):
     """白名单 PATCH：含 key/token/secret 的路径 403；写前备份、原子替换、记审计。"""
     endpoint = "PATCH /api/v1/cli-config"
-    if backend_name != "codex":
-        return envelope({}, code=40001, msg=f"unsupported backend: {backend_name}")
+    from . import cli_config
+    name, err = cli_config.resolve_backend(backend, backend_name)
+    if err:
+        return JSONResponse(envelope({}, code=40001, msg=err), 400)
+    if not cli_config.supported(name):
+        return envelope({}, code=40001,
+                        msg=f"unsupported backend: {name} "
+                            f"(bridge backend={backend_build()})")
     deny, actor = _cli_config_write_guard(request, endpoint)
     if deny:
         return deny
-    from . import audit, cli_config
-    new_cfg, err = cli_config.patch(dict(body or {}))
+    from . import audit
+    new_cfg, err = cli_config.patch(dict(body or {}), name)
     if err.startswith("sensitive:") or err.startswith("not_allowed:"):
         audit.log_event(event="cli_config_patch_rejected", actor=actor,
                         role="owner", endpoint=endpoint, summary=err, status=403)
@@ -173,7 +202,7 @@ def patch_cli_config(body: dict, request: Request, backend_name: str = "codex"):
     audit.log_event(event="cli_config_patch", actor=actor, role="owner",
                     endpoint=endpoint, summary=f"updated: {changed}", status=200)
     _mark_restart_pending()
-    return envelope({"backend": backend_name, "config": new_cfg})
+    return envelope({"backend": name, "config": new_cfg})
 
 
 @router.put("/cli-config/secrets/{key}")

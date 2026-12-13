@@ -16,7 +16,16 @@ class CodexProvider(Provider):
         undo=True,
         session_resume_requires_validation=False,
         additional_workspace_roots=False,
+        cli_config=True,
     )
+
+    def config_path(self):
+        """codex CLI 配置：~/.codex/config.toml（测试可注入 cli_config.CODEX_CONFIG_PATH）。"""
+        from .. import cli_config
+        return cli_config.CODEX_CONFIG_PATH
+
+    def config_supported(self) -> bool:
+        return True
 
     def __init__(self) -> None:
         self._session: codex_backend.CodexSession | None = None

@@ -14,6 +14,8 @@ class ProviderCapabilities:
     undo: bool
     session_resume_requires_validation: bool
     additional_workspace_roots: bool
+    # E2-B1：该后端是否支持 CLI 配置读写（/api/v1/cli-config）
+    cli_config: bool = False
 
 
 class Provider(abc.ABC):
@@ -31,6 +33,17 @@ class Provider(abc.ABC):
     @abc.abstractmethod
     async def stop(self) -> None:
         """Stop the provider session."""
+
+    # ---------- CLI 配置面（E2-B1） ----------
+    # 具体落盘格式由各 provider 决定，路由层只认这两个方法。
+
+    def config_path(self):
+        """该后端 CLI 配置文件路径；不支持时返回 None。"""
+        return None
+
+    def config_supported(self) -> bool:
+        """是否支持配置读写。原生无配置文件的后端返回 False。"""
+        return False
 
 
 _REGISTRY = {}

@@ -97,8 +97,11 @@ def test_cli_config_get(client):
 
 
 def test_cli_config_get_unsupported_backend(client):
-    body = _code(client.get("/api/v1/cli-config?backend_name=claude", headers=AUTH))
+    # E2-B1（2026-12-12）：codex/kimi/claude 三个后端均已支持；未注册的后端
+    # 明确报 40001，禁止静默回落 codex。
+    body = _code(client.get("/api/v1/cli-config?backend_name=zcode", headers=AUTH))
     assert body["code"] == 40001
+    assert "unsupported backend: zcode" in body["msg"]
 
 
 def test_cli_config_patch_empty_rejected(client):
