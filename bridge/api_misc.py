@@ -209,8 +209,10 @@ def _settings_env() -> dict:
 
 
 def _cli_native_models() -> list[dict]:
-    """CLI 原生回落清单：claude/kimi 从 settings.json env 还原
-    （codex 原生清单走 async model/list，见 list_models）。"""
+    """claude 后端 CLI 原生回落清单：从 settings.json env 还原（ANTHROPIC_*）。
+
+    返回空列表代表「配置里没有可还原的模型」——对 claude 而言这是
+    **清单为空但合法**（settings 可读只是没配模型键），不是后端不可用。"""
     env = _settings_env()
     base = urlparse(env.get("ANTHROPIC_BASE_URL", "")).hostname or "anthropic"
     provider = base.split(".")[1] if base.count(".") >= 2 else base  # api.kimi.com → kimi
@@ -241,6 +243,62 @@ def _cli_native_models() -> list[dict]:
     return list(seen.values())
 
 
+def _kimi_native_models() -> list[dict]:
+    """kimi 后端 CLI 原生回落清单：kimi-code config.toml 的 [models] 键全量。
+
+    键原文即 CLI 原生 model_id（含 kimi-code/ 前缀，如 kimi-code/k3、第三方
+    unwalled/auto:kimi）——**不做裸名归一化**（与 CLI 原生字符串一致是产品
+    硬要求，见 canonical_model_key 同源口径）。
+
+    provider 取 model_id 的 `前缀/`（斜杠前段），无斜杠回落 `kimi`；
+    max_context_size 用 jsonl_store.context_limit()；附 display_name。
+    default_model 若在清单内置顶并标 display_name=「默认」（与 claude 主模型
+    置顶口径一致）。清单为空但 [models] 表存在 → 空但合法。"""
+    from . import kimi_sdk_config
+    keys = kimi_sdk_config.kimi_declared_model_keys()
+    if keys is None:
+        # 不可用（文件缺失/解析失败/无 models 表）→ 后端没有原生清单能力
+        return []
+    limit = jsonl_store.context_limit()
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    def add(model: str, display: str = ""):
+        if model and model not in seen:
+            provider = model.partition("/")[0] if "/" in model else "kimi"
+            seen.add(model)
+            items.append({
+                "provider": provider,
+                "model": model,
+                "display_name": display or model,
+                "max_context_size": limit,
+            })
+
+    # 默认模型置顶（native config default_model；仅当它在声明键内才有意义）
+    default = kimi_sdk_config.default_sdk_model(keys)
+    if default:
+        add(default, "默认")
+    for k in keys:
+        add(k)
+    return items
+
+
+async def _native_models_for(backend_name: str) -> list[dict]:
+    """按当前后端分派 CLI 原生回落清单。list_models() 只调本函数。
+
+    codex 走 async model/list；kimi 走 config.toml [models]；claude 及其他
+    走 settings.json env 还原。
+
+    空清单是合法结果，不代表「后端不可用」：kimi 配置缺失、claude 未配模型键
+    都会得到空列表。**只在确实拿到清单且值不在其中时**才提示不可用——响应结构
+    维持 `{"items": [...]}` 不变，判定交给消费方（客户端已按此口径处理）。"""
+    if backend_name == "codex":
+        return await backend.list_models()
+    if backend_name == "kimi":
+        return _kimi_native_models()
+    return _cli_native_models()
+
+
 @router.get("/models")
 async def list_models():
     """合并清单（v1.6.0）：池（policy_mode 标注）+ 桥自报能力 + CLI 原生回落。
@@ -255,10 +313,7 @@ async def list_models():
     import asyncio
     from . import model_pool_cache
     pol = await asyncio.to_thread(model_pool_cache.pool_policy)
-    if backend.is_codex():
-        native = await backend.list_models()
-    else:
-        native = _cli_native_models()
+    native = await _native_models_for(backend.provider_cls().name)
 
     if pol is None:
         # 池不可得：纯 CLI 原生清单（v1.5.1 之前现状）
