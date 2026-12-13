@@ -46,7 +46,17 @@ class KimiProvider(Provider):
         undo=False,
         session_resume_requires_validation=True,   # --add-dir 持久化越界坑（E1c）
         additional_workspace_roots=False,
+        cli_config=True,
     )
+
+    def config_path(self):
+        """kimi CLI 配置：kimi_sdk_config.native_config_file()
+        （KIMI_CODE_CONFIG 优先，缺省 ~/.kimi-code/config.toml）。"""
+        from .. import kimi_sdk_config
+        return kimi_sdk_config.native_config_file()
+
+    def config_supported(self) -> bool:
+        return True
 
     def __init__(self) -> None:
         self.proc: asyncio.subprocess.Process | None = None

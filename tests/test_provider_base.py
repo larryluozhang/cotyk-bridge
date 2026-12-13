@@ -24,6 +24,7 @@ CAPABILITY_VALUES = {
     "undo": False,
     "session_resume_requires_validation": True,
     "additional_workspace_roots": False,
+    "cli_config": False,
 }
 
 

@@ -17,7 +17,17 @@ class ClaudeProvider(Provider):
         undo=True,
         session_resume_requires_validation=False,
         additional_workspace_roots=False,
+        cli_config=True,
     )
+
+    def config_path(self):
+        """claude CLI 配置：~/.claude/settings.json（全局唯一一份）。"""
+        from ..config import CLAUDE_SETTINGS
+        from pathlib import Path
+        return Path(CLAUDE_SETTINGS)
+
+    def config_supported(self) -> bool:
+        return True
 
     def __init__(self):
         self.session: ClaudeSession | None = None
