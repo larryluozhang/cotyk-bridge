@@ -687,9 +687,29 @@ async def get_session(session_id: str):
     owned = meta_backend
     if backend.is_codex():
         tokens, limit = await backend.session_usage(session_id)
+        # updated_at：codex rollout 转录档 mtime 折算（activity 真源）。2026-12-07
+        # allocator-hang 根因：此前该分支不返回 updated_at，调度器 _session_activity_at
+        # 只剩 worktree files mtime 兜底，读多写少任务被 attempt_silent 误杀。
+        # 活性用 rollout 档文件 mtime（非 JSON 内时间戳字段）；找不到档 → None，
+        # 异常吞掉不 500（updated_at 只是辅助信号，不得因它让 get_session 失败）。
+        _rollout_path = None
+        try:
+            from . import codex_backend as _cb
+            _rollout_path = _cb._find_rollout_path(session_id)
+        except Exception:
+            _rollout_path = None
+        _upd = None
+        if _rollout_path is not None:
+            try:
+                _upd = datetime.fromtimestamp(
+                    _rollout_path.stat().st_mtime, timezone.utc).isoformat()
+            except Exception:
+                _upd = None
         return envelope({"id": session_id, "backend": owned,
                          "busy": _registry().busy(session_id),
-                         "usage": {"context_tokens": tokens, "context_limit": limit},
+                         "updated_at": _upd,
+                         "usage": {"context_tokens": tokens,
+                                   "context_limit": limit},
                          **_last_run_fields(meta)})
     tokens, limit = jsonl_store.session_usage(session_id)
     if backend.is_kimi() and not tokens:
@@ -1267,14 +1287,70 @@ async def fork_session(session_id: str):
     return envelope({"id": new_id, "new_session_id": new_id})
 
 
+async def _compact_prior_work(session_id: str) -> str:
+    """compact 前是否有活跃工作；有则返回最近一条用户指令摘要（否则 ""）。
+
+    只读判定（CMP-UX-20261208-2）：压缩是独立 turn，跑完即结束。若压缩前
+    有进行中的工作（原生 activity=turn / 桥 registry busy），压缩后**不会**
+    自动续跑——此前这条链是静默中断，用户以为压缩完会接着干。
+    本函数只负责取证，产品语义取 B 档（显式提示，不注入隐式续跑 prompt）。
+    """
+    busy = False
+    if backend.is_kimi() and is_native_session(session_id):
+        from . import kimi_native_proxy
+        try:
+            st = await asyncio.to_thread(kimi_native_proxy.list_session_states)
+            busy = ((st.get(session_id) or {}).get("activity") or "") == "turn"
+        except Exception:
+            busy = False
+    else:
+        sess = _registry().get(session_id)
+        busy = bool(getattr(sess, "busy", False))
+    if not busy:
+        return ""
+    try:
+        items, _raw = await _read_all_messages(session_id)
+        last = next((m for m in items if _is_real_user_msg(m)), None)
+        text = delivery_report._text_of_content(
+            (last or {}).get("content")).strip()
+    except Exception:
+        text = ""
+    return text[:200]
+
+
+def _compact_notice(session_id: str, prior: str) -> dict:
+    """压缩完成后的显式提示（B 档语义）+ 审计留痕。"""
+    notice = "压缩已完成，此前的工作未继续——请重新指示。"
+    try:
+        from . import audit
+        audit.log_event(
+            event="session_compact_prior_work_interrupted",
+            actor="bridge", role="system",
+            endpoint="POST /api/v1/sessions/{id}:compact",
+            summary=notice, status=200,
+            session_id=session_id, prior_instruction=prior)
+    except Exception:
+        pass
+    return {"compact_done": True,
+            "prior_work_interrupted": True,
+            "prior_instruction": prior,
+            "notice": notice}
+
+
 @router.post("/sessions/{session_id}:compact")
 async def compact_session(session_id: str):
-    """以一次性 headless 进程跑 /compact。"""
+    """以一次性 headless 进程跑 /compact。
+
+    CMP-UX-20260808-2（B 档产品语义）：压缩是独立 turn，压缩后不自动续接
+    被打断的工作。压缩前若有活跃工作，响应 data 带 `prior_work_interrupted`
+    + `notice`，由客户端显式提示用户重新指示——不再静默中断。
+    """
     import asyncio
     from .claude_proc import CLAUDE_BIN
+    prior = await _compact_prior_work(session_id)
     if backend.is_codex():
         await backend.compact(session_id)
-        return envelope({})
+        return envelope(_compact_notice(session_id, prior) if prior else {})
     if backend.is_kimi():
         # NATIVE-ACTIONS 2026-12-07：native 会话转发原生 :compact（实测
         # 原生支持，wire 落 full_compaction.begin/complete 痕迹——owner
@@ -1287,7 +1363,7 @@ async def compact_session(session_id: str):
                     session_id, "compact"))
             if err is not None:
                 return err
-            return envelope({})
+            return envelope(_compact_notice(session_id, prior) if prior else {})
         # SDK 会话（bridge_owned）：把 "/compact" 走标准 prompt 路径送入
         # soul（2026-12-08——此前显式 40911「不支持」，app /compact 全被
         # 拒）。soul.run 内部对斜杠命令有原生分发且 wire 上下文齐备；
@@ -1305,7 +1381,7 @@ async def compact_session(session_id: str):
             return envelope({}, code=50001, msg=f"compact 失败:{e}")
         if status not in ("running", "queued"):
             return envelope({}, code=50001, msg=f"compact 未受理:{status}")
-        return envelope({})
+        return envelope(_compact_notice(session_id, prior) if prior else {})
     if not jsonl_store.find_session_file(session_id):
         return envelope({}, code=40910, msg="空历史无法 compact")
     from .ledger_token import scrub_credentials_env
@@ -1314,7 +1390,7 @@ async def compact_session(session_id: str):
         env=scrub_credentials_env(),
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
     await proc.wait()
-    return envelope({})
+    return envelope(_compact_notice(session_id, prior) if prior else {})
 
 
 @router.post("/sessions/{session_id}:archive")
