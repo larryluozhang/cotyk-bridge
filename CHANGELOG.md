@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.7.6] - 2026-12-14
+
+- **codex 会话 updated_at 活性真源转正**（task 8ed5a493）：`_find_rollout_path`
+  档基目录三档兜底（`CODEX_SESSIONS_DIR` → `$CODEX_HOME/sessions` →
+  `~/.codex/sessions`），146 只设 `CODEX_HOME` 时不再找错目录；`get_session`
+  的 codex 分支返回 `updated_at` = rollout 档 mtime，并在异常时降级为 null
+  而非 500。此前该分支不返回 updated_at，调度器活性判定只剩 worktree 兜底，
+  读多写少的工人会话被 `attempt_silent` 误杀。
+
+- **compact 独立 turn 语义（B 档）**（task d87656c7）：`/compact` 是独立 turn，
+  压缩后不自动续接被打断的工作。压缩前若有活跃工作（原生 activity=turn 或
+  桥 registry busy），响应 data 带 `prior_work_interrupted` / `prior_instruction`
+  / `notice`（「压缩已完成，此前的工作未继续——请重新指示。」），并落审计
+  事件 `session_compact_prior_work_interrupted`。此前该链静默中断，用户以为
+  压缩完会接着跑。不注入隐式「继续：xxx」prompt。
+
 ## [1.7.5] - 2026-12-13
 
 - **模型池下发链路两处断点**（客户端「模型池里没有 Auto Kimi、选什么都

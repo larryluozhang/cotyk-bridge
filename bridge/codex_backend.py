@@ -72,14 +72,23 @@ TURN_ROLLOUT_ACTIVE_S = 90
 
 
 def _find_rollout_path(thread_id: str) -> Path | None:
-    """codex rollout 档路径：~/.codex/sessions/**/rollout-*-<thread_id>.jsonl。
+    """codex rollout 档路径：`sessions/**/rollout-*-<thread_id>.jsonl`。
+
+    档基目录按优先级三档兜底（2026-12-07 线上热修转正）：
+    1. `CODEX_SESSIONS_DIR`（显式设置时优先）；
+    2. `$CODEX_HOME/sessions`（146 部署只设 CODEX_HOME=/mnt/存储/codex/home，
+       sessions 在其下；此前只认 ~/.codex/sessions 导致找错目录——~/.codex/sessions
+       只有 2 个陈旧 rollout，真数据全在存储盘）；
+    3. `~/.codex/sessions`（默认）。
 
     wire 档由 codex CLI 自写（桥不直写），桥以 app-server 通知为活性信号；
     找到档则事件携带真实 mtime/size，找不到退化为观测时刻。"""
     try:
         from . import wire_activity
-        base = Path(os.environ.get("CODEX_SESSIONS_DIR",
-                                        str(Path.home() / ".codex" / "sessions")))
+        sess = os.environ.get("CODEX_SESSIONS_DIR")
+        if not sess and os.environ.get("CODEX_HOME"):
+            sess = os.path.join(os.environ["CODEX_HOME"], "sessions")
+        base = Path(sess or str(Path.home() / ".codex" / "sessions"))
         if not base.is_dir():
             return None
         hits = sorted(base.glob(f"**/rollout-*{thread_id}*.jsonl"),
