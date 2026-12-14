@@ -373,3 +373,42 @@ def test_spawn_cli_env_applies_at_bridge_spawn_points(env, monkeypatch):
     assert env_out["ANTHROPIC_API_KEY"] == _CLAUDE_TOKEN  # 配置值优先
     assert env_out["FREELLMAPI_API_KEY"] == _SYSTEMD_KEY  # Rev2 回注
     assert "COTYK_LEDGER_TOKEN" not in env_out            # 桥凭证仍剔除
+
+# ---------- 账本响应形状（2026-12-14 线上实证） ----------
+
+def test_fetch_accepts_items_shape(env, monkeypatch):
+    """账本端点实际返回 {"items": [...], "count": N}；此前只读 credentials，
+    导致三桥每次同步都判"响应形状非法"、凭证从未落地。"""
+    import io
+
+    body = json.dumps({"items": [_cred()], "count": 1}).encode()
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(cred_sync.urllib.request, "urlopen",
+                        lambda req, timeout=None: _Resp(body))
+    creds = cred_sync._fetch_credentials()
+    assert isinstance(creds, list) and len(creds) == 1
+
+
+def test_fetch_accepts_legacy_credentials_shape(env, monkeypatch):
+    import io
+
+    body = json.dumps({"credentials": [_cred()]}).encode()
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(cred_sync.urllib.request, "urlopen",
+                        lambda req, timeout=None: _Resp(body))
+    creds = cred_sync._fetch_credentials()
+    assert isinstance(creds, list) and len(creds) == 1

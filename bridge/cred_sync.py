@@ -232,11 +232,24 @@ def _fetch_credentials(timeout: float = FETCH_TIMEOUT) -> list[dict] | None:
         _note_failure(f"拉取失败（沿用旧配置）: {type(exc).__name__}")
         return None
     try:
-        body = data.get("data") or {}
+        # 账本端点直接回 {"items": [...], "count": N}（无 envelope 包裹，
+        # 见 ledger/llm_credentials_api.py:312）；旧版/代理可能包一层 data。
+        body = data.get("data") if isinstance(data, dict) and "data" in data else data
+        body = body or {}
     except AttributeError:
         _note_failure("llm-credentials 响应非法（沿用旧配置）")
         return None
-    creds = body.get("credentials") if isinstance(body, dict) else None
+    # 账本 GET /bridges/{route}/llm-credentials 实际返回 {"items": [...],
+    # "count": N}（ledger/llm_credentials_api.py:312），本模块此前只读
+    # "credentials" → 每次同步都判"响应形状非法"、凭证从未落地（146 三桥
+    # 启动日志实证）。两种形状都接：items（现行）优先，credentials 兼容旧版。
+    creds = None
+    if isinstance(body, dict):
+        for key in ("items", "credentials"):
+            value = body.get(key)
+            if isinstance(value, list):
+                creds = value
+                break
     if not isinstance(creds, list):
         _note_failure("llm-credentials 响应形状非法（沿用旧配置）")
         return None
