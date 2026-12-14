@@ -147,3 +147,26 @@ class TestClaudeConfig:
     def test_codex_only_fields_rejected(self, settings):
         _cfg, err = cli_config.patch({"sandbox_mode": "read-only"}, "claude")
         assert err.startswith("not_allowed:")
+
+class TestBackendMismatch:
+    """9100(claude 桥) 实测 ?backend=codex 返回了 codex 配置——跨后端串台。"""
+
+    def test_other_backend_rejected(self, monkeypatch):
+        from bridge import api_misc
+        monkeypatch.setattr(api_misc, "backend_build", lambda: "claude")
+        body = api_misc.get_cli_config(backend="codex", backend_name=None)
+        assert body["code"] == 40001
+        assert "backend mismatch" in body["msg"]
+        assert "requested=codex" in body["msg"]
+        assert "bridge backend=claude" in body["msg"]
+
+    def test_same_backend_passes(self, monkeypatch, tmp_path):
+        from bridge import api_misc
+        import bridge.config as bridge_config
+        p = tmp_path / "s.json"
+        p.write_text(json.dumps({"env": {"ANTHROPIC_MODEL": "m"}}))
+        monkeypatch.setattr(bridge_config, "CLAUDE_SETTINGS", p)
+        monkeypatch.setattr(api_misc, "backend_build", lambda: "claude")
+        body = api_misc.get_cli_config(backend="claude", backend_name=None)
+        assert body["code"] == 0
+        assert body["data"]["backend"] == "claude"

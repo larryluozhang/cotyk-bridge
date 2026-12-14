@@ -162,6 +162,13 @@ def get_cli_config(
         return envelope({}, code=40001,
                         msg=f"unsupported backend: {name} "
                             f"(bridge backend={backend_build()})")
+    # 本桥只服务自己那条后端：146:claude 桥读 ~/.codex/config.toml 是跨后端
+    # 串台（9100 实测 ?backend=codex 返回了 codex 配置）。请求方与桥实际
+    # 后端不一致时明确报错，由客户端按主机档案改派，绝不返回别人的配置。
+    if name != backend_build():
+        return envelope({}, code=40001,
+                        msg=f"backend mismatch: requested={name} "
+                            f"bridge backend={backend_build()}")
     return envelope({"backend": name, "config": cli_config.get_masked(name)})
 
 
@@ -187,6 +194,10 @@ def patch_cli_config(
         return envelope({}, code=40001,
                         msg=f"unsupported backend: {name} "
                             f"(bridge backend={backend_build()})")
+    if name != backend_build():
+        return envelope({}, code=40001,
+                        msg=f"backend mismatch: requested={name} "
+                            f"bridge backend={backend_build()}")
     deny, actor = _cli_config_write_guard(request, endpoint)
     if deny:
         return deny

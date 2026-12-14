@@ -77,7 +77,12 @@ def resolve_backend(backend: str | None, backend_name: str | None) -> tuple[str,
     if b and bn and b != bn:
         return "", (f"conflicting backend params: backend={b} "
                     f"backend_name={bn}")
-    return (b or bn or "codex"), ""
+    if b or bn:
+        return (b or bn), ""
+    # 未指定后端 = 跟随本桥实际后端。此前默认 codex，146:claude 桥不带参数
+    # 请求会拿到 codex 字段树（跨后端串台）；现在默认即本桥自己那条。
+    from .backend import BACKEND
+    return BACKEND, ""
 
 
 def _provider_for(backend_name: str):

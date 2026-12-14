@@ -91,9 +91,12 @@ def test_config_patch_bad_expected_version(client):
 
 
 def test_cli_config_get(client):
+    # 不带 backend 参数 = 跟随本桥实际后端（E2-B1：此前恒回落 codex，
+    # 146:claude / 146:kimi 桥拿到的是别人的字段树）
+    from bridge.backend import BACKEND
     data = _ok(client.get("/api/v1/cli-config", headers=AUTH))
     assert set(data.keys()) == {"backend", "config"}
-    assert data["backend"] == "codex"
+    assert data["backend"] == BACKEND
 
 
 def test_cli_config_get_unsupported_backend(client):

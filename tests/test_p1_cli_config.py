@@ -29,6 +29,9 @@ def codex_toml(tmp_path, monkeypatch):
         'api_key = "sk-test1234567890abcdef"\n'
     )
     monkeypatch.setattr(cli_config, "CODEX_CONFIG_PATH", p)
+    # 本桥后端钉成 codex：跨后端串台拦截（B1 R3）要求请求后端 == 桥后端
+    import bridge.api_misc as _am
+    monkeypatch.setattr(_am, "backend_build", lambda: "codex")
     yield p
 
 
