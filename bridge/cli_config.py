@@ -19,6 +19,7 @@ PATCH、备份、原子写、写后可解析校验。
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -34,6 +35,18 @@ from .toml_compat import tomllib
 
 # 测试可注入：指向临时 config.toml（codex 后端沿用该名，保持既有测试不改）
 CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
+
+
+def codex_config_path() -> Path:
+    """codex CLI 配置文件定位：CODEX_HOME 优先，缺省 ~/.codex。
+
+    146 的 codex 桥 systemd 设 CODEX_HOME=/mnt/存储/codex/home，cred_sync
+    此前硬编码 ~/.codex/config.toml 写到错误位置（2026-12-16 实证）。
+    测试仍可 monkeypatch 模块级 CODEX_CONFIG_PATH 覆盖（callers 用本函数）。"""
+    override = os.environ.get("CODEX_HOME", "").strip()
+    if override:
+        return Path(override).expanduser() / "config.toml"
+    return CODEX_CONFIG_PATH
 
 # PATCH 白名单：纯行为字段（顶层键）。嵌套路径一律拒绝，避免误开敏感面。
 PATCH_WHITELIST = {
@@ -370,3 +383,28 @@ def set_secret(key: str, value: str) -> None:
         SECRETS_FILE.chmod(0o600)
     import os
     os.environ[key] = value
+
+
+def load_secrets_env() -> int:
+    """把 data/secrets.env（0600）载回当前进程 env，返回载入条数。
+
+    Fix 5：桥重启后 secrets.env 里 codex/claude 凭证 key 需重新落回进程环境，
+    否则子进程 spawn（走 spawn_cli_env，scrub 后再回注 secrets.env 内容）拿不到
+    桥管理的凭证 token。startup 与首次 spawn 前调用（幂等）。"""
+    import os
+    if not SECRETS_FILE.exists():
+        return 0
+    count = 0
+    try:
+        for line in SECRETS_FILE.read_text().splitlines():
+            if "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip()
+            if key and value and not os.environ.get(key):
+                os.environ[key] = value
+                count += 1
+    except OSError:
+        return count
+    return count

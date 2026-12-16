@@ -39,6 +39,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -80,6 +81,72 @@ def native_sessions_root() -> Path:
     if override:
         return Path(override).expanduser()
     return Path.home() / ".kimi-code" / "sessions"
+
+
+def kimi_cred_overlay_file() -> Path:
+    """桥 kimi 凭证 overlay 清单路径（cred_sync 写，本模块读合并）。
+
+    与 cred_sync.KIMI_OVERLAY_FILE 同源，落在桥 data 目录。"""
+    return _config.DATA_DIR / "kimi_cred_overlay.json"
+
+
+def kimi_cred_overlay() -> dict:
+    """读 kimi 凭证 overlay（cred_sync 写，0600）；缺省空 dict。
+
+    返回 {"providers": {...}, "models": {...}}；文件缺失/解析失败 = 空。
+    只读，不落地任何 token 原文（providers.api_key 已在 build_sdk_config
+    合并时被 SDK 消费；本函数只回 provider/model 结构）。"""
+    path = kimi_cred_overlay_file()
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {"providers": data.get("providers") or {},
+            "models": data.get("models") or {}}
+
+
+def _merge_overlay(data: dict) -> None:
+    """就地合并 overlay 的 providers/models 到净化后 native 配置。
+
+    overlay 的 provider/model **深合并**到 native 过滤结果（同 key 的字段
+    覆盖，未提到的原生字段保留）：原生条目常带 display_name / adaptive_thinking /
+    capabilities（image_in、video_in、always_thinking），整表覆盖会把它们丢掉
+    （2026-12-16 实证：overlay 整表替换后原生 unwalled/* 的 display_name 与
+    adaptive_thinking 消失、capabilities 退化为 [thinking]）。overlay 由
+    cred_sync 写成 SDK 1.45 合法形状，无需再走 filter_capabilities。"""
+    overlay = kimi_cred_overlay()
+    if not overlay.get("providers") and not overlay.get("models"):
+        return
+    providers = data.setdefault("providers", {})
+    if not isinstance(providers, dict):
+        providers = {}
+        data["providers"] = providers
+    for key, entry in (overlay.get("providers") or {}).items():
+        if isinstance(entry, dict) and isinstance(providers.get(key), dict):
+            merged = dict(providers[key])
+            merged.update(entry)          # 凭证的 type/base_url/api_key 优先
+            providers[key] = merged
+        else:
+            providers[key] = entry
+    models = data.setdefault("models", {})
+    if not isinstance(models, dict):
+        models = {}
+        data["models"] = models
+    for key, entry in (overlay.get("models") or {}).items():
+        if isinstance(entry, dict) and isinstance(models.get(key), dict):
+            # 模型元数据以 native 为准（display_name/capabilities/
+            # adaptive_thinking/max_context_size 这些原生条目更完整），
+            # 凭证条目只补 native 缺失的字段。
+            merged = dict(entry)
+            for k, v in models[key].items():
+                if k in ("display_name", "capabilities", "adaptive_thinking",
+                         "max_context_size", "provider", "model"):
+                    merged[k] = v
+            models[key] = merged
+        else:
+            models[key] = entry
 
 
 def native_config_file() -> Path:
@@ -139,27 +206,29 @@ def default_sdk_model(declared: list[str] | None = None) -> str:
 
 
 def kimi_declared_model_keys() -> list[str] | None:
-    """native config.toml 的 [models] 键全量（CLI 原生 model_id，含
-    provider 前缀如 kimi-code/kimi-for-coding——上报账本的能力清单
-    必须与 CLI 原生字符串一致，桥侧不做裸名归一化）。
+    """native config.toml 的 [models] 键全量 + 桥 kimi 凭证 overlay 键。
 
-    返回 None 表示不可用（文件缺失/解析失败/无 models 表），调用方
-    据此回落；本函数自身不抛。"""
+    返回 None 表示都不可用（native 文件缺失/解析失败/无 models 表 且 overlay
+    无 models），调用方据此回落；本函数自身不抛。"""
     path = native_config_file()
+    native_keys: list[str] = []
     try:
         raw = path.read_bytes()
-    except OSError:
-        return None
-    try:
         data = tomllib.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+        models = data.get("models")
+        if isinstance(models, dict):
+            native_keys = [str(k) for k in models]
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+        pass
+    overlay = kimi_cred_overlay()
+    overlay_keys = [str(k) for k in (overlay.get("models") or {})]
+    if not native_keys and not overlay_keys:
         return None
-    if not isinstance(data, dict):
-        return None
-    models = data.get("models")
-    if not isinstance(models, dict):
-        return None
-    return [str(k) for k in models]
+    merged = list(native_keys)
+    for k in overlay_keys:
+        if k not in merged:
+            merged.append(k)
+    return merged
 
 
 # ---------- TOML 最小生成（桥配置只需 string/bool/int/float/array/table） ----------
@@ -296,14 +365,24 @@ def minimal_config() -> dict:
 
 
 def build_sdk_config() -> tuple[dict, str]:
-    """生成桥 SDK 配置：native 净化优先，最小配置兜底。返回 (dict, source)。"""
+    """生成桥 SDK 配置：native 净化优先，最小配置兜底，叠加凭证 overlay。
+
+    返回 (dict, source)。overlay 存在时 providers/models 合并进结果
+    （overlay 覆盖/追加 native），即使 native 无 models 也走 native+overlay
+    （否则凭证新增模型会被 minimal 分支吞掉、share config 不落地）。"""
     data, _removed = load_native_config_filtered()
-    if data is not None and data.get("models"):
+    if data is None:
+        data = minimal_config()
+    overlay = kimi_cred_overlay()
+    has_overlay = bool(overlay.get("providers") or overlay.get("models"))
+    if has_overlay:
+        _merge_overlay(data)
+    if data.get("models") or has_overlay:
         # 校验 default_model 指向存在的 model（native 配置漂移防御）
         dm = data.get("default_model") or ""
         if dm and dm not in (data.get("models") or {}):
             data["default_model"] = ""
-        return data, "native-filtered"
+        return data, "native+overlay" if has_overlay else "native-filtered"
     return minimal_config(), "minimal"
 
 

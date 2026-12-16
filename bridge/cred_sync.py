@@ -88,6 +88,24 @@ _LAST_FAIL_LOG = 0.0
 FAIL_LOG_FIRST = 3
 FAIL_LOG_INTERVAL = 3600.0
 
+# 账本明文键 auth_token（GET /bridges/{route}/llm-credentials 的 items 键），
+# 历史/测试形状兼容 token。统一经 _cred_token() 取，绝不散落直接读键。
+def _cred_token(cred: dict) -> str:
+    return str(cred.get("auth_token") or cred.get("token") or "")
+
+
+def _cred_env_key(cred: dict) -> str:
+    """确定性 env_key：账本不下发 env_key（2026-12-16 实证）时按
+    cred_id 生成 `CRED_<BACKEND大写>_<cred_id 去非字母数字前8位大写>_API_KEY`。
+    账本显式给了就用原文；否则生成（幂等：同 cred_id 恒同 key）。"""
+    env_key = cred.get("env_key") or ""
+    if env_key:
+        return str(env_key)
+    backend = str(cred.get("backend") or "CRED").upper()
+    cred_id = str(cred.get("cred_id") or "")
+    core = re.sub(r"[^A-Za-z0-9]", "", cred_id)[:8].upper()
+    return f"CRED_{backend}_{core}_API_KEY"
+
 
 # ---------- Rev2：CLI 自身 key 回注（146 实证必修） ----------
 # scrub 按名字剔除 TOKEN/SECRET/API_KEY 类（桥凭证不出桥），但 codex/claude
@@ -152,13 +170,34 @@ def reinject_cli_keys(env: dict, base: dict | None = None,
 
 
 def spawn_cli_env(base: dict | None = None, rc_path: str = "") -> dict:
-    """桥 spawn CLI 的统一环境：scrub 桥凭证 → 回注 CLI key → 叠加凭证覆盖。
-
-    顺序即优先级：凭证配置值 > 进程环境 > shell rc 兜底。"""
+    """桥 spawn CLI 的统一环境：scrub 桥凭证 → 回注 CLI key → 回注
+    secrets.env（桥管理的凭证 token，codex 按 provider env_key 读）
+    → 叠加凭证覆盖。顺序即优先级：凭证配置值 > secrets.env/进程环境 >
+    shell rc 兜底。"""
     from .ledger_token import scrub_credentials_env
     env = scrub_credentials_env(base)
     reinject_cli_keys(env, base=base, rc_path=rc_path)
+    # secrets.env 里桥管理的凭证 key（CRED_*/POOL* 等）在 scrub 时被剔除，
+    # 这里回注，保证重启后 codex/claude 凭证仍在子进程环境可用。
+    _reinject_secrets(env, base=base)
     env.update(cli_env_overrides())
+    return env
+
+
+def _reinject_secrets(env: dict, base: dict | None = None) -> dict:
+    """回注 data/secrets.env 里桥管理的凭证 key（scrub 已剔除）。"""
+    try:
+        lines = cli_config.SECRETS_FILE.read_text().splitlines()
+    except OSError:
+        return env
+    for line in lines:
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if key and value and not env.get(key):
+            env[key] = value
     return env
 
 
@@ -259,19 +298,26 @@ def _fetch_credentials(timeout: float = FETCH_TIMEOUT) -> list[dict] | None:
 # ---------- digest 与幂等状态 ----------
 
 def _digest(cred: dict) -> str:
-    """cred_id + updated_at + 落地参数摘要。token 不参与（变更只会体现在
-    updated_at；比对只决定「要不要重新落地」，摘要也不进日志/审计）。"""
+    """cred_id + updated_at + 落地参数 + token 指纹摘要。
+
+    账本不下发 updated_at（2026-12-16 实证字段缺失=None），且环境变量形状
+    的凭证轮换可能不更新 updated_at——只靠 updated_at 比对会漏掉轮换重落地。
+    故把 token 的 sha256 摘要（绝不存原文，只存指纹）纳入摘要；token 变化
+    （auth_token 轮换）必然触发重新落地。摘要与指纹都不进日志/审计。"""
+    token = _cred_token(cred)
+    token_fingerprint = hashlib.sha256(token.encode()).hexdigest() if token else ""
     payload = {
         "cred_id": cred.get("cred_id"),
         "updated_at": cred.get("updated_at"),
         "backend": cred.get("backend"),
         "base_url": cred.get("base_url"),
         "provider_key": cred.get("provider_key"),
-        "env_key": cred.get("env_key"),
+        "env_key": _cred_env_key(cred),
         "wire_api": cred.get("wire_api"),
         "model": cred.get("model"),
         "enabled": cred.get("enabled"),
         "extra": cred.get("extra"),
+        "token_sha": token_fingerprint,
     }
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode()).hexdigest()
@@ -327,7 +373,7 @@ def _atomic_write(path: Path, text: str, backup_name: str) -> None:
 def _apply_codex(cred: dict) -> str:
     if tomli_w is None:
         raise RuntimeError("tomli-w 不可用，codex provider 无法安全序列化")
-    path = cli_config.CODEX_CONFIG_PATH
+    path = cli_config.codex_config_path()
     try:
         current = tomllib.loads(path.read_text()) if path.exists() else {}
         if not isinstance(current, dict):
@@ -339,15 +385,18 @@ def _apply_codex(cred: dict) -> str:
         providers = {}
     pkey = cred.get("provider_key") or f"pool-{cred.get('cred_id')}"
     # 只写本 cred 的 provider 表：用户其他 provider / 顶层字段原样保留
-    providers[pkey] = _codex_provider_fields(cred)
+    token = _cred_token(cred)
+    env_key = _cred_env_key(cred)
+    fields = _codex_provider_fields(cred)
+    fields["env_key"] = env_key
+    providers[pkey] = fields
     current["model_providers"] = providers
     serialized = tomli_w.dumps(current)
     tomllib.loads(serialized)  # 序列化自校验：不可解析绝不落盘
     _atomic_write(path, serialized,
                   f"config.codex.cred-{cred.get('cred_id')}.bak")
-    # token → data/secrets.env（0600，env_key 名即 codex 读的环境变量名）
-    token = cred.get("token") or ""
-    env_key = cred.get("env_key") or ""
+    # token → data/secrets.env（0600，env_key 名即 codex 读的环境变量名）。
+    # env_key 缺省确定性生成（CRED_<BACKEND>_<cred_id 前8>_API_KEY）。
     if token and env_key:
         # set_secret 同时写 data/secrets.env（0600）与当前进程 env，
         # codex 子进程按 provider 的 env_key 读它
@@ -367,48 +416,186 @@ def _kimi_config_path() -> Path:
         return DATA_DIR / "kimi-share" / "config.toml"
 
 
-def _apply_kimi(cred: dict) -> str:
-    if tomli_w is None:
-        raise RuntimeError("tomli-w 不可用，kimi provider 无法安全序列化")
-    path = _kimi_config_path()
-    try:
-        current = tomllib.loads(path.read_text()) if path.exists() else {}
-        if not isinstance(current, dict):
-            current = {}
-    except (OSError, tomllib.TOMLDecodeError):
-        current = {}
-    # provider_key 缺省用 cred_id（桥自有 share config，无用户原件风险）
-    pkey = cred.get("provider_key") or f"cred-{cred.get('cred_id')}"
-    providers = current.get("providers")
-    if not isinstance(providers, dict):
-        providers = {}
-    fields = _codex_provider_fields(cred)
-    fields.pop("env_key", None)   # kimi 侧认 api_key，不写占位 env_key
-    fields["api_key"] = cred.get("token") or ""
-    providers[pkey] = fields
-    current["providers"] = providers
+# ---------- kimi 凭证 overlay（Fix 3：ensure_sdk_share_dir 每会话重建覆盖） ----------
 
-    models = current.get("models")
-    if not isinstance(models, dict):
-        models = {}
-    # 账本把可用模型放在 models[]（CLI 原生 id，可含 provider 前缀），
-    # 单模型场景也接受 legacy 的 model 字段
+# kimi 凭证定义的 provider/model 落 overlay 清单（DATA_DIR/kimi_cred_overlay.json，
+# 0600），kimi_sdk_config.build_sdk_config() 把 overlay 合并进 native 净化结果后
+# 再生成 share config.toml——cred_sync 写入的 providers/models 不再被每次会话
+# spawn 的 ensure_sdk_share_dir() 重建冲掉。
+KIMI_OVERLAY_FILE = DATA_DIR / "kimi_cred_overlay.json"
+
+
+def _kimi_overlay_path() -> Path:
+    try:
+        from . import kimi_sdk_config as _ksc
+    except Exception:
+        return KIMI_OVERLAY_FILE
+    return _ksc.kimi_cred_overlay_file()
+
+
+def _load_kimi_overlay() -> dict:
+    path = _kimi_overlay_path()
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_kimi_overlay(data: dict) -> Path:
+    path = _kimi_overlay_path()
+    ensure_dirs()
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return path
+
+
+def _kimi_provider_fields(cred: dict, pkey: str) -> dict:
+    """SDK 1.45 ProviderType 合法字段（Fix 2a）：必填 type + api_key。
+    只输出 SDK 认的键：type/base_url/api_key + extra 显式给出的
+    custom_headers/env/reasoning_key。绝不写占位 env_key / wire_api。"""
+    extra = cred.get("extra")
+    extra = extra if isinstance(extra, dict) else {}
+    wire_api = cred.get("wire_api") or ""
+    ptype = (extra.get("type") or "").strip() or _kimi_provider_type(wire_api)
+    fields: dict = {
+        "type": ptype,
+        "base_url": cred.get("base_url") or "",
+        "api_key": _cred_token(cred),
+    }
+    for key in ("custom_headers", "env", "reasoning_key"):
+        if extra.get(key) is not None:
+            fields[key] = extra[key]
+    return fields
+
+
+def _kimi_provider_type(wire_api: str) -> str:
+    """wire_api → SDK ProviderType Literal 映射（见 kimi_cli.config
+    ProviderType：kimi/openai_legacy/openai_responses/anthropic/...）。
+    缺省/chat 保守回落 openai_legacy（chat/completions 兼容面最大）。"""
+    wa = (wire_api or "").lower()
+    if wa == "responses":
+        return "openai_responses"
+    if wa in ("kimi", "moonshot"):
+        return "kimi"
+    if wa == "anthropic":
+        return "anthropic"
+    return "openai_legacy"
+
+
+# SDK 1.45 LLMModel.capabilities 合法枚举（与 kimi_sdk_config.SDK_MODEL_CAPABILITIES 同源）
+_KIMI_CAPS_ALLOWED = {"image_in", "video_in", "thinking", "always_thinking"}
+
+
+def _kimi_model_fields(cred: dict, pkey: str, model_id: str) -> dict:
+    """SDK 1.45 LLMModel 合法字段（Fix 2b）：必填 provider/model/
+    max_context_size + capabilities（可空数组）；display_name 可选。
+    绝不写 base_url 到 model 条目（LLMModel 不认）。"""
+    extra = cred.get("extra")
+    extra = extra if isinstance(extra, dict) else {}
+    caps = extra.get("capabilities")
+    if isinstance(caps, (list, tuple)):
+        caps = [c for c in caps if c in _KIMI_CAPS_ALLOWED]
+    else:
+        caps = ["thinking"]
+    mctx = extra.get("max_context_size")
+    try:
+        mctx = int(mctx) if mctx is not None else 1048576
+    except (TypeError, ValueError):
+        mctx = 1048576
+    fields: dict = {
+        "provider": pkey,
+        "model": model_id,
+        "max_context_size": mctx,
+        "capabilities": caps,
+    }
+    if extra.get("display_name"):
+        fields["display_name"] = str(extra["display_name"])
+    return fields
+
+
+def _kimi_model_ids(cred: dict) -> list[str]:
+    """账本可用模型在 models[]（CLI 原生 id，可含 provider 前缀）；
+    单模型场景也接受 legacy 的 model 字段。"""
     model_ids = [str(m) for m in (cred.get("models") or []) if str(m or "")]
     if not model_ids and cred.get("model"):
         model_ids = [str(cred["model"])]
-    for model_id in model_ids:
-        models[f"{pkey}/{model_id}"] = {
-            "provider": pkey,
-            "model": model_id,
-            "base_url": cred.get("base_url") or "",
-        }
-    current["models"] = models
+    return model_ids
 
-    serialized = tomli_w.dumps(current)
-    tomllib.loads(serialized)
-    _atomic_write(path, serialized,
-                  f"config.kimi-share.cred-{cred.get('cred_id')}.bak")
-    return str(path)
+
+def _apply_kimi(cred: dict) -> str:
+    """本 cred 的 provider/models 落 overlay（合并式：先清本 cred 旧 key 再写新）。
+    返回 overlay 路径；share config.toml 由 kimi_sdk_config.ensure_sdk_share_dir()
+    在 spawn/本文件 sync 收尾时按 native+overlay 重生成。"""
+    cred_id = str(cred.get("cred_id") or "")
+    pkey = cred.get("provider_key") or f"cred-{cred_id}"
+    model_ids = _kimi_model_ids(cred)
+    overlay = _load_kimi_overlay()
+    providers = overlay.get("providers")
+    if not isinstance(providers, dict):
+        providers = {}
+    models = overlay.get("models")
+    if not isinstance(models, dict):
+        models = {}
+    by_cred = overlay.get("by_cred")
+    if not isinstance(by_cred, dict):
+        by_cred = {}
+    # 移除本 cred 之前定义的 key（幂等：同 cred 重落地不残留旧 model）
+    prior = by_cred.get(cred_id)
+    if isinstance(prior, dict):
+        providers.pop(prior.get("provider_key"), None)
+        for mk in (prior.get("model_keys") or []):
+            models.pop(mk, None)
+    providers[pkey] = _kimi_provider_fields(cred, pkey)
+    model_keys = []
+    for model_id in model_ids:
+        mkey = f"{pkey}/{model_id}"
+        models[mkey] = _kimi_model_fields(cred, pkey, model_id)
+        model_keys.append(mkey)
+    by_cred[cred_id] = {"provider_key": pkey, "model_keys": model_keys}
+    overlay["providers"] = providers
+    overlay["models"] = models
+    overlay["by_cred"] = by_cred
+    return str(_save_kimi_overlay(overlay))
+
+
+def _prune_kimi_overlay(kept_cred_ids: set[str]) -> None:
+    """删除/取消授权后清理：移除不再授权的 cred 在 overlay 里的 provider/model。"""
+    overlay = _load_kimi_overlay()
+    by_cred = overlay.get("by_cred")
+    if not isinstance(by_cred, dict):
+        return
+    providers = overlay.get("providers")
+    models = overlay.get("models")
+    if not isinstance(providers, dict):
+        providers = {}
+    if not isinstance(models, dict):
+        models = {}
+    removed = False
+    for cred_id, prior in list(by_cred.items()):
+        if cred_id in kept_cred_ids or not isinstance(prior, dict):
+            continue
+        providers.pop(prior.get("provider_key"), None)
+        for mk in (prior.get("model_keys") or []):
+            models.pop(mk, None)
+        by_cred.pop(cred_id, None)
+        removed = True
+    if removed:
+        overlay["providers"] = providers
+        overlay["models"] = models
+        overlay["by_cred"] = by_cred
+        _save_kimi_overlay(overlay)
+
+
+def _refresh_kimi_share() -> None:
+    """sync 收尾：overlay 写定后重生成 share config.toml（native+overlay 合并）。"""
+    try:
+        from . import kimi_sdk_config
+        kimi_sdk_config.ensure_sdk_share_dir()
+    except Exception as exc:  # 不因 share 重生成失败崩 sync
+        _log.warning("cred sync: kimi share config 重生成失败: %s", exc)
 
 
 # ---------- 落地：claude ----------
@@ -419,8 +606,9 @@ def _apply_claude(cred: dict) -> str:
     env = dict(_CLAUDE_ENV)
     if cred.get("base_url"):
         env["ANTHROPIC_BASE_URL"] = str(cred["base_url"])
-    if cred.get("token"):
-        env["ANTHROPIC_API_KEY"] = str(cred["token"])
+    token = _cred_token(cred)
+    if token:
+        env["ANTHROPIC_API_KEY"] = token
     extra = cred.get("extra")
     if isinstance(extra, dict):
         env.update({str(k): str(v) for k, v in extra.items()})
@@ -485,6 +673,7 @@ def sync_once() -> dict:
 
     claude = _collect_claude(creds)
     claude_ids = {id(c) for c in claude}
+    kimi_ids: set[str] = set()
     for cred in creds:
         if not isinstance(cred, dict) or not cred.get("cred_id"):
             stats["skipped"] += 1
@@ -500,6 +689,8 @@ def sync_once() -> dict:
             stats["skipped"] += 1
             continue
         cred_id = str(cred["cred_id"])
+        if backend == "kimi":
+            kimi_ids.add(cred_id)
         digest = _digest(cred)
         with _APPLIED_LOCK:
             if _APPLIED.get(cred_id) == digest:
@@ -523,6 +714,14 @@ def sync_once() -> dict:
             _save_applied()
         _audit_apply(cred, target, digest)
         _mark_restart_pending()
+
+    # kimi overlay 按当前授权集收尾：删除/取消授权的 cred 移除对应 key，
+    # 再重生成 share config.toml（native+overlay 合并）
+    try:
+        _prune_kimi_overlay(kimi_ids)
+        _refresh_kimi_share()
+    except Exception as exc:
+        _log.warning("cred sync: kimi overlay 收尾失败: %s", exc)
 
     _log.info("cred sync: fetched=%d applied=%d skipped=%d errors=%d",
               stats["fetched"], stats["applied"], stats["skipped"],

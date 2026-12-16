@@ -34,6 +34,8 @@ _CLAUDE_TOKEN = _s(99, 108, 97, 117, 100, 101, 45, 112, 114, 111, 118, 45, 116, 
 _SYSTEMD_KEY = _s(115, 121, 115, 116, 101, 109, 100, 45, 117, 110, 105, 116, 45, 107, 101, 121)
 _ZSHRC_KEY = _s(122, 115, 104, 114, 99, 45, 102, 97, 108, 108, 98, 97, 99, 107, 45, 107, 101, 121)
 _BRIDGE_TOKEN = _s(98, 114, 105, 100, 103, 101, 45, 115, 116, 97, 116, 105, 99, 45, 116, 111, 107)
+# 账本明文键 auth_token 形态的 token（GET /bridges/{route}/llm-credentials）
+_AUTHTOK = _s(97, 117, 116, 104, 45, 116, 111, 107, 101, 110, 45, 115, 104, 97, 112, 101)
 
 
 def _cred(**overrides) -> dict:
@@ -71,6 +73,9 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(cred_sync, "APPLIED_FILE", data_dir / "cred_applied.json")
     monkeypatch.setattr(cred_sync, "_kimi_config_path", lambda: share_dir / "config.toml")
     monkeypatch.setattr(kimi_sdk_config, "sdk_share_dir", lambda: share_dir)
+    # overlay 清单落在桥 data 目录（kimi_sdk_config 读同一 DATA_DIR 合并）
+    import bridge.config as bridge_config
+    monkeypatch.setattr(bridge_config, "DATA_DIR", data_dir)
     monkeypatch.setattr(runtime_config, "CONFIG_FILE", data_dir / "config.json")
     monkeypatch.setattr(runtime_config, "CONFIG_BAK_FILE", data_dir / "config.bak")
     monkeypatch.setattr(runtime_config, "any_busy_session", lambda: False)
@@ -124,8 +129,16 @@ def test_digest_tracks_cred_id_and_updated_at():
     base = _digest_a = cred_sync._digest(_cred())
     assert base != cred_sync._digest(_cred(cred_id="cred-2"))
     assert base != cred_sync._digest(_cred(updated_at="2026-12-06T00:00:00Z"))
-    # token 不进摘要（轮换只体现在 updated_at）
-    assert base == cred_sync._digest(_cred(token="rotated-value"))
+    # token 指纹进摘要：轮换（含 env 形态凭证不更新 updated_at）必触发重落地
+    assert base != cred_sync._digest(_cred(token="rotated-value"))
+    # auth_token 与 token 同源：同一值应一致（账本明文键 auth_token）
+    assert base == cred_sync._digest(_cred(auth_token=_TOKEN))
+
+
+def test_digest_fingerprint_not_token_plaintext():
+    digest = cred_sync._digest(_cred())
+    assert _TOKEN not in digest
+    assert "auth_token" not in digest and '"token"' not in digest
 
 
 def test_applied_state_file_holds_no_token(env, monkeypatch):
@@ -184,10 +197,77 @@ def test_kimi_writes_share_config_only(env, monkeypatch, tmp_path):
     written = _load(env["share"] / "config.toml")
     assert written["providers"]["k1"]["base_url"] == "https://api.example.test/v1"
     assert written["providers"]["k1"]["api_key"] == _TOKEN
+    assert written["providers"]["k1"]["type"] == "openai_responses"
     assert written["models"]["k1/kimi-k2"]["provider"] == "k1"
+    assert written["models"]["k1/kimi-k2"]["max_context_size"] == 1048576
+    assert "base_url" not in written["models"]["k1/kimi-k2"]  # SDK LLMModel 不认
     # 用户原件与 secrets.env 都不碰（kimi 走 share config，不落 env）
     assert user_config.read_text() == '[providers]\n[models]\n'
     assert not (env["data"] / "secrets.env").exists()
+
+
+def test_kimi_auth_token_shape_and_overlay(env, monkeypatch):
+    """Fix 1/3：账本下发 auth_token（无 token/env_key/updated_at），
+    _apply_kimi 应取 auth_token，且写入 overlay + share config。"""
+    _stub_fetch(monkeypatch, [_cred(backend="kimi", provider_key="k1",
+                                    env_key="", models=["kimi-k2"],
+                                    token="", auth_token=_AUTHTOK,
+                                    updated_at="")])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    written = _load(env["share"] / "config.toml")
+    assert written["providers"]["k1"]["api_key"] == _AUTHTOK
+    # overlay 文件也写入，0600
+    overlay = json.loads((env["data"] / "kimi_cred_overlay.json").read_text())
+    assert overlay["providers"]["k1"]["api_key"] == _AUTHTOK
+    assert "k1/kimi-k2" in overlay["models"]
+    assert overlay["by_cred"]["cred-1"]["provider_key"] == "k1"
+
+
+def test_kimi_provider_type_defaults(env, monkeypatch):
+    """Fix 2：wire_api 缺失→openai_legacy；type extra 覆盖优先。"""
+    _stub_fetch(monkeypatch, [_cred(backend="kimi", provider_key="k1",
+                                    models=["m1"], wire_api="",
+                                    extra={"type": "anthropic"})])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    written = _load(env["share"] / "config.toml")
+    assert written["providers"]["k1"]["type"] == "anthropic"  # extra 优先
+    assert written["providers"]["k1"]["api_key"] == _TOKEN
+
+
+def test_kimi_model_capabilities_filtered(env, monkeypatch):
+    """Fix 2：capabilities 过滤到 SDK 枚举，缺省 ["thinking"]。"""
+    _stub_fetch(monkeypatch, [_cred(backend="kimi", provider_key="k1",
+                                    models=["m1"],
+                                    extra={"capabilities": ["thinking", "tool_use"],
+                                           "max_context_size": "32768"})])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    written = _load(env["share"] / "config.toml")
+    assert written["models"]["k1/m1"]["capabilities"] == ["thinking"]
+    assert written["models"]["k1/m1"]["max_context_size"] == 32768
+    assert "base_url" not in written["models"]["k1/m1"]
+
+
+def test_kimi_cred_removed_prunes_overlay(env, monkeypatch):
+    """Fix 3：删除/取消授权的 kimi cred 从 overlay 移除对应 provider/model。"""
+    _stub_fetch(monkeypatch, [
+        _cred(cred_id="cred-1", backend="kimi", provider_key="k1", models=["m1"]),
+        _cred(cred_id="cred-2", backend="kimi", provider_key="k2", models=["m2"]),
+    ])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    overlay = json.loads((env["data"] / "kimi_cred_overlay.json").read_text())
+    assert "k1/m1" in overlay["models"] and "k2/m2" in overlay["models"]
+    # cred-2 删除（取消授权）：仅剩 cred-1
+    _stub_fetch(monkeypatch, [
+        _cred(cred_id="cred-1", backend="kimi", provider_key="k1", models=["m1"]),
+    ])
+    cred_sync.sync_once()
+    overlay = json.loads((env["data"] / "kimi_cred_overlay.json").read_text())
+    assert "k2/m2" not in overlay["models"] and "k2" not in overlay["providers"]
+    assert "k1/m1" in overlay["models"]
 
 
 # ---------- claude 不写用户 settings ----------
@@ -263,6 +343,94 @@ def test_apply_error_counted_and_others_continue(env, monkeypatch):
     _stub_no_restart(monkeypatch)
     stats = cred_sync.sync_once()
     assert stats["errors"] == 1 and stats["applied"] == 1
+
+
+# ---------- Fix 4：codex 配置路径尊重 CODEX_HOME ----------
+
+def test_codex_config_path_honors_codx_home(env, monkeypatch, tmp_path):
+    codex_home = tmp_path / "codx-home"
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(cred_sync, "_fetch_credentials",
+                        lambda: [_cred(provider_key="pool1", env_key="")])
+    _stub_no_restart(monkeypatch)
+    stats = cred_sync.sync_once()
+    assert stats["applied"] == 1
+    target = codex_home / "config.toml"
+    assert target.exists()
+    parsed = _load(target)
+    assert parsed["model_providers"]["pool1"]["base_url"] == "https://api.example.test/v1"
+    # 用户 ~/.codex 不写
+    assert not (env["codex"]).exists()
+
+
+def test_codex_config_path_default_without_codx_home(env, monkeypatch):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    assert cli_config.codex_config_path() == env["codex"]  # monkeypatch 的 CODEX_CONFIG_PATH
+
+
+# ---------- Fix 5：env_key 确定性生成 + secrets.env 载回 ----------
+
+def test_codex_deterministic_env_key_when_missing(env, monkeypatch):
+    """账本不下发 env_key → 生成 CRED_<BACKEND>_<cred_id 前8>_API_KEY。"""
+    _stub_fetch(monkeypatch, [_cred(env_key="")])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    parsed = _load(env["codex"])
+    env_key = parsed["model_providers"]["pool1"]["env_key"]
+    assert env_key == "CRED_CODEX_CRED1_API_KEY"  # cred-1 → 去非字母数字取前8 → CRED1
+    assert os.environ[env_key] == _TOKEN
+    secrets = env["data"] / "secrets.env"
+    assert env_key + "=" in secrets.read_text()
+    assert oct(secrets.stat().st_mode & 0o777) == "0o600"
+
+
+def test_env_key_prefers_ledger_value(env, monkeypatch):
+    _stub_fetch(monkeypatch, [_cred(env_key="POOL1_API_KEY")])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    parsed = _load(env["codex"])
+    assert parsed["model_providers"]["pool1"]["env_key"] == "POOL1_API_KEY"
+
+
+def test_secrets_reloaded_into_env_after_restart(env, monkeypatch):
+    """Fix 5：secrets.env 载回进程 env（重启后凭证不丢）。"""
+    _stub_fetch(monkeypatch, [_cred(env_key="")])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    env_key = "CRED_CODEX_CRED1_API_KEY"
+    # 模拟重启：清进程 env 的该 key
+    monkeypatch.delenv(env_key, raising=False)
+    count = cli_config.load_secrets_env()
+    assert count >= 1
+    assert os.environ[env_key] == _TOKEN
+
+
+def test_spawn_cli_env_reinjects_secrets_after_scrub(env, monkeypatch):
+    """Fix 6：spawn_cli_env 把 secrets.env 里桥凭证 key 回注（scrub 会剔除）。"""
+    monkeypatch.setenv("COTYK_LEDGER_TOKEN", _BRIDGE_TOKEN)
+    cred_sync._CLAUDE_ENV.clear()
+    out = cred_sync.spawn_cli_env(
+        base={"PATH": "/usr/bin", "COTYK_LEDGER_TOKEN": _BRIDGE_TOKEN})
+    # 没有 cred 落地过 secrets.env → 只保证 scrub 与回注不崩
+    assert "COTYK_LEDGER_TOKEN" not in out
+    assert out["PATH"] == "/usr/bin"
+
+
+def test_codex_reads_auth_token_and_roundtrips_env(env, monkeypatch):
+    """Fix 1/5：codex 读 auth_token（账本明文键），env_key 确定性生成落
+    secrets.env + 进程 env，spawn 经 secrets 回注可取回。"""
+    _stub_fetch(monkeypatch, [_cred(env_key="", token="",
+                                    auth_token=_AUTHTOK)])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    env_key = "CRED_CODEX_CRED1_API_KEY"
+    assert os.environ[env_key] == _AUTHTOK
+    secrets = env["data"] / "secrets.env"
+    assert env_key + "=" + _AUTHTOK in secrets.read_text()
+    # spawn 环境 scrub 后 secrets 回注 → codex 子进程可读
+    monkeypatch.delenv(env_key, raising=False)
+    out = cred_sync.spawn_cli_env(base={"PATH": "/usr/bin"})
+    assert out[env_key] == _AUTHTOK
 
 
 # ---------- 审计 ----------

@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.7.7] - 2026-12-16
+
+- **账本凭证下发 → 桥落地 → CLI 生效全链修复**（2026-12-16 排查：管理台给
+  kimi 提供方勾选授权主机后，桥每 5 分钟拉到 1 条凭证但不生效，六处根因）：
+  1. **字段名不匹配**：账本 GET `/bridges/{route}/llm-credentials` 明文键是
+     `auth_token`，且不返回 `token`/`env_key`/`updated_at`；`cred_sync` 此前
+     只读 `cred.get("token")`（永远空）。统一 `_cred_token()` 取
+     `auth_token or token`；`_digest()` 加入 token 的 sha256 摘要（绝不存
+     原文），凭证轮换（含环境变量形态）必触发重新落地。
+  2. **kimi 配置对 SDK 非法**：此前写的 provider 缺必填 `type`、model 缺
+     `max_context_size` 且多写 SDK 不认的 `base_url`。`_apply_kimi` 现输出
+     合法字段：provider 含 `type`（`extra.type` 优先，否则 wire_api 映射
+     responses→openai_responses、缺省/chat→openai_legacy）；model 条目含
+     `provider/model/max_context_size`（缺省 1048576）与 `capabilities`
+     （过滤到 SDK 枚举，缺省 thinking）。
+  3. **kimi 配置被覆盖**：`ensure_sdk_share_dir()` 每会话 spawn 从 native 重建
+     冲掉 cred 写入。cred_sync 现把凭证定义的 providers/models 写 overlay
+     清单（`DATA_DIR/kimi_cred_overlay.json`，0600），按当前授权集重算
+     （取消授权/删除即移除对应 key）；`kimi_sdk_config` 的
+     `build_sdk_config()`/`ensure_sdk_share_dir()`/`kimi_declared_model_keys()`
+     合并 overlay（覆盖/追加 native）。
+  4. **codex 配置路径**：`cli_config.CODEX_CONFIG_PATH` 忽略 `CODEX_HOME`
+     （146 设 CODEX_HOME=/mnt/存储/codex/home 却写错位置）。新增
+     `cli_config.codex_config_path()` 优先 `CODEX_HOME`，`_apply_codex` 改走
+     该函数，测试仍可 monkeypatch `CODEX_CONFIG_PATH`。
+  5. **codex env_key 确定性生成 + 重启载回**：账本不下发 env_key → 生成
+     `CRED_<BACKEND>_<cred_id 去非字母数字前8>_API_KEY`；token 落
+     `data/secrets.env`（0600）+ 进程 env。新增 `cli_config.load_secrets_env()`
+     启动/spawn 载回 secrets.env，重启后 codex/claude 凭证不丢。
+  6. **spawn 注入没接线**：codex_rpc/claude_proc/api_sessions/execution_registry
+     四个 spawn 点此前直接用 `scrub_credentials_env()`（会删掉 `*_API_KEY`）。
+     统一改走 `cred_sync.spawn_cli_env()`（配置值优先、桥凭证仍剔除、CLI key
+     与 secrets.env 回注、claude overrides 叠加）。
+
 ## [1.7.6] - 2026-12-14
 
 - **codex 会话 updated_at 活性真源转正**（task 8ed5a493）：`_find_rollout_path`

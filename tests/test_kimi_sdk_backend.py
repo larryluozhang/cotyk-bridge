@@ -20,6 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import bridge.kimi_sdk_backend as ksb
+from bridge.toml_compat import tomllib
 
 
 @pytest.fixture
@@ -676,6 +677,78 @@ def test_sdk_ensure_model_fallback(monkeypatch, tmp_path):
     assert ensure_model("unwalled/auto:kimi") == "unwalled/auto:kimi"
     assert ensure_model("kimi-code/kimi-for-coding") == \
         "kimi-code/kimi-for-coding"
+
+# ---------- Fix 3：凭证 overlay 合并（cred_sync 写 → 桥 SDK 配置读） ----------
+
+def test_kimi_build_sdk_config_merges_overlay(monkeypatch, tmp_path):
+    """Fix 3：build_sdk_config 把 overlay 的 provider/model 合并进 share 配置，
+    native 无 models 也不回 minimal（凭证新增模型必须落地）。"""
+    import bridge.kimi_sdk_config as ksc
+    import bridge.config as bconfig
+    data_dir = tmp_path / "bridge-data"
+    data_dir.mkdir(parents=True)
+    monkeypatch.setattr(bconfig, "DATA_DIR", data_dir)
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(tmp_path / "absent-native.toml"))
+    overlay = {
+        "providers": {"k1": {"type": "openai_responses", "base_url": "https://x",
+                             "api_key": "sk-abc"}},
+        "models": {"k1/m1": {"provider": "k1", "model": "m1",
+                             "max_context_size": 1048576,
+                             "capabilities": ["thinking"]}},
+    }
+    (data_dir / "kimi_cred_overlay.json").write_text(
+        json.dumps(overlay, ensure_ascii=False), encoding="utf-8")
+    cfg, source = ksc.build_sdk_config()
+    assert cfg["providers"]["k1"]["type"] == "openai_responses"
+    assert cfg["models"]["k1/m1"]["provider"] == "k1"
+    assert cfg["models"]["k1/m1"]["max_context_size"] == 1048576
+    assert source in ("native+overlay",)
+
+
+def test_kimi_declared_model_keys_includes_overlay(monkeypatch, tmp_path):
+    """Fix 3：kimi_declared_model_keys 返回 native + overlay 的模型键。"""
+    import bridge.kimi_sdk_config as ksc
+    import bridge.config as bconfig
+    data_dir = tmp_path / "bridge-data"
+    data_dir.mkdir(parents=True)
+    monkeypatch.setattr(bconfig, "DATA_DIR", data_dir)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[models."kimi-code/kimi-for-coding"]\nprovider = "x"\n'
+                   'model = "kimi-for-coding"\n', encoding="utf-8")
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
+    (data_dir / "kimi_cred_overlay.json").write_text(
+        json.dumps({"providers": {}, "models": {"k1/m1": {"provider": "k1"}}},
+                   ensure_ascii=False), encoding="utf-8")
+    keys = ksc.kimi_declared_model_keys()
+    assert "kimi-code/kimi-for-coding" in keys
+    assert "k1/m1" in keys
+
+
+def test_kimi_overlay_merge_survives_ensure_sdk_share_dir(monkeypatch,
+                                                          tmp_path):
+    """Fix 3：ensure_sdk_share_dir 重建 config.toml 时 overlay 不丢（此前每次
+    会话 spawn 从 native 重建，cred 写入被冲掉）。"""
+    import bridge.kimi_sdk_config as ksc
+    import bridge.config as bconfig
+    share = tmp_path / "share"
+    share.mkdir()
+    data_dir = tmp_path / "bridge-data"
+    data_dir.mkdir(parents=True)
+    monkeypatch.setattr(ksc, "sdk_share_dir", lambda: share)
+    monkeypatch.setattr(bconfig, "DATA_DIR", data_dir)
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(tmp_path / "absent-native.toml"))
+    (data_dir / "kimi_cred_overlay.json").write_text(
+        json.dumps({
+            "providers": {"k1": {"type": "kimi", "base_url": "https://x",
+                                 "api_key": "sk-abc"}},
+            "models": {"k1/m1": {"provider": "k1", "model": "m1",
+                                 "max_context_size": 262144,
+                                 "capabilities": ["thinking"]}},
+        }, ensure_ascii=False), encoding="utf-8")
+    ksc.ensure_sdk_share_dir()
+    cfg = tomllib.loads((share / "config.toml").read_text())
+    assert cfg["providers"]["k1"]["type"] == "kimi"
+    assert cfg["models"]["k1/m1"]["max_context_size"] == 262144
 
 # ---------- SDK 布局（context.jsonl）定位与 adopt_legacy 短路 ----------
 # 背景（2026-12-05 桥 SDK 会话 94e4a849 实证）：in-process SDK 自建会话只落

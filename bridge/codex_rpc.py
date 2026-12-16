@@ -4,27 +4,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 from typing import Any, Awaitable, Callable
 
 
 def codex_env() -> dict:
-    """codex 需要 FREELLMAPI_API_KEY；从 ~/.zshrc 提取（用户的 codex 配置依赖它）。
+    """codex 子进程统一环境：桥凭证剔除 + CLI key 回注 + secrets.env 凭证
+    回注 + claude overrides（走 cred_sync.spawn_cli_env，config 值优先）。
 
     另：codex(rust/reqwest) 会读 macOS 系统代理（ClashX 127.0.0.1:7890），
     而 ClashX 不会路由 Tailscale 段（100.64.0.0/10）→ 502 Bad Gateway。
     必须用 NO_PROXY 把 Tailscale 段摘出代理（2026-09-11 实测）。
     """
-    from .ledger_token import scrub_credentials_env
-    env = scrub_credentials_env()  # 桥凭证不出桥（ChatGPT 供应链项）
-    if "FREELLMAPI_API_KEY" not in env:
-        try:
-            for line in open(os.path.expanduser("~/.zshrc")):
-                m = re.match(r"^export (FREELLMAPI_API_KEY)=(.+)$", line.strip())
-                if m:
-                    env[m.group(1)] = m.group(2).strip().strip('"').strip("'")
-        except OSError:
-            pass
+    from .cred_sync import spawn_cli_env
+    env = spawn_cli_env()
     no_proxy = "100.64.0.0/10, 192.168.0.0/16, 127.0.0.1, localhost"
     env["NO_PROXY"] = no_proxy
     env["no_proxy"] = no_proxy
