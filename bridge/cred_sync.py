@@ -658,6 +658,16 @@ def _mark_restart_pending() -> None:
         pass
 
 
+def own_backend() -> str:
+    """本桥的 CLI 后端（BRIDGE_BACKEND，缺省 claude）——只应用本后端凭证。
+
+    2026-12-16 实证：146 的 codex 桥（route 146:codex）被授权了 kimi 凭证，
+    sync_once 不看后端直接按凭证的 backend 分派 → _apply_kimi 写进了
+    ~/.kimi-bridge/sdk-share/config.toml（146:kimi 桥的 share config），
+    跨后端串写。凭证只对自己 backend 的桥有意义，其余一律跳过。"""
+    return os.environ.get("BRIDGE_BACKEND", "claude").strip().lower() or "claude"
+
+
 def sync_once() -> dict:
     """拉取 → 比对 → 幂等应用。返回 {fetched, applied, skipped, errors}。
     拉取失败/未配置：沿用旧配置，只告警不崩。"""
@@ -671,7 +681,8 @@ def sync_once() -> dict:
     with _APPLIED_LOCK:
         _load_applied()
 
-    claude = _collect_claude(creds)
+    mine = own_backend()
+    claude = _collect_claude(creds) if mine == "claude" else []
     claude_ids = {id(c) for c in claude}
     kimi_ids: set[str] = set()
     for cred in creds:
@@ -679,6 +690,10 @@ def sync_once() -> dict:
             stats["skipped"] += 1
             continue
         backend = cred.get("backend")
+        if backend != mine:
+            # 跨后端凭证（别的 CLI 的）与本桥无关：不落配置、不碰 overlay。
+            stats["skipped"] += 1
+            continue
         if backend == "claude" and id(cred) not in claude_ids:
             stats["skipped"] += 1
             continue
@@ -716,12 +731,15 @@ def sync_once() -> dict:
         _mark_restart_pending()
 
     # kimi overlay 按当前授权集收尾：删除/取消授权的 cred 移除对应 key，
-    # 再重生成 share config.toml（native+overlay 合并）
-    try:
-        _prune_kimi_overlay(kimi_ids)
-        _refresh_kimi_share()
-    except Exception as exc:
-        _log.warning("cred sync: kimi overlay 收尾失败: %s", exc)
+    # 再重生成 share config.toml（native+overlay 合并）。仅 kimi 桥执行——
+    # codex/claude 桥不得触碰 ~/.kimi-bridge/sdk-share（2026-12-16 实证：
+    # codex 桥无条件刷新 share。另一桥的配置目录被串写）。
+    if mine == "kimi":
+        try:
+            _prune_kimi_overlay(kimi_ids)
+            _refresh_kimi_share()
+        except Exception as exc:
+            _log.warning("cred sync: kimi overlay 收尾失败: %s", exc)
 
     _log.info("cred sync: fetched=%d applied=%d skipped=%d errors=%d",
               stats["fetched"], stats["applied"], stats["skipped"],

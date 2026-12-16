@@ -91,7 +91,13 @@ def env(monkeypatch, tmp_path):
     cred_sync.reset_for_test()
 
 
-def _stub_fetch(monkeypatch, creds):
+def _stub_fetch(monkeypatch, creds, backend=None):
+    """stub 拉取。backend 缺省取首条凭证的 backend——sync_once 只应用本桥
+    (BRIDGE_BACKEND) 后端的凭证（Fix 7 跨后端隔离）。"""
+    if backend is None:
+        first = creds[0] if creds else {}
+        backend = first.get("backend") or "claude"
+    monkeypatch.setenv("BRIDGE_BACKEND", backend)
     monkeypatch.setattr(cred_sync, "_fetch_credentials", lambda: creds)
 
 
@@ -335,14 +341,39 @@ def test_sync_once_never_raises_on_bad_creds(env, monkeypatch):
 
 
 def test_apply_error_counted_and_others_continue(env, monkeypatch):
+    import bridge.cred_sync as cs
+
+    real_apply = cs._apply_codex
+
     def bad_codex(cred):
-        raise RuntimeError("disk full")
+        if cred.get("cred_id") == "cred-1":
+            raise RuntimeError("disk full")
+        return real_apply(cred)
+
     monkeypatch.setattr(cred_sync, "_apply_codex", bad_codex)
-    _stub_fetch(monkeypatch, [_cred(), _cred(cred_id="cred-2", backend="claude",
-                                             provider_key="", env_key="")])
+    _stub_fetch(monkeypatch, [_cred(), _cred(cred_id="cred-2", backend="codex",
+                                             provider_key="pool2", env_key="")])
     _stub_no_restart(monkeypatch)
     stats = cred_sync.sync_once()
     assert stats["errors"] == 1 and stats["applied"] == 1
+
+
+def test_sync_once_skips_other_backend_credentials(env, monkeypatch):
+    """Fix 7（2026-12-16 146 实证）：codex 桥不得应用 kimi 凭证。
+    146:codex 拉到了共享给它的 kimi 凭证，按凭证 backend 分派执行
+    _apply_kimi → 写进 ~/.kimi-bridge/sdk-share/config.toml（146:kimi 的
+    share config），跨后端串写。sync_once 必须只应用本桥后端的凭证。"""
+    _stub_fetch(monkeypatch, [_cred(backend="kimi", provider_key="unwalled",
+                                    models=["auto:kimi"])],
+                backend="codex")
+    _stub_no_restart(monkeypatch)
+    stats = cred_sync.sync_once()
+    assert stats["applied"] == 0 and stats["skipped"] == 1
+    # kimi overlay 未写；share config 未被本桥创建/改写（不触碰别的桥配置）
+    assert not (env["data"] / "kimi_cred_overlay.json").exists()
+    share_cfg = env["share"] / "config.toml"
+    assert not share_cfg.exists() or "unwalled" not in share_cfg.read_text()
+
 
 
 # ---------- Fix 4：codex 配置路径尊重 CODEX_HOME ----------
@@ -350,6 +381,7 @@ def test_apply_error_counted_and_others_continue(env, monkeypatch):
 def test_codex_config_path_honors_codx_home(env, monkeypatch, tmp_path):
     codex_home = tmp_path / "codx-home"
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("BRIDGE_BACKEND", "codex")
     monkeypatch.setattr(cred_sync, "_fetch_credentials",
                         lambda: [_cred(provider_key="pool1", env_key="")])
     _stub_no_restart(monkeypatch)
