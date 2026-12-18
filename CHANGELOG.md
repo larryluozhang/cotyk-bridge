@@ -1,3 +1,14 @@
+## [1.7.10] - 2026-12-18
+
+- **工作区可新建（在主机目录上登记）**：客户端「新建到」选择器原来只能选已有会话聚合出的
+  cwd（`/workspaces` 从会话 meta/jsonl 的 cwd 聚合），无法在主机上选一个新目录建工作区，
+  导致「一个项目一个工作区」做不到。新增 `POST /api/v1/workspaces {path}`：把主机上
+  已存在的绝对路径登记进桥配置 `config.json.workspaces` 清单（runtime_config 新字段
+  `workspaces`，PATCH 白名单放行；幂等）；`GET /api/v1/workspaces` 把该清单并入列表
+  （`session_count` 可为 0）。之后在该目录建会话时 `workspace_id=workspace_id_of(cwd)`
+  自然归入同一工作区。`GET /api/v1/workspaces` 的 codex 分支（thread/list 聚合）暂未并入清单。
+  openapi.yaml 补 `POST /api/v1/workspaces`；契约测试 test_workspaces_create_registers_dir。
+
 ## [1.7.9] - 2026-12-18
 
 - **kimi SDK 后端 turn 失败可观测 + 状态自愈**（2026-12-18 排查：桥 9102
@@ -55,17 +66,6 @@
   窗口）、嵌套 TurnEnd→即时 subagent.finished。
 
 # Changelog
-
-## [1.7.10] - 2026-12-18
-
-- **工作区可新建（在主机目录上登记）**：客户端「新建到」选择器原来只能选已有会话聚合出的
-  cwd（`/workspaces` 从会话 meta/jsonl 的 cwd 聚合），无法在主机上选一个新目录建工作区，
-  导致「一个项目一个工作区」做不到。新增 `POST /api/v1/workspaces {path}`：把主机上
-  已存在的绝对路径登记进桥配置 `config.json.workspaces` 清单（runtime_config 新字段
-  `workspaces`，PATCH 白名单放行；幂等）；`GET /api/v1/workspaces` 把该清单并入列表
-  （`session_count` 可为 0）。之后在该目录建会话时 `workspace_id=workspace_id_of(cwd)`
-  自然归入同一工作区。`GET /api/v1/workspaces` 的 codex 分支（thread/list 聚合）暂未并入清单。
-  openapi.yaml 补 `POST /api/v1/workspaces`；契约测试 test_workspaces_create_registers_dir。
 
 ## [1.7.7] - 2026-12-16
 
