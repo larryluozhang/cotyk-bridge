@@ -1,3 +1,33 @@
+## [1.7.11] - 2026-12-18
+
+- **kimi 子代理事件解析修复 + 只读子代理 turns 端点**（FIX-SUBAGENT-TURNS）：
+  1. **`_subagent_ops` 内层事件类型/usage 修复**（`bridge/kimi_sdk_backend.py`）：
+     kimi-agent-sdk 0.0.6 `SubagentEvent` 的 `model_dump()` 经 `field_serializer`
+     输出无 `type` 的裸 payload（`StatusUpdate` 只剩 `context_usage` 等键，
+     `TurnEnd` 为 `{}`），且首条事件在 `subagent.started` 后提前 return，导致
+     `subagent.event` 的 `event_type` 恒 `""`、首条 `StatusUpdate` 的 usage 丢失、
+     嵌套 `TurnEnd` 无法即时收尾。现优先取 `type(msg.event).__name__` 作为
+     `inner_type`（dict/无名才回落 `inner["type"]`），首条事件在发
+     `subagent.started` 后继续发 `subagent.event` 并累积 usage；嵌套 `TurnEnd`
+     即时发 `subagent.finished`（若为首条则先发 `started`），`flush_subagents()`
+     不重复补发。
+  2. **只读子代理 turns 端点** `GET /api/v1/sessions/{session_id}/agents/{agent_id}/turns`
+     （`bridge/api_interactions.py`、`bridge/kimi_native_proxy.py`）：
+     对齐原生 kimi-web 点开子代理卡片的只读交互。`agent_id=main` 委托
+     `get_turns`（`/agents/main/turns` 行为不变）；`agent_id` 白名单
+     `[A-Za-z0-9_-]{1,64}` + `resolve()` 目录约束（拒绝路径穿越，非法 40001）；
+     native 会话经 `kimi_native_proxy.list_agent_turns` 转发原生（不可达回落
+     本地 wire，原生 HTTP 错误透传）；桥/SDK 会话直读
+     `<session_dir>/subagents/<aid>/wire.jsonl`（无 wire 回退 `context.jsonl`，
+     兼容 `<session_dir>/agents/<aid>/wire.jsonl`），复用 `aggregate_turns`
+     与条数 + 600KB 字节双上限 / `before_ordinal` 分页，turn 附
+     `agent_id` / `readonly: true`，`meta.json` 透传至 `data.meta`；
+     不存在返回 `code=40404`。`contracts/openapi.yaml` 已登记。
+  3. **SDK wire/context 消息帧解析**：新增 `_sdk_message_file_to_records` /
+     `read_subagent_turns`（`bridge/kimi_sdk_backend.py`），把 kimi-cli SDK
+     协议帧（`TurnBegin`/`ContentPart`/`ToolCall`/`ToolResult`）与 OpenAI
+     消息行 `context.jsonl` 归一为 canonical 记录（user/assistant/thinking/tool）。
+
 ## [1.7.10] - 2026-12-18
 
 - **工作区可新建（在主机目录上登记）**：客户端「新建到」选择器原来只能选已有会话聚合出的

@@ -661,6 +661,19 @@ paths:
         - {name: before_ordinal, in: query, schema: {type: integer, default: 0, minimum: 0}, description: ">0 时取 ordinal 更小（更旧）一页"}
       responses:
         "200": {$ref: "#/components/responses/EnvelopeOK"}
+  /api/v1/sessions/{session_id}/agents/{agent_id}/turns:
+    get:
+      tags: [interact]
+      summary: 只读子代理历史 turn 聚合（native 转发原生；SDK 直读 subagents/<aid>/wire.jsonl；agent_id=main 委托主线）
+      parameters:
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: agent_id, in: path, required: true, schema: {type: string, pattern: "^[A-Za-z0-9_-]{1,64}$"}, description: "子代理 id；main 走主线 get_turns"}
+        - {name: page_size, in: query, schema: {type: integer, default: 50, minimum: 1}}
+        - {name: before_ordinal, in: query, schema: {type: integer, default: 0, minimum: 0}, description: ">0 时取 ordinal 更小（更旧）一页"}
+      responses:
+        "200":
+          description: 成功 code=0（data 含 turns/has_more，可选 meta；turn 标 agent_id 与 readonly=true）；agent_id 非法 40001；子代理转录不存在 40404
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}/turns:
     get:
       tags: [interact]

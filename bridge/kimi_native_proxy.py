@@ -386,6 +386,32 @@ def list_turns(session_id: str, page_size: int = 200) -> list:
     return ((parsed.get("data") or {}).get("turns")) or []
 
 
+def list_agent_turns(session_id: str, agent_id: str, page_size: int = 50,
+                     before_ordinal: int = 0) -> dict:
+    """原生 GET /sessions/{sid}/agents/{agent_id}/turns（只读，含子代理）。
+
+    成功返回原生 `data`（`{turns, has_more}`，可能附 `meta` 等字段）；
+    不可达 / 非 2xx / HTTP 200 包错误码均抛 NativeProxyError（调用方映射，
+    绝不假成功）。原生响应无 data.turns 时归一为空页。
+    """
+    from urllib.parse import quote
+    q = f"?page_size={min(max(int(page_size), 1), 200)}"
+    if before_ordinal and int(before_ordinal) > 0:
+        q += f"&before_ordinal={int(before_ordinal)}"
+    path = (f"/api/v1/sessions/{quote(session_id, safe='')}"
+            f"/agents/{quote(agent_id, safe='')}/turns{q}")
+    status, body = _request("GET", path, timeout=10.0)
+    _status, parsed = _checked(status, body)
+    data = parsed.get("data")
+    if not isinstance(data, dict):
+        return {"turns": [], "has_more": False}
+    out = dict(data)
+    if not isinstance(out.get("turns"), list):
+        out["turns"] = []
+    out["has_more"] = bool(out.get("has_more", False))
+    return out
+
+
 _states_cache: tuple[float, dict] = (0.0, {})
 _STATES_TTL = 2.0  # 秒；双端轮询列表时防抖，原生侧代价一次本地 HTTP
 

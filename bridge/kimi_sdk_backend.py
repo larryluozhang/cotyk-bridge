@@ -29,6 +29,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -231,6 +232,276 @@ def _sdk_wire_to_records(wire_path: Path) -> list[dict]:
 
 def _sdk_sessions_root() -> Path:
     return Path.home() / ".kimi-code" / "sessions"
+
+
+_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def is_valid_agent_id(agent_id: str) -> bool:
+    """子代理 id 白名单（防路径穿越：拒绝 `..`、`/`、`\\` 与超长串）。"""
+    return bool(agent_id and _AGENT_ID_RE.fullmatch(agent_id)
+                and ".." not in agent_id)
+
+
+def _safe_subdir(base: Path, name: str) -> Path | None:
+    """解析 base/name 并要求 resolve 后仍在 base 内（防符号链接逃逸）。"""
+    try:
+        root = base.resolve()
+        target = (root / name).resolve()
+    except OSError:
+        return None
+    if target != root and root in target.parents:
+        return target
+    return None
+
+
+def _wire_like_to_records(path: Path) -> list[dict]:
+    """单文件转录 → canonical 记录（旧→新）。
+
+    优先 wire_canonical（native 三类型嗅探 + 解析）；子代理 wire.jsonl
+    （SDK/native CLI 的 `{"timestamp", "message": {"type", "payload"}}`
+    协议帧）与 context.jsonl 兜底：
+    - wire 帧带 TurnBegin/ContentPart/ToolCall/ToolResult 时逐帧转记录；
+    - context.jsonl（OpenAI 消息行）复用 read_sdk_context 同款解析。
+    """
+    if wire_canonical.looks_native(path):
+        return wire_canonical.parse_native_wire(path)
+    records = _sdk_wire_to_records(path)
+    if records:
+        return records
+    return _sdk_message_file_to_records(path)
+
+
+def _sdk_message_file_to_records(path: Path) -> list[dict]:
+    """SDK wire 协议帧 / context.jsonl 消息行 → canonical 记录（旧→新）。"""
+    from datetime import timedelta, timezone as _tz
+    tz8 = _tz(timedelta(hours=8))
+    recs: list[dict] = []
+    pending_tools: dict[str, int] = {}
+
+    def _ts(d: dict) -> str:
+        ts = d.get("timestamp") or d.get("time")
+        if ts is None:
+            return ""
+        try:
+            val = float(ts)
+            if val > 1e12:
+                val /= 1000.0
+            return datetime.fromtimestamp(val, tz8).isoformat()
+        except (TypeError, ValueError, OSError, OverflowError):
+            return ""
+
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for lineno, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        created = _ts(d)
+        # 1) SDK / kimi-cli wire 协议帧：{"timestamp":..., "message": {"type", "payload"}}
+        msg = d.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("type"), str):
+            mtype = msg["type"]
+            payload = msg.get("payload")
+            if isinstance(payload, dict):
+                payload = {**payload, "type": payload.get("type") or mtype}
+            else:
+                payload = {"type": mtype}
+            if mtype == "TurnBegin":
+                text = _text_of(payload.get("user_input"))
+                if text:
+                    recs.append({"id": f"w{lineno}", "role": "user",
+                                 "content": [{"type": "text", "text": text}],
+                                 "created_at": created})
+            elif mtype == "SteerInput":
+                text = _text_of(payload.get("user_input"))
+                if text:
+                    recs.append({"id": f"w{lineno}", "role": "user",
+                                 "content": [{"type": "text",
+                                              "text": STEER_MARK + text}],
+                                 "created_at": created})
+            elif mtype in ("ContentPart", "TextPart", "ThinkPart"):
+                ptype = payload.get("type")
+                if ptype == "text" and payload.get("text"):
+                    recs.append({"id": f"w{lineno}", "role": "assistant",
+                                 "content": [{"type": "text",
+                                              "text": str(payload["text"])}],
+                                 "created_at": created})
+                elif ptype == "think" and payload.get("think"):
+                    recs.append({"id": f"w{lineno}", "role": "thinking",
+                                 "content": [{"type": "text",
+                                              "text": str(payload["think"])}],
+                                 "created_at": created})
+            elif mtype == "ToolCall":
+                fn = payload.get("function") or {}
+                name = fn.get("name") or payload.get("name") or "tool"
+                args = fn.get("arguments")
+                if args is None:
+                    args = payload.get("args") or ""
+                if not isinstance(args, str):
+                    args = json.dumps(args, ensure_ascii=False)
+                cid = str(payload.get("id") or f"w{lineno}#c")
+                recs.append({"id": cid, "role": "tool",
+                             "content": [{"type": "text",
+                                          "text": args[:400]}],
+                             "created_at": created, "tool_name": str(name),
+                             "tool_done": False})
+                pending_tools[cid] = len(recs) - 1
+            elif mtype == "ToolResult":
+                rv = payload.get("return_value") or {}
+                out = rv.get("output")
+                if out is None:
+                    out = rv.get("content") or payload.get("result") or ""
+                if not isinstance(out, str):
+                    out = _text_of(out) or json.dumps(out, ensure_ascii=False)
+                cid = str(payload.get("tool_call_id") or "")
+                idx = pending_tools.pop(cid, None) if cid else None
+                if idx is not None and 0 <= idx < len(recs):
+                    recs[idx]["content"] = [{"type": "text",
+                                             "text": out[:400] or "（空）"}]
+                    recs[idx]["tool_done"] = True
+                elif out:
+                    recs.append({"id": f"w{lineno}", "role": "tool",
+                                 "content": [{"type": "text",
+                                              "text": out[:400]}],
+                                 "created_at": created, "tool_name": "tool",
+                                 "tool_done": True})
+            continue
+        # 2) context.jsonl 消息行（{"role": "user"|"assistant"|"tool", ...}）
+        role = d.get("role")
+        if role == "user":
+            text = _text_of(d.get("content"))
+            if text:
+                recs.append({"id": str(d.get("id") or f"c{lineno}"),
+                             "role": "user",
+                             "content": [{"type": "text", "text": text}],
+                             "created_at": created})
+        elif role == "assistant":
+            content = d.get("content")
+            texts: list[str] = []
+            if isinstance(content, str):
+                if content.strip():
+                    texts.append(content)
+            elif isinstance(content, list):
+                for b in content:
+                    if isinstance(b, dict) and b.get("type") == "text" and b.get("text"):
+                        texts.append(str(b["text"]))
+                    elif isinstance(b, dict) and b.get("type") == "think" and b.get("think"):
+                        recs.append({"id": f"c{lineno}t", "role": "thinking",
+                                     "content": [{"type": "text",
+                                                  "text": str(b["think"])}],
+                                     "created_at": created})
+            if texts:
+                recs.append({"id": str(d.get("id") or f"c{lineno}"),
+                             "role": "assistant",
+                             "content": [{"type": "text", "text": "\n".join(texts)}],
+                             "created_at": created})
+            for ti, tc in enumerate(d.get("tool_calls") or []):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                name = fn.get("name") or tc.get("name") or "tool"
+                args = fn.get("arguments")
+                if args is None:
+                    args = tc.get("args") or ""
+                if not isinstance(args, str):
+                    args = json.dumps(args, ensure_ascii=False)
+                cid = str(tc.get("id") or f"c{lineno}#c{ti}")
+                recs.append({"id": cid, "role": "tool",
+                             "content": [{"type": "text", "text": args[:400]}],
+                             "created_at": created, "tool_name": str(name),
+                             "tool_done": False})
+                pending_tools[cid] = len(recs) - 1
+        elif role == "tool":
+            out = _text_of(d.get("content"))
+            cid = str(d.get("tool_call_id") or "")
+            idx = pending_tools.pop(cid, None) if cid else None
+            if idx is not None and 0 <= idx < len(recs):
+                if out:
+                    recs[idx]["content"] = [{"type": "text",
+                                             "text": out[:400]}]
+                recs[idx]["tool_done"] = True
+            elif out:
+                recs.append({"id": f"c{lineno}", "role": "tool",
+                             "content": [{"type": "text", "text": out[:400]}],
+                             "created_at": created, "tool_name": "tool",
+                             "tool_done": True})
+    for idx in pending_tools.values():
+        if 0 <= idx < len(recs):
+            recs[idx]["tool_done"] = True
+    return recs
+
+
+def find_sdk_session_dir(session_id: str) -> Path | None:
+    """定位会话目录（SDK context.jsonl 布局或 native agents/main 布局）。"""
+    ctx = find_sdk_context(session_id)
+    if ctx is not None:
+        return ctx.parent
+    from . import wire_canonical as _wc
+    sd = _wc.find_session_dir(session_id)
+    if sd is not None:
+        return sd
+    wire = _wc.locate_main_wire(session_id)
+    if wire is not None:
+        # native 布局 <session_dir>/agents/<agent>/wire.jsonl
+        if wire.parent.parent.name == "agents":
+            return wire.parent.parent.parent
+        return wire.parent
+    return None
+
+
+def read_sdk_wire_records(path: Path) -> list[dict]:
+    """公开只读解析入口（canonical 优先，SDK wire/context 兜底）。"""
+    return _wire_like_to_records(path)
+
+
+def read_subagent_turns(session_id: str, agent_id: str) -> tuple[Path, list[dict], dict] | None:
+    """读取子代理只读转录：返回 (会话目录, 旧→新记录, meta)；不存在返 None。
+
+    覆盖两种磁盘布局：
+    - SDK 子代理：<session_dir>/subagents/<agent_id>/{wire.jsonl,context.jsonl,meta.json}
+    - native 子代理：<session_dir>/agents/<agent_id>/wire.jsonl
+    """
+    if not is_valid_agent_id(agent_id) or agent_id == "main":
+        return None
+    sdir = find_sdk_session_dir(session_id)
+    if sdir is None:
+        return None
+    for sub_name in ("subagents", "agents"):
+        base = _safe_subdir(sdir, sub_name)
+        if base is None:
+            continue
+        adir = _safe_subdir(base, agent_id)
+        if adir is None or not adir.is_dir():
+            continue
+        wire = adir / "wire.jsonl"
+        ctx = adir / "context.jsonl"
+        target = wire if wire.is_file() else (ctx if ctx.is_file() else None)
+        if target is None:
+            continue
+        if _safe_subdir(base, f"{agent_id}/{target.name}") is None:
+            continue
+        records = _wire_like_to_records(target)
+        meta: dict = {}
+        meta_path = adir / "meta.json"
+        if meta_path.is_file() and _safe_subdir(base, f"{agent_id}/meta.json"):
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8",
+                                                        errors="replace"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (OSError, json.JSONDecodeError):
+                meta = {}
+        return sdir, records, meta
+    return None
 
 
 def _fresh_cands(root: Path, pat: str) -> list[Path]:
@@ -1200,12 +1471,25 @@ class _MessageAggregator:
         st = self._subagent_state.setdefault(agent_id, {})
         if sub_type:
             st["type"] = sub_type
+        raw_ev = getattr(msg, "event", None)
+        # 内层事件类型优先取原生对象类名：kimi-agent-sdk 0.0.6 的
+        # SubagentEvent._serialize_event 用 model_dump()（非 mode="json"），
+        # dump 出的 event 是无 type 的裸 payload（如 StatusUpdate 只有
+        # context_usage 等键），仅凭 inner.get("type") 会恒空。
+        raw_name = type(raw_ev).__name__ if raw_ev is not None else ""
         inner_ev = d.get("event")
         if not isinstance(inner_ev, dict):
-            raw_ev = getattr(msg, "event", None)
             inner_ev = _dump(raw_ev) if raw_ev is not None else {}
-        inner = inner_ev if isinstance(inner_ev, dict) else {}
-        inner_type = str(inner.get("type") or "")
+        inner = dict(inner_ev) if isinstance(inner_ev, dict) else {}
+        inner_type = ""
+        if raw_ev is None or isinstance(raw_ev, dict) or not raw_name:
+            inner_type = str(inner.get("type") or "")
+        else:
+            inner_type = raw_name
+        if inner_type and not inner.get("type"):
+            inner["type"] = inner_type
+            if isinstance(d.get("event"), dict):
+                d["event"] = {**d["event"], "type": inner_type}
         if inner_type == "StatusUpdate":
             # 子代理 token 窗口快照（kimi_cli StatusUpdate 字段）
             for k in ("context_usage", "context_tokens",
@@ -1220,20 +1504,26 @@ class _MessageAggregator:
                     "output": usage.get("output", 0)}
         if inner_type == "TurnEnd":
             # 嵌套事件流里显式的子代理轮次结束（SDK 透传子代理 TurnEnd 时）。
+            if not st.get("started"):
+                st["started"] = True
+                ops.insert(0, {"op": "subagent.started", "agent_id": agent_id,
+                               "subagent_type": sub_type,
+                               "parent_tool_call_id": parent,
+                               "usage": _subagent_usage(st)})
             st["finished"] = True
-            ops.insert(0, {"op": "subagent.finished", "agent_id": agent_id,
-                           "subagent_type": sub_type,
-                           "parent_tool_call_id": parent,
-                           "usage": _subagent_usage(st)})
+            ops.append({"op": "subagent.finished", "agent_id": agent_id,
+                        "subagent_type": sub_type,
+                        "parent_tool_call_id": parent,
+                        "usage": _subagent_usage(st)})
             return ops
         if not st.get("started"):
-            # 首次见到该 agent_id → started 事件（子代理启动可见）。
+            # 首次见到该 agent_id → started 事件（子代理启动可见）；
+            # 不提前 return——首条事件的 subagent.event 与 usage 同样要发。
             st["started"] = True
             ops.insert(0, {"op": "subagent.started", "agent_id": agent_id,
                            "subagent_type": sub_type,
                            "parent_tool_call_id": parent,
                            "usage": _subagent_usage(st)})
-            return ops
         ops.append({"op": "subagent.event", "agent_id": agent_id,
                     "subagent_type": sub_type, "parent_tool_call_id": parent,
                     "event_type": inner_type, "event": inner,

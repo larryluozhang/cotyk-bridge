@@ -224,18 +224,13 @@ async def _read_history(session_id: str) -> list[dict]:
     return items
 
 
-async def get_turns(session_id: str, page_size: int = Query(_PAGE_DEFAULT, ge=1),
-                    before_ordinal: int = Query(0, ge=0)):
-    """2.7.0 历史读取：data={turns:[{ordinal,items:[...]}], has_more}，
-    turns 最新在前、turn 内时间序；before_ordinal 取更旧一页。"""
-    items = await _read_history(session_id)
-    turns = aggregate_turns(items)
+def _paginate_turns(turns: list[dict], page_size: int,
+                    before_ordinal: int) -> tuple[list[dict], bool]:
+    """turns 分页（get_turns 与子代理 turns 共用）：
+    before_ordinal 过滤更旧 → 取末尾 page_size → 从最新往回按 600KB 字节
+    预算装页（至少装 1 个 turn）→ 恢复最新在前，返回 (page, has_more)。"""
     if before_ordinal > 0:
         turns = [t for t in turns if t["ordinal"] < before_ordinal]
-    # 字节预算分页（2026-11-29 手机端加载根治 v2）：条数分页对巨型会话
-    # 仍会产出 MB 级单页（4200 项/200turns 实测），手机 tailscale 中继
-    # 30s 读不完必超时。改为"条数与字节双上限"：从最新往回装，超预算即停，
-    # has_more 如实——双端本就有 before_ordinal 翻页，深滚不受影响。
     _BYTE_BUDGET = 600 * 1024
     picked: list[dict] = []
     size = 0
@@ -247,6 +242,16 @@ async def get_turns(session_id: str, page_size: int = Query(_PAGE_DEFAULT, ge=1)
         size += t_size
     page = list(reversed(picked))  # 恢复最新在前
     has_more = len(turns) > len(page)
+    return page, has_more
+
+
+async def get_turns(session_id: str, page_size: int = Query(_PAGE_DEFAULT, ge=1),
+                    before_ordinal: int = Query(0, ge=0)):
+    """2.7.0 历史读取：data={turns:[{ordinal,items:[...]}], has_more}，
+    turns 最新在前、turn 内时间序；before_ordinal 取更旧一页。"""
+    items = await _read_history(session_id)
+    turns = aggregate_turns(items)
+    page, has_more = _paginate_turns(turns, page_size, before_ordinal)
     return envelope({"turns": page, "has_more": has_more})
 
 
@@ -254,6 +259,72 @@ async def get_turns(session_id: str, page_size: int = Query(_PAGE_DEFAULT, ge=1)
 async def get_turns_agents(session_id: str, page_size: int = Query(_PAGE_DEFAULT, ge=1),
                            before_ordinal: int = Query(0, ge=0)):
     return await get_turns(session_id, page_size, before_ordinal)
+
+
+@router.get("/{session_id}/agents/{agent_id}/turns")
+async def get_agent_turns(session_id: str, agent_id: str,
+                          page_size: int = Query(50, ge=1),
+                          before_ordinal: int = Query(0, ge=0)):
+    """只读子代理 turns：与原生 kimi-web 点开会话子代理卡片同路径。
+
+    - agent_id == "main"：直接委托 get_turns（行为与 /agents/main/turns 一致）。
+    - native 会话且原生服务可达：转发原生 agents/{agent_id}/turns；原生
+      不可达时回落本地 wire 直读（native 子代理在 agents/<aid>/wire.jsonl）。
+    - 桥/SDK 会话：直读 <session_dir>/subagents/<aid>/wire.jsonl（无 wire
+      回退 context.jsonl），聚合 + 同款分页；turn 标 agent_id/readonly=True。
+    """
+    from . import kimi_sdk_backend as _ksb
+    if agent_id == "main":
+        return await get_turns(session_id, page_size, before_ordinal)
+    if not _ksb.is_valid_agent_id(agent_id):
+        return JSONResponse(
+            status_code=400,
+            content=envelope({}, code=40001, msg="非法的 agent_id"))
+
+    session_id = _canon(session_id)
+    from . import api_sessions
+    if backend.is_kimi() and api_sessions.is_native_session(session_id):
+        from . import kimi_native_proxy as _knp
+        try:
+            data = await asyncio.to_thread(
+                _knp.list_agent_turns, session_id, agent_id,
+                page_size, before_ordinal)
+        except _knp.NativeProxyError as e:
+            # 原生不可达 → 尝试本地子代理 wire 直读兜底；原生明确返回
+            # HTTP 错误（如 40401 子代理不存在）则如实透传，不掩盖。
+            if e.status is not None:
+                parsed = getattr(e, "parsed", None) or {}
+                code = parsed.get("code")
+                msg = parsed.get("msg") or parsed.get("message") or e.detail
+                return envelope(
+                    {}, code=code if isinstance(code, int) and code else 40404,
+                    msg=str(msg))
+            data = None
+        if data is not None:
+            for t in data.get("turns") or []:
+                if isinstance(t, dict):
+                    t.setdefault("agent_id", agent_id)
+                    t["readonly"] = True
+            out = {"turns": data.get("turns") or [],
+                   "has_more": bool(data.get("has_more"))}
+            if isinstance(data.get("meta"), dict):
+                out["meta"] = data["meta"]
+            return envelope(out)
+
+    result = await asyncio.to_thread(
+        _ksb.read_subagent_turns, session_id, agent_id)
+    if result is None:
+        return envelope({}, code=40404, msg="子代理转录不存在")
+    _sdir, records, meta = result
+    turns = aggregate_turns(records[::-1])  # 旧→新 反转为最新在前
+    for t in turns:
+        t["agent_id"] = agent_id
+        t["readonly"] = True
+    page, has_more = _paginate_turns(turns, page_size, before_ordinal)
+    out = {"turns": page, "has_more": has_more}
+    if meta:
+        out["meta"] = meta
+    return envelope(out)
 
 
 @router.get("/{session_id}/turns")
