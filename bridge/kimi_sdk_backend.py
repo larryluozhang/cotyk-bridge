@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 import uuid
@@ -47,6 +48,8 @@ except ImportError as e:                       # pragma: no cover - 环境相关
     _SDK_IMPORT_ERROR = e
 
 SDK_AVAILABLE = _sdk is not None
+
+log = logging.getLogger("uvicorn")
 
 _MSG_DIR = _config.BRIDGE_DIR / "messages"
 STEER_MARK = "【实时注入·已并入当前轮】"
@@ -446,11 +449,13 @@ class _SdkHandle:
         self.cfg: tuple | None = None
         self.spawn_pending = False
         self.error: str = ""
+        self._ensure_args: tuple | None = None
 
     async def ensure(self, session_id: str, cwd: str, model: str,
                      permission_mode: str) -> None:
         """会话存续期只 spawn 一次（SDK 会话语义=常驻进程）；yolo 切换需重建。"""
         cfg = (model, permission_mode)
+        self._ensure_args = (session_id, cwd, model, permission_mode)
         if self.session is not None:
             if self.cfg == cfg:
                 return
@@ -527,6 +532,11 @@ class _SdkHandle:
 
     def sdk_id(self) -> str:
         return getattr(self.session, "id", "") or ""
+
+    def session_unavailable(self) -> bool:
+        """SDK 会话已关闭/不可用（进程内状态失同步）——send() 与 turn 自愈判断用。"""
+        s = self.session
+        return s is not None and bool(getattr(s, "_closed", False))
 
     def run(self, content: list):
         """SDK prompt 生成器（调用方需 async for 消费并自行处理 RunCancelled）。"""
@@ -643,6 +653,7 @@ class KimiSdkSession:
         self._mode = "auto"
         self._task: asyncio.Task | None = None
         self._steer_seq = 0
+        self._last_model = ""
 
     # ---------- 消息历史 ----------
     def _msg_path(self) -> Path:
@@ -706,6 +717,7 @@ class KimiSdkSession:
     async def ensure_proc(self, model: str = "", permission_mode: str = "auto",
                           plan_mode: bool = False) -> None:
         self._mode = permission_mode
+        self._last_model = model or ""
         meta = session_meta.get(self.session_id)
         wt = meta["worktree_path"] if meta["worktree_state"] == "ready" else ""
         cwd = wt or meta["cwd"] or str(Path.home())
@@ -729,14 +741,21 @@ class KimiSdkSession:
         self.last_touch = time.time()
         async with self._lock:
             if self.busy:
-                if len(self.queue) >= QUEUE_LIMIT:
-                    return "queue_full"
-                self.queue.append({"prompt_id": uuid.uuid4().hex,
-                                   "content": content, "model": model,
-                                   "created_at": _utc_now(),
-                                   "plan_mode": plan_mode,
-                                   "permission_mode": permission_mode})
-                return "queued"
+                # 进程内状态失同步自愈：busy=True 但活动任务已结束/不存在
+                # （SDK 已 closed 或 turn 中途崩而状态未复位）→ 复位直接起新轮，
+                # 不把 prompt 排进永远没人消费的 queue。
+                if self._task is None or self._task.done():
+                    self.busy = False
+                    self._task = None
+                else:
+                    if len(self.queue) >= QUEUE_LIMIT:
+                        return "queue_full"
+                    self.queue.append({"prompt_id": uuid.uuid4().hex,
+                                       "content": content, "model": model,
+                                       "created_at": _utc_now(),
+                                       "plan_mode": plan_mode,
+                                       "permission_mode": permission_mode})
+                    return "queued"
             await self.ensure_proc(model, permission_mode, plan_mode)
             await self._run(content)
             return "running"
@@ -779,6 +798,10 @@ class KimiSdkSession:
                     {"op": "turn.upsert", "turn": {
                         "state": "failed",
                         "error": f"kimi turn 失败: {e}"}}])
+                # 失败可观测（会话 9557653c 实证：三次 prompt 200 但零日志零
+                # audit）：写 uvicorn 日志 + 落 kimi_turn_failed 审计事件。
+                log.exception("kimi turn failed sid=%s", self.session_id)
+                await self._audit_turn_failed(e)
         if cancelled:
             await self.hub.broadcast_ops(self.session_id, [
                 {"op": "turn.upsert", "turn": {"state": "cancelled"}}])
@@ -820,9 +843,31 @@ class KimiSdkSession:
 
     async def _consume(self, aggregator: "_MessageAggregator",
                        content: list) -> None:
-        """SDK wire 流消费（单条 prompt 的执行体，受 turn 看门狗计时）。"""
-        async for msg in self._handle.run(content):
-            await aggregator.feed_async(msg)
+        """SDK wire 流消费（单条 prompt 的执行体，受 turn 看门狗计时）。
+
+        SDK 状态自愈（会话 9557653c 实证）：SessionStateError（already
+        running / closed）或 session 已 _closed 时关闭旧 Session 重建并重试
+        一次；重试仍失败才向上抛（走 _turn 失败可观测路径）。"""
+        for attempt in range(2):
+            try:
+                async for msg in self._handle.run(content):
+                    await aggregator.feed_async(msg)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                unavailable = getattr(self._handle, "session_unavailable",
+                                      lambda: False)
+                retryable = (attempt == 0 and
+                             (unavailable() or _is_sdk_state_error(e)))
+                if not retryable:
+                    raise
+                # 自愈：关闭旧 Session 重建后重试一次（失败走失败可观测路径）
+                try:
+                    await self._handle.close()
+                    await self.ensure_proc(self._last_model or "", self._mode)
+                except Exception:
+                    pass
 
     async def _on_turn_timeout(self, limit: float, kind: str = "worker",
                                dispatch_id: str = "") -> None:
@@ -858,6 +903,22 @@ class KimiSdkSession:
                 {"session_id": self.session_id, "timeout_s": int(limit),
                  "note": "单条 prompt 执行超过阈值，已标 failed 并取消，"
                          "队列不堵"})
+        except Exception:
+            pass
+
+    async def _audit_turn_failed(self, e: BaseException) -> None:
+        """turn 失败可观测性：落 kimi_turn_failed 审计事件（异常全 try/except，
+        不得阻断 turn 收尾）。异常路径同样由 _turn 收尾执行 turn_end_audit。"""
+        try:
+            from . import audit
+            audit.log_event(
+                event="kimi_turn_failed",
+                endpoint="kimi_sdk_backend",
+                summary=(f"kimi turn failed sid={self.session_id[:8]}: "
+                         f"{type(e).__name__}: {e}")[:300],
+                session_id=self.session_id,
+                error=str(e)[:200],
+                error_type=type(e).__name__)
         except Exception:
             pass
 
@@ -1141,6 +1202,14 @@ def _is_cancelled(e: BaseException) -> bool:
     if type(e).__name__ == "RunCancelled":
         return True
     return isinstance(e, asyncio.CancelledError)
+
+
+def _is_sdk_state_error(e: BaseException) -> bool:
+    """SDK 会话状态错误（SessionStateError: already running / closed）→ 可自愈重建。"""
+    if type(e).__name__ != "SessionStateError":
+        return False
+    msg = str(e)
+    return "already running" in msg or "closed" in msg
 
 
 def _is_approval_request(msg) -> bool:

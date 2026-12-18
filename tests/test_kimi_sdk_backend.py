@@ -256,10 +256,17 @@ async def test_send_busy_queues(monkeypatch, tmp_path, anyio_backend):
     sess = make_session(handle, monkeypatch, tmp_path)
     sess.busy = True
     sess.active = {"content": []}
-    status = await sess.send([{"type": "text", "text": "q1"}], "", False,
-                             "manual")
-    assert status == "queued"
-    assert len(sess.queue) == 1 and sess.queue[0]["prompt_id"]
+    # 真实忙碌：_task 是仍在运行（未 done）的轮次任务 → 正常排队
+    async def _hold():
+        await asyncio.sleep(30)
+    sess._task = asyncio.ensure_future(_hold())
+    try:
+        status = await sess.send([{"type": "text", "text": "q1"}], "", False,
+                                 "manual")
+        assert status == "queued"
+        assert len(sess.queue) == 1 and sess.queue[0]["prompt_id"]
+    finally:
+        sess._task.cancel()
 
 
 async def test_ensure_proc_uses_worktree(monkeypatch, tmp_path, anyio_backend):
@@ -1060,3 +1067,146 @@ async def test_worker_session_still_timed_out_after_split(
             if op.get("op") == "turn.upsert" and op["turn"]["state"] == "failed"]
     assert "KIMI_SDK_TURN_TIMEOUT_S" in errs[0]   # 工人档提示正确的 env 名
     assert sess.busy is False                     # busy 复位，队列继续
+
+
+# ---------- 失败可观测 + SDK 状态自愈（会话 9557653c 实证，v1.7.9） ----------
+
+class FailingHandle(FakeHandle):
+    """run() 首轮即抛 RuntimeError（模拟 provider/SDK 层异常）。"""
+
+    def __init__(self, exc=None):
+        super().__init__()
+        self.exc = exc or RuntimeError("boom")
+
+    def run(self, content):
+        self.runs += 1
+        raise self.exc
+
+    def session_unavailable(self):
+        return False
+
+
+class _SessionStateError(RuntimeError):
+    """名字即 SessionStateError（_is_sdk_state_error 按类名判定）。"""
+
+
+_SessionStateError.__name__ = "SessionStateError"
+
+
+class RetryHandle(FakeHandle):
+    """run() 第一次抛 SessionStateError("Session is already running")，
+    第二次正常吐脚本（自愈重建后重试成功）。"""
+
+    def __init__(self, wire_script=None, **kw):
+        super().__init__(wire_script, **kw)
+        self.raise_first = True
+        self.recoveries = 0
+
+    def run(self, content):
+        self.runs += 1
+        script = list(self.wire_script)
+        if self.raise_first and self.runs == 1:
+            raise _SessionStateError("Session is already running")
+
+        async def gen():
+            for msg in script:
+                yield msg
+        return gen()
+
+    def session_unavailable(self):
+        return False
+
+    async def close(self):
+        self.recoveries += 1
+        self.raise_first = False
+        await super().close()
+
+
+async def test_turn_failure_writes_audit_and_resets_busy(monkeypatch, tmp_path,
+                                                          anyio_backend):
+    """run 抛 RuntimeError → audit 出现 kimi_turn_failed + busy 复位 + 队列不残留。"""
+    from bridge import audit as audit_mod
+    audit_file = tmp_path / "audit.jsonl"
+    monkeypatch.setattr(audit_mod, "AUDIT_FILE", audit_file)
+    handle = FailingHandle()
+    sess = make_session(handle, monkeypatch, tmp_path)
+    status = await sess.send([{"type": "text", "text": "hi"}], "", False,
+                             "manual")
+    assert status == "running"
+    await _drain(sess)
+    assert sess.busy is False and sess._task is None
+    assert sess.queue == []                            # 队列不残留
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert "failed" in states
+    events = []
+    if audit_file.exists():
+        events = [json.loads(l) for l in
+                  audit_file.read_text(encoding="utf-8").splitlines()]
+    failed = [e for e in events if e.get("event") == "kimi_turn_failed"]
+    assert failed, "应落 kimi_turn_failed 审计事件"
+    assert failed[0]["endpoint"] == "kimi_sdk_backend"
+    assert "boom" in failed[0]["summary"]
+    assert failed[0]["error_type"] == "RuntimeError"
+
+
+async def test_session_state_error_self_heals_and_retries(monkeypatch,
+                                                           tmp_path,
+                                                           anyio_backend):
+    """run 第一次抛 SessionStateError → 关闭重建重试一次成功，busy 回 False。"""
+    handle = RetryHandle(wire_script=[
+        FakeWireMsg("TurnBegin"), TextPartMsg("ok"), FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    status = await sess.send([{"type": "text", "text": "hi"}], "", False,
+                             "manual")
+    assert status == "running"
+    await _drain(sess)
+    assert sess.busy is False and sess._task is None
+    assert handle.recoveries == 1                      # 关闭重建一次
+    assert handle.runs == 2                            # 重试一次
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert "failed" not in states                      # 自愈成功，无 failed
+    assert states == ["running", "completed"]
+
+
+async def test_send_busy_with_done_task_starts_new_turn(monkeypatch, tmp_path,
+                                                         anyio_backend):
+    """busy=True 但 _task 已 done → 直接起新轮，不入队（状态失同步自愈）。"""
+    handle = FakeHandle(wire_script=[
+        FakeWireMsg("TurnBegin"), TextPartMsg("x"), FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    sess.busy = True
+    sess._task = asyncio.ensure_future(asyncio.sleep(0))  # 已 done 的任务
+    await sess._task
+    assert sess._task.done() is True
+    status = await sess.send([{"type": "text", "text": "new"}], "", False,
+                             "manual")
+    assert status == "running"                          # 直接跑，非 queued
+    assert sess.queue == []
+    await _drain(sess)
+    assert sess.busy is False
+    assert handle.runs == 1
+
+
+async def test_normal_turn_still_emits_turn_end_audit(monkeypatch, tmp_path,
+                                                       anyio_backend):
+    """防回归：正常轮次仍调用 turn_end_audit（收尾审计不因失败可观测改动丢失）。"""
+    import bridge.turn_end_audit as tea
+    calls: list[str] = []
+
+    async def _fake_audit(session_id, turn_id="", attempt_id="",
+                          turn_text=None):
+        calls.append(session_id)
+        return {}
+
+    monkeypatch.setattr(tea, "audit_turn_end", _fake_audit)
+    handle = FakeHandle(wire_script=[FakeWireMsg("TurnBegin"),
+                                     TextPartMsg("pong"), FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    await sess.send([{"type": "text", "text": "ping"}], "", False, "manual")
+    await _drain(sess)
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert states == ["running", "completed"]
+    assert sess.session_id in calls
