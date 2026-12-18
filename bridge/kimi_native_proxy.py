@@ -24,12 +24,15 @@ SDK 自建（origin=bridge）会话；native 会话续聊的正解是代理转�
 """
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
+import socket
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 log = logging.getLogger("uvicorn")
@@ -45,13 +48,38 @@ _BASE_TTL = 5.0  # 秒；实例重启换绑时尽快跟上
 
 
 class NativeProxyError(Exception):
-    """原生服务不可达/超时/5xx。status=None 表示连接层失败（未拿到 HTTP 响应）。"""
+    """原生服务不可达/超时/5xx。status=None 表示连接层失败（未拿到 HTTP 响应）。
 
-    def __init__(self, status: int | None, body: bytes = b"", detail: str = ""):
+    request_sent：仅 status=None 时有意义——False 表示连接未建立（请求未发出，
+    可安全回落 SDK）；True 表示请求已发出但响应超时/连接中断（原生可能已建档，
+    必须先对账再决定是否回落，防双 ID）。
+    """
+
+    def __init__(self, status: int | None, body: bytes = b"", detail: str = "",
+                 *, request_sent: bool = True):
         self.status = status
         self.body = body
         self.detail = detail
+        self.request_sent = request_sent
         super().__init__(detail or f"native proxy error status={status}")
+
+
+def _is_connect_refused(exc: BaseException) -> bool:
+    """判断 URLError/OSError 链是否为「连接被拒绝/无法建立」（请求未发出）。"""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ConnectionRefusedError):
+            return True
+        if isinstance(cur, socket.gaierror):
+            return True
+        if isinstance(cur, OSError) and cur.errno in (61, 111, 65, 51, 60, 113):
+            # ECONNREFUSED / EHOSTUNREACH / ENETUNREACH / ETIMEDOUT（connect 阶段）
+            return True
+        nxt = getattr(cur, "reason", None) or cur.__cause__ or cur.__context__
+        cur = nxt if isinstance(nxt, BaseException) else None
+    return False
 
 
 def _kimi_home() -> Path:
@@ -149,8 +177,20 @@ def _request(method: str, path: str, payload: dict | None = None,
         except OSError:
             body = b""
         return e.code, body
-    except (urllib.error.URLError, OSError, TimeoutError) as e:
-        raise NativeProxyError(None, detail=f"原生服务不可达: {e}") from e
+    except urllib.error.URLError as e:
+        # 连接层失败：ConnectionRefused / DNS / 网络不可达 = 请求未发出（可回落）；
+        # socket.timeout（connect/read 超时）无法确证请求未到达原生 → 标记已发出，
+        # 由调用方先对账再决定是否回落，绝不静默建第二个 SDK 会话。
+        sent = not _is_connect_refused(e)
+        raise NativeProxyError(
+            None, detail=f"原生服务不可达: {e}", request_sent=sent) from e
+    except (socket.timeout, TimeoutError, http.client.HTTPException) as e:
+        raise NativeProxyError(
+            None, detail=f"原生服务请求超时/中断: {e}", request_sent=True) from e
+    except OSError as e:
+        sent = not _is_connect_refused(e)
+        raise NativeProxyError(
+            None, detail=f"原生服务不可达: {e}", request_sent=sent) from e
 
 
 def get_session(session_id: str) -> dict | None:
@@ -172,6 +212,108 @@ def get_session(session_id: str) -> dict | None:
         return None
     data = d.get("data")
     return data if isinstance(data, dict) and data.get("id") else None
+
+
+def _parse_iso_ts(value) -> float | None:
+    """原生 ISO 时间戳（如 2026-12-18T11:07:40.031Z）→ epoch 秒。"""
+    if isinstance(value, (int, float)) and value > 0:
+        return float(value) / 1000.0 if value > 1e11 else float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def list_sessions(*, workspace_id: str = "", workspace_root: str = "",
+                  page_size: int = 50) -> list[dict]:
+    """原生 GET /api/v1/sessions 分页拉取（含无 prompt 的新会话），返回原生 Session 列表。
+
+    与 list_session_states 的缓存不同：本函数直查原生、失败抛 NativeProxyError，
+    供 5xx/超时后的建档对账与 bridge_native 列表状态合并使用。
+    """
+    from urllib.parse import urlencode
+    items: list[dict] = []
+    page_token = ""
+    page = 1
+    page_size = min(max(int(page_size), 1), 200)
+    while True:
+        q = {"page_size": page_size, "sort": "created_at_desc"}
+        if workspace_id:
+            q["workspace_id"] = workspace_id
+        if page_token:
+            q["page_token"] = page_token
+        else:
+            q["page"] = page
+        status, body = _request("GET", "/api/v1/sessions?" + urlencode(q),
+                                timeout=10.0)
+        _status, parsed = _checked(status, body)
+        data = parsed.get("data") if isinstance(parsed, dict) else {}
+        data = data if isinstance(data, dict) else {}
+        batch = [it for it in (data.get("items") or []) if isinstance(it, dict)]
+        items.extend(batch)
+        next_token = data.get("next_page_token") or data.get("page_token") or ""
+        total = data.get("total")
+        if next_token and batch:
+            page_token = str(next_token)
+            continue
+        if len(batch) >= page_size and (not isinstance(total, int) or len(items) < total):
+            page += 1
+            if page > 20:  # 防御上限（4000 条），防异常分页死循环
+                break
+            continue
+        break
+    if workspace_root:
+        root = workspace_root.rstrip("/")
+        items = [it for it in items
+                 if str(it.get("workspace_root") or it.get("cwd") or "").rstrip("/") == root]
+    return items
+
+
+def create_session(*, workspace_root: str, title: str | None = None,
+                   model: str | None = None, permission_mode: str | None = None,
+                   plan_mode: bool | None = None) -> dict:
+    """在原生服务（:58627）创建会话，返回原生 Session summary dict。
+
+    - 只传 workspace_root，绝不传桥自己的 sha1 workspace_id（原生要求 wd_*/wm_*），
+      由原生归入 implicit wd_* workspace；
+    - title 非空才传（原生 schema minLength=1）；model 剥掉 auto:* 账本别名后
+      非空才放进 agent_config；permission_mode / plan_mode 显式提供才透传；
+    - 4xx/5xx/HTTP 200 包错误码抛 NativeProxyError（带 status/parsed）；
+      连接层失败抛 NativeProxyError(status=None, request_sent=...)。
+    """
+    root = (workspace_root or "").strip()
+    if not root:
+        err = NativeProxyError(400, detail="workspace_root 不能为空")
+        err.parsed = {"code": 40001, "msg": "workspace_root 不能为空"}  # type: ignore[attr-defined]
+        raise err
+    payload: dict = {"workspace_root": root}
+    title = (title or "").strip()
+    if title:
+        payload["title"] = title
+    agent_config: dict = {}
+    m = (model or "").strip()
+    if m and not m.startswith("auto:"):
+        agent_config["model"] = m
+    mode = (permission_mode or "").strip()
+    if mode:
+        agent_config["permission_mode"] = mode
+    if plan_mode is not None:
+        agent_config["plan_mode"] = bool(plan_mode)
+    if agent_config:
+        payload["agent_config"] = agent_config
+    status, body = _request("POST", "/api/v1/sessions", payload)
+    _status, parsed = _checked(status, body)
+    data = parsed.get("data") if isinstance(parsed, dict) else None
+    if not isinstance(data, dict) or not data.get("id"):
+        err = NativeProxyError(status, body, "原生创建会话未返回有效 id")
+        err.parsed = {"code": 50201, "msg": "原生创建会话未返回有效 id"}  # type: ignore[attr-defined]
+        raise err
+    return data
 
 
 def _to_native_content(content: list) -> list:
@@ -443,6 +585,7 @@ def list_session_states() -> dict:
         it["id"]: {
             "activity": it.get("activity") or "",
             "pending_interaction": it.get("pending_interaction") or "none",
+            "last_turn_outcome": it.get("last_turn_outcome") or "",
         }
         for it in items if it.get("id")
     }
@@ -503,6 +646,7 @@ def get_prompts(session_id: str) -> tuple[int, dict]:
 
 
 def invalidate() -> None:
-    """测试/调试用：清 base URL 缓存。"""
-    global _base_cache
+    """测试/调试用：清 base URL 与原生状态缓存。"""
+    global _base_cache, _states_cache
     _base_cache = (0.0, "")
+    _states_cache = (0.0, {})

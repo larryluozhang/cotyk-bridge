@@ -29,6 +29,10 @@ EDITABLE_FIELDS = {
     "wire_warmup_n": 50,
     # 用户登记的工作区根目录清单（POST /workspaces 写入；/workspaces 列表并入，session_count 可为 0）
     "workspaces": [],
+    # NATIVE-FIRST-CREATE：用户手动新建 kimi 会话优先走原生服务（:58627），
+    # 获得原生 fork/undo/compact/agents turns 等能力；派工/工作树仍走 SDK。
+    # env KIMI_NATIVE_FIRST_CREATE=0/false/off/no 优先于 config.json（灰度回退）。
+    "kimi_native_first_create": True,
 }
 _SECRET_MARKERS = ("key", "token", "secret", "password")
 
@@ -110,6 +114,21 @@ def get() -> dict:
     """未脱敏的完整配置（内部调用：需读取 workspaces 等清单时用）。"""
     with _thread_lock:
         return _load_unlocked()
+
+
+def kimi_native_first_create() -> bool:
+    """用户手动新建 kimi 会话是否优先走原生服务（默认 True，env 开关优先）。"""
+    env = os.environ.get("KIMI_NATIVE_FIRST_CREATE")
+    if env is not None and env.strip():
+        return env.strip().lower() not in ("0", "false", "off", "no")
+    with _thread_lock:
+        d = _load_unlocked()
+    v = d.get("kimi_native_first_create", True)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() not in ("0", "false", "off", "no")
+    return bool(v)
 
 def get_refresh_interval(default: int = 5) -> int:
     with _thread_lock:

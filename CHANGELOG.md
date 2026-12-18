@@ -1,3 +1,38 @@
+## [1.7.12] - 2026-12-18
+
+- **用户手动新建 kimi 会话优先走原生服务（NATIVE-FIRST-CREATE，方案 A）**：
+  1. **原生优先创建**（`bridge/api_sessions.py`、`bridge/kimi_native_proxy.py`）：
+     `POST /api/v1/sessions` 在 kimi 后端且无 `metadata.dispatch_id`、非
+     `metadata.worktree=true` 时，优先调原生 `:58627` `POST /api/v1/sessions`
+     （新增 `kimi_native_proxy.create_session`：只传 `workspace_root`，不传桥侧
+     sha1 `workspace_id`；透传非空 `title`、`model`（剥 `auto:*` 别名）、
+     `permission_mode`、`plan_mode`）。原生建档成功后写桥 meta
+     `origin="bridge_native"`、`native_id`、`native_workspace_id`（`wd_*`），
+     对外列表/详情 `origin` 统一归一为 `"native"`。
+  2. **严格防双 ID / 防空壳回落**：仅连接未建立、请求未发出
+     （`NativeProxyError(status=None, request_sent=False)`，如 ECONNREFUSED）
+     才回落原 SDK 路径（`origin="bridge_owned"`）；原生 4xx 参数拒绝直接透传
+     错误不回落；5xx / 网关超时 / 读取超时（`request_sent=True`）先经
+     `kimi_native_proxy.list_sessions` 按 `workspace_root` + `created_at` 对账，
+     命中已建档则采用原生 ID，未查到或对账失败一律返回 502/503（`50201`/`50302`），
+     绝不静默新建 SDK 会话造成双 ID。
+  3. **全链路原生路由**：`is_native_session` / `_route_native_prompt` 对
+     `bridge_native` 直接短路认定为原生会话（原生暂时不可达也回 503，绝不跌回
+     SDK）；`prompts`/`steer`/`abort`/`undo`/`fork`/`compact`/`archive`/`restore`
+     全部走原生代理；`kimi_sdk_backend._SdkHandle.ensure` 新增 `bridge_native`
+     空壳防御。存量 `bridge_owned`（`context.jsonl` 布局）与派工/worktree 会话
+     保持 SDK 路径不变。
+  4. **列表合并与去重**：`GET /api/v1/sessions` 对 `bridge_native` 合并原生
+     `activity`/`pending_interaction`/`last_turn_outcome`/`last_prompt`，保留桥侧
+     `title`/`dispatch_id` 等 meta，meta 与原生档案扫描按 ID 去重。
+  5. **灰度开关**：`bridge/runtime_config.py` 新增 `kimi_native_first_create`
+     （默认 `True`，支持 `config.json` / PATCH；env `KIMI_NATIVE_FIRST_CREATE=0`
+     优先关闭）。`contracts/openapi.yaml` 补充 `origin` 行为说明。
+  6. **测试**：新增 `tests/test_native_first_create.py`（15 例，覆盖原生建会话、
+     prompt/undo/compact 原生路由、派工/worktree 保持 SDK、env 开关、连接拒绝回落、
+     5xx/超时防双 ID 与对账采用、4xx 透传、列表去重合并、存量 `bridge_owned` 隔离、
+     SDK 空壳防御）。
+
 ## [1.7.11] - 2026-12-18
 
 - **kimi 子代理事件解析修复 + 只读子代理 turns 端点**（FIX-SUBAGENT-TURNS）：

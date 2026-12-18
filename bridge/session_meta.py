@@ -57,11 +57,14 @@ _DEFAULTS = {
     # P0：建会话时自动记录所在桥（联邦方案 Bridge 决定执行边界的关联键）
     "bridge_id": "",
     # 会话来源（同店双视图去重：app 可按此字段合并/过滤桥 spawn 会话）。
-    # bridge_owned=1 表示本会话由 cotyk-bridge 创建并拥有——kimi 后端下
-    # SDK/ACP 会话落在 ~/.kimi-code（与 native kimi-code 同一档案库），
-    # native :58627 整店端出时同 ID 会话会同时出现在两处；native 列表
-    # 应过滤 bridge_owned=1，或 app 侧跨档案按会话 ID 合并展示。
+    # bridge_owned=1 表示本会话由 cotyk-bridge 创建并拥有（SDK 布局）；
+    # bridge_native=1 表示由桥经原生服务（:58627）创建、元数据留在桥侧
+    # （对外 origin 统一输出 "native"，路由一律走原生代理，绝不进 SDK）。
     "origin": "",
+    # bridge_native 会话在原生服务侧的 workspace_id（wd_* 格式，与桥 sha1
+    # workspace_id 不同；原生返回什么存什么，便于对账）
+    "native_id": "",
+    "native_workspace_id": "",
     # 会话级运行方式真源（2026-11-29 session-runtime-state-01）：每次
     # POST /sessions/{id}/prompts 被受理时记录本次实际生效值，GET 列表/详情
     # 下发给所有客户端——此前权限模式/模型只是各端本地 Prefs 档案偏好、
