@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 import uuid
@@ -47,6 +48,8 @@ except ImportError as e:                       # pragma: no cover - 环境相关
     _SDK_IMPORT_ERROR = e
 
 SDK_AVAILABLE = _sdk is not None
+
+log = logging.getLogger("uvicorn")
 
 _MSG_DIR = _config.BRIDGE_DIR / "messages"
 STEER_MARK = "【实时注入·已并入当前轮】"
@@ -446,11 +449,13 @@ class _SdkHandle:
         self.cfg: tuple | None = None
         self.spawn_pending = False
         self.error: str = ""
+        self._ensure_args: tuple | None = None
 
     async def ensure(self, session_id: str, cwd: str, model: str,
                      permission_mode: str) -> None:
         """会话存续期只 spawn 一次（SDK 会话语义=常驻进程）；yolo 切换需重建。"""
         cfg = (model, permission_mode)
+        self._ensure_args = (session_id, cwd, model, permission_mode)
         if self.session is not None:
             if self.cfg == cfg:
                 return
@@ -527,6 +532,11 @@ class _SdkHandle:
 
     def sdk_id(self) -> str:
         return getattr(self.session, "id", "") or ""
+
+    def session_unavailable(self) -> bool:
+        """SDK 会话已关闭/不可用（进程内状态失同步）——send() 与 turn 自愈判断用。"""
+        s = self.session
+        return s is not None and bool(getattr(s, "_closed", False))
 
     def run(self, content: list):
         """SDK prompt 生成器（调用方需 async for 消费并自行处理 RunCancelled）。"""
@@ -643,6 +653,7 @@ class KimiSdkSession:
         self._mode = "auto"
         self._task: asyncio.Task | None = None
         self._steer_seq = 0
+        self._last_model = ""
 
     # ---------- 消息历史 ----------
     def _msg_path(self) -> Path:
@@ -706,6 +717,7 @@ class KimiSdkSession:
     async def ensure_proc(self, model: str = "", permission_mode: str = "auto",
                           plan_mode: bool = False) -> None:
         self._mode = permission_mode
+        self._last_model = model or ""
         meta = session_meta.get(self.session_id)
         wt = meta["worktree_path"] if meta["worktree_state"] == "ready" else ""
         cwd = wt or meta["cwd"] or str(Path.home())
@@ -729,14 +741,21 @@ class KimiSdkSession:
         self.last_touch = time.time()
         async with self._lock:
             if self.busy:
-                if len(self.queue) >= QUEUE_LIMIT:
-                    return "queue_full"
-                self.queue.append({"prompt_id": uuid.uuid4().hex,
-                                   "content": content, "model": model,
-                                   "created_at": _utc_now(),
-                                   "plan_mode": plan_mode,
-                                   "permission_mode": permission_mode})
-                return "queued"
+                # 进程内状态失同步自愈：busy=True 但活动任务已结束/不存在
+                # （SDK 已 closed 或 turn 中途崩而状态未复位）→ 复位直接起新轮，
+                # 不把 prompt 排进永远没人消费的 queue。
+                if self._task is None or self._task.done():
+                    self.busy = False
+                    self._task = None
+                else:
+                    if len(self.queue) >= QUEUE_LIMIT:
+                        return "queue_full"
+                    self.queue.append({"prompt_id": uuid.uuid4().hex,
+                                       "content": content, "model": model,
+                                       "created_at": _utc_now(),
+                                       "plan_mode": plan_mode,
+                                       "permission_mode": permission_mode})
+                    return "queued"
             await self.ensure_proc(model, permission_mode, plan_mode)
             await self._run(content)
             return "running"
@@ -775,15 +794,36 @@ class KimiSdkSession:
         except Exception as e:
             cancelled = _is_cancelled(e)
             if not cancelled:
+                # busy 一致性：本 _turn 即将结束（唯一收尾路径），再 broadcast
+                # 时 GET /sessions/{id} 读到的 busy 必须已复位，不得出现
+                # 「failed 已广播但 busy 仍 True」的失同步窗口（A3）。
+                self.busy = False
+                self._task = None
+                # LLM 级失败可见（A4 兜底）：provider 错误/429/超时等 SDK 未发
+                # StepRetry 的终态异常，以 llm.failed op 体现（SDK 有 StepRetry
+                # 重试信号时走 _MessageAggregator 的 llm.retry，两者不重复）。
                 await self.hub.broadcast_ops(self.session_id, [
+                    _llm_failed_ops(e),
                     {"op": "turn.upsert", "turn": {
                         "state": "failed",
                         "error": f"kimi turn 失败: {e}"}}])
+                # 失败可观测（会话 9557653c 实证：三次 prompt 200 但零日志零
+                # audit）：写 uvicorn 日志 + 落 kimi_turn_failed 审计事件。
+                log.exception("kimi turn failed sid=%s", self.session_id)
+                await self._audit_turn_failed(e)
         if cancelled:
             await self.hub.broadcast_ops(self.session_id, [
                 {"op": "turn.upsert", "turn": {"state": "cancelled"}}])
         async with self._lock:
             self.active = None
+            # 子代理收尾（A5）：SDK wire 的 TurnEnd 无负载、无法区分主/子
+            # 轮次，未收到子代理 TurnEnd 的实例在此统一补 subagent.finished。
+            try:
+                fin_ops = aggregator.flush_subagents()
+                if fin_ops:
+                    await self.hub.broadcast_ops(self.session_id, fin_ops)
+            except Exception:
+                pass
             if not cancelled and not timed_out and self.queue:
                 nxt = self.queue.pop(0)
                 content = nxt["content"]
@@ -795,10 +835,15 @@ class KimiSdkSession:
                     await self._run(content)
                     return
                 except Exception as e:
+                    self.busy = False
+                    self._task = None
                     await self.hub.broadcast_ops(self.session_id, [
+                        _llm_failed_ops(e),
                         {"op": "turn.upsert", "turn": {
                             "state": "failed",
                             "error": f"kimi turn 失败: {e}"}}])
+                    log.exception("kimi queued turn failed sid=%s",
+                                  self.session_id)
             self.busy = False
             self._task = None
             # Managed Exec：turn 收尾检查未完成 awaited executions（同 claude 路径）
@@ -820,9 +865,31 @@ class KimiSdkSession:
 
     async def _consume(self, aggregator: "_MessageAggregator",
                        content: list) -> None:
-        """SDK wire 流消费（单条 prompt 的执行体，受 turn 看门狗计时）。"""
-        async for msg in self._handle.run(content):
-            await aggregator.feed_async(msg)
+        """SDK wire 流消费（单条 prompt 的执行体，受 turn 看门狗计时）。
+
+        SDK 状态自愈（会话 9557653c 实证）：SessionStateError（already
+        running / closed）或 session 已 _closed 时关闭旧 Session 重建并重试
+        一次；重试仍失败才向上抛（走 _turn 失败可观测路径）。"""
+        for attempt in range(2):
+            try:
+                async for msg in self._handle.run(content):
+                    await aggregator.feed_async(msg)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                unavailable = getattr(self._handle, "session_unavailable",
+                                      lambda: False)
+                retryable = (attempt == 0 and
+                             (unavailable() or _is_sdk_state_error(e)))
+                if not retryable:
+                    raise
+                # 自愈：关闭旧 Session 重建后重试一次（失败走失败可观测路径）
+                try:
+                    await self._handle.close()
+                    await self.ensure_proc(self._last_model or "", self._mode)
+                except Exception:
+                    pass
 
     async def _on_turn_timeout(self, limit: float, kind: str = "worker",
                                dispatch_id: str = "") -> None:
@@ -858,6 +925,22 @@ class KimiSdkSession:
                 {"session_id": self.session_id, "timeout_s": int(limit),
                  "note": "单条 prompt 执行超过阈值，已标 failed 并取消，"
                          "队列不堵"})
+        except Exception:
+            pass
+
+    async def _audit_turn_failed(self, e: BaseException) -> None:
+        """turn 失败可观测性：落 kimi_turn_failed 审计事件（异常全 try/except，
+        不得阻断 turn 收尾）。异常路径同样由 _turn 收尾执行 turn_end_audit。"""
+        try:
+            from . import audit
+            audit.log_event(
+                event="kimi_turn_failed",
+                endpoint="kimi_sdk_backend",
+                summary=(f"kimi turn failed sid={self.session_id[:8]}: "
+                         f"{type(e).__name__}: {e}")[:300],
+                session_id=self.session_id,
+                error=str(e)[:200],
+                error_type=type(e).__name__)
         except Exception:
             pass
 
@@ -986,6 +1069,9 @@ class _MessageAggregator:
         self._text: list[str] = []
         self._think: list[str] = []
         self._tools: list[str] = []
+        # 子代理生命周期状态（agent_id → {"type", "usage", "finished"}），
+        # subagent.started/event/finished 结构化 op 与 token 窗口累积用。
+        self._subagent_state: dict[str, dict] = {}
 
     async def feed_async(self, msg) -> None:
         """SDK WireMessage 分派：审批走桥标准通道，其余译 op 广播 + 落 jsonl。"""
@@ -1038,13 +1124,30 @@ class _MessageAggregator:
             return [{"op": "step.begin", "n": getattr(msg, "n", 0)}]
         if name == "StepInterrupted":
             return [{"op": "step.interrupted"}]
+        if name == "StepRetry":
+            # LLM 重试信号（kimi_cli/wire/types.py StepRetry：step 尝试失败
+            # 将重试）——广播结构化 llm.retry，客户端可见重试进度与原因。
+            # 字段 dump 优先（真实 pydantic wire 模型）、getattr 兜底。
+            d = _dump(msg)
+
+            def _f(key, default):
+                v = d.get(key)
+                return default if v is None else v
+
+            return [{"op": "llm.retry",
+                     "attempt": _f("next_attempt", 0),
+                     "max": _f("max_attempts", 0),
+                     "step": _f("n", 0),
+                     "wait_s": _f("wait_s", 0.0),
+                     "reason": _f("error_type", "") or "",
+                     "status_code": _f("status_code", None)}]
         if name in ("CompactionBegin", "CompactionEnd"):
             return [{"op": "compaction." +
                      ("begin" if name == "CompactionBegin" else "end")}]
         if name == "StatusUpdate":
             return [{"op": "status", "snapshot": _dump(msg)}]
         if name == "SubagentEvent":
-            return [{"op": "subagent", "event": _dump(msg)}]
+            return self._subagent_ops(msg)
         if name == "ToolCall":
             self._tools.append(_tool_summary(msg))
             return []
@@ -1068,6 +1171,89 @@ class _MessageAggregator:
                 self._think.append(str(d["think"]))
                 return []
         return []
+
+    def _subagent_ops(self, msg) -> list[dict]:
+        """SubagentEvent → 结构化 subagent.* op（A5）。
+
+        wire 形状（kimi_cli/wire/types.py SubagentEvent）：
+        parent_tool_call_id / agent_id / subagent_type / event（完整 Event
+        联合）。子代理的 token 窗口用量在 wire 里可见——其嵌套事件流含
+        StatusUpdate（context_usage/context_tokens/max_context_tokens/
+        token_usage），随 subagent.event 逐条带出并按 agent_id 累积，
+        客户端可据此显示每个子代理的"分窗口"。
+        保留原 {"op":"subagent","event":全量 dump} 转发（兼容旧客户端）。
+        """
+        d = _dump(msg)
+        # 字段兜底直读：_dump 优先 model_dump，但测试假消息/旧 SDK 形态
+        # 可能只有属性——agent_id 等关键字段 getattr 兜底，缺失不得丢。
+        def _fld(key, default=""):
+            v = d.get(key)
+            if v is None:
+                v = getattr(msg, key, None)
+            return default if v is None else v
+
+        agent_id = str(_fld("agent_id") or _fld("parent_tool_call_id"))
+        sub_type = str(_fld("subagent_type"))
+        parent = str(_fld("parent_tool_call_id"))
+        # 兼容旧客户端：原样全量转发仍在；结构化 op 追加在后。
+        ops: list[dict] = [{"op": "subagent", "event": d}]
+        st = self._subagent_state.setdefault(agent_id, {})
+        if sub_type:
+            st["type"] = sub_type
+        inner_ev = d.get("event")
+        if not isinstance(inner_ev, dict):
+            raw_ev = getattr(msg, "event", None)
+            inner_ev = _dump(raw_ev) if raw_ev is not None else {}
+        inner = inner_ev if isinstance(inner_ev, dict) else {}
+        inner_type = str(inner.get("type") or "")
+        if inner_type == "StatusUpdate":
+            # 子代理 token 窗口快照（kimi_cli StatusUpdate 字段）
+            for k in ("context_usage", "context_tokens",
+                      "max_context_tokens"):
+                v = inner.get(k)
+                if v is not None:
+                    st[k] = v
+            usage = inner.get("token_usage")
+            if isinstance(usage, dict):
+                st["token_usage"] = {
+                    "input": usage.get("input", usage.get("input_other", 0)),
+                    "output": usage.get("output", 0)}
+        if inner_type == "TurnEnd":
+            # 嵌套事件流里显式的子代理轮次结束（SDK 透传子代理 TurnEnd 时）。
+            st["finished"] = True
+            ops.insert(0, {"op": "subagent.finished", "agent_id": agent_id,
+                           "subagent_type": sub_type,
+                           "parent_tool_call_id": parent,
+                           "usage": _subagent_usage(st)})
+            return ops
+        if not st.get("started"):
+            # 首次见到该 agent_id → started 事件（子代理启动可见）。
+            st["started"] = True
+            ops.insert(0, {"op": "subagent.started", "agent_id": agent_id,
+                           "subagent_type": sub_type,
+                           "parent_tool_call_id": parent,
+                           "usage": _subagent_usage(st)})
+            return ops
+        ops.append({"op": "subagent.event", "agent_id": agent_id,
+                    "subagent_type": sub_type, "parent_tool_call_id": parent,
+                    "event_type": inner_type, "event": inner,
+                    "usage": _subagent_usage(st)})
+        return ops
+
+    def flush_subagents(self) -> list[dict]:
+        """turn 收尾：为未收到 TurnEnd 的子代理补 subagent.finished op。
+
+        TurnEnd wire 无负载、无法区分主/子代理轮次，故子代理 finished 在
+        _turn 收尾统一补发（SDK wire 数据源限制，见交付报告）。"""
+        ops = []
+        for agent_id, st in self._subagent_state.items():
+            if st.get("finished"):
+                continue
+            st["finished"] = True
+            ops.append({"op": "subagent.finished", "agent_id": agent_id,
+                        "subagent_type": st.get("type", ""),
+                        "usage": _subagent_usage(st)})
+        return ops
 
     def _tool_result(self, msg) -> dict | None:
         rv = getattr(msg, "return_value", None)
@@ -1141,6 +1327,30 @@ def _is_cancelled(e: BaseException) -> bool:
     if type(e).__name__ == "RunCancelled":
         return True
     return isinstance(e, asyncio.CancelledError)
+
+
+def _is_sdk_state_error(e: BaseException) -> bool:
+    """SDK 会话状态错误（SessionStateError: already running / closed）→ 可自愈重建。"""
+    if type(e).__name__ != "SessionStateError":
+        return False
+    msg = str(e)
+    return "already running" in msg or "closed" in msg
+
+
+def _llm_failed_ops(e: BaseException) -> dict:
+    """turn 级 LLM 失败 op（A4 兜底）：SDK 未发 StepRetry 的终态异常
+    （provider 错误/429/超时/LLMNotSet 等）以 llm.failed op 广播。"""
+    return {"op": "llm.failed",
+            "reason": type(e).__name__,
+            "error": str(e)[:300]}
+
+
+def _subagent_usage(st: dict) -> dict:
+    """子代理 token 窗口快照（wire 可见字段直取；无则空 dict）。"""
+    usage = {k: st[k] for k in ("context_usage", "context_tokens",
+                                "max_context_tokens", "token_usage")
+             if k in st}
+    return usage
 
 
 def _is_approval_request(msg) -> bool:

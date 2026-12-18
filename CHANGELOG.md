@@ -1,3 +1,59 @@
+## [1.7.9] - 2026-12-18
+
+- **kimi SDK 后端 turn 失败可观测 + 状态自愈**（2026-12-18 排查：桥 9102
+  kimi-agent-sdk in-process 后端，会话 9557653c-61e7-46e5-89dc-542999120a96
+  实证——00:47:59 最后一轮正常输出后，08:54/08:55/08:59 三次
+  `POST /prompts` 全部返回 HTTP 200，`audit.jsonl` 只有 `write` 事件、
+  **没有任何 `turn_end_audit`**，`wire_activity.jsonl` 只有 size=0 的 running，
+  `context.jsonl` 只追加 user 行、零 assistant/零 tool/零日志，客户端表现为
+  "发消息没反应"。根因三处，均在 `bridge/kimi_sdk_backend.py`）：
+  1. **失败可观测**：`_turn()` 异常路径（非取消）此前只 broadcast
+     `turn.upsert failed`，不写日志、不落 audit、不落 jsonl——SDK 抛任何
+     `SessionStateError`/`LLMNotSet`/provider 异常客户端与运维都查不到。
+     现补 `log.exception("kimi turn failed sid=%s")` 写 uvicorn 日志 +
+     `audit.log_event(event="kimi_turn_failed", ...)`（参考 `kimi_turn_timeout`
+     写法，全 try/except 不阻断收尾）；异常路径同样由 `_turn` 收尾执行
+     `turn_end_audit`。
+  2. **SDK 状态自愈**：`_SdkHandle` 新增 `session_unavailable()`（session
+     `_closed`/不可用）与 `_ensure_args` 记账；`_consume()` 消费 SDK wire 流时，
+     若 `Session.prompt()` 抛 `SessionStateError`（类名 SessionStateError 且
+     msg 含 "already running"/"closed"）或 session 已关闭 → 关闭旧 Session
+     （`handle.close()`）+ `ensure_proc` 重建 + 重试 prompt **一次**；重试仍
+     失败才向上抛走第 1 条可观测失败路径。`_SdkHandle.ensure()` 记录
+     `_ensure_args` 供自愈重建复用。
+  3. **send() 失同步自愈**：`KimiSdkSession.send()` 此前只看内存 `self.busy`
+     决定 running/queued。现 `busy=True` 但 `self._task is None or
+     self._task.done()`（进程内状态失同步）时复位 `busy=False` 直接起新轮，
+     而不是把 prompt 排进永远没人消费的 queue。
+  4. **LLM 重试/失败可见**（A4，wire 类型实证自
+     `kimi_cli/wire/types.py`）：`_MessageAggregator.feed()` 新增
+     `StepRetry` 分支 → 结构化 `{"op":"llm.retry","attempt":n,"max":m,
+     "step":…,"wait_s":…,"reason":<error_type>,"status_code":…}` op 广播
+     （step 内 LLM 重试客户端可见）；turn 级终态 LLM 异常（provider 错误/
+     429/超时等 SDK 未发 StepRetry 的信号）在 `_turn` 失败路径补
+     `{"op":"llm.failed","reason":<ExcType>,"error":…}` op + 既有
+     `kimi_turn_failed` 审计——ws 断线重连后可从 transcript/状态接口查到。
+  5. **子代理可见**（A5）：`SubagentEvent` 除原样 `{"op":"subagent"}` 转发
+     （兼容旧客户端）外，新增结构化 `subagent.started`/`subagent.event`/
+     `subagent.finished` op（带 agent_id/subagent_type/
+     parent_tool_call_id/状态）。**子代理 token 窗口用量 wire 可见**：
+     子代理嵌套事件流含 `StatusUpdate`（context_usage/context_tokens/
+     max_context_tokens/token_usage），随 op 的 `usage` 字段按 agent_id
+     累积带出，客户端可显示每个子代理"分窗口"。数据源限制：SDK wire 的
+     `TurnEnd` 无负载、无法区分主/子代理轮次，未收到子代理 TurnEnd 的实例
+     由 `_turn` 收尾统一补发 `subagent.finished`。
+  6. **busy 一致性**（A3）：`_turn` 失败/队列续跑失败分支在 broadcast
+     `turn.upsert failed` 前先复位 `busy=False`/`_task=None`——广播与
+     `GET /sessions/{id}` 读到的 busy 不再有失同步窗口；busy 只在 `_turn`
+     真正结束时复位。
+  HTTP 契约不变（仍 `200 {"status": "running"|"queued"}`），新增 op 仅
+  WS/transcript 追加，无新依赖。
+  新增 `tests/test_kimi_sdk_backend.py` 8 项单测：失败落
+  `kimi_turn_failed` 审计并复位 busy/不残留队列、SessionStateError 自愈重试
+  成功、busy+done 任务直接起新轮、正常轮仍产生 `turn_end_audit`（不回归）、
+  StepRetry→llm.retry、终态异常→llm.failed、子代理结构化 op（含 token
+  窗口）、嵌套 TurnEnd→即时 subagent.finished。
+
 # Changelog
 
 ## [1.7.7] - 2026-12-16
