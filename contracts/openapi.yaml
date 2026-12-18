@@ -344,12 +344,21 @@ paths:
         - {name: deleted_only, in: query, schema: {type: boolean, default: false}}
       responses:
         "200":
-          description: "data={items:[SessionSummary], total}（软删后仍有活动的 claude 会话自动恢复）；每项含 permission_mode/model（session_meta 运行方式真源，空串=未知，客户端自行回落）"
+          description: "data={items:[SessionSummary], total}（软删后仍有活动的 claude 会话自动恢复）；每项含 permission_mode/model（session_meta 运行方式真源，空串=未知，客户端自行回落）；kimi 后端 origin ∈ {native, bridge}（桥经原生服务创建的会话内部打标 bridge_native，对外统一输出 native）"
           content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
         "401": {$ref: "#/components/responses/Envelope401"}
     post:
       tags: [sessions]
       summary: 创建会话（metadata.worktree=true 时先建 git worktree，须给 cwd）
+      description: |
+        kimi 后端 NATIVE-FIRST-CREATE（v1.7.12，可用 config.json `kimi_native_first_create=false`
+        或 env `KIMI_NATIVE_FIRST_CREATE=0` 关闭）：用户手动新建（无 `metadata.dispatch_id`
+        且 `worktree` 非 true）且提供 `metadata.cwd` 时，优先经原生 kimi 服务（:58627）
+        创建会话（id 为 `session_<uuid>`，桥 meta 标 `origin="bridge_native"`，对外
+        `origin="native"`）。仅原生连接未建立（请求未发出）时回落 SDK（裸 uuid，
+        `origin="bridge"`）；原生 4xx 直接透传错误；5xx/超时先对账原生是否已建档，
+        命中则采用原生 ID，否则返回 502/503（code=50201/50302），绝不静默双建。
+        账本派工（带 `dispatch_id`）与 worktree 会话保持 SDK 路径不变。
       requestBody:
         required: true
         content:
@@ -358,6 +367,8 @@ paths:
               type: object
               properties:
                 workspace_id: {type: string}
+                model: {type: string, description: 可选模型别名（auto:* 账本别名在原生创建时剥离）}
+                plan_mode: {type: boolean}
                 metadata:
                   type: object
                   properties:
@@ -369,9 +380,18 @@ paths:
                     permission_mode: {type: string, default: manual}
       responses:
         "200":
-          description: "data={id, title, updated_at, workspace_id}；worktree 模式缺 cwd 或失败 code=40001"
+          description: "data={id, title, updated_at, workspace_id, origin?, native_workspace_id?}；worktree 模式缺 cwd 或失败 code=40001"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "400":
+          description: 原生 4xx 参数拒绝（透传原生 code/msg）或池策略拒绝（40001）
           content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
         "401": {$ref: "#/components/responses/Envelope401"}
+        "502":
+          description: 原生 5xx / 业务拒绝且未回落 SDK（code=50201，防双 ID）
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "503":
+          description: 原生请求已发出但超时/对账未确认（code=50302，防双 ID）
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}:
     get:
       tags: [sessions]

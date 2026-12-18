@@ -277,10 +277,14 @@ async def search(body: dict):
 # ---------- kimi 同店双视图：native 存量进列表（origin=native/bridge） ----------
 
 def _origin_of(m: dict, sid: str) -> str:
-    """桥自建（bridge_meta 有档，meta.origin 打标 bridge_owned）→ bridge；
-    其余 native 存量 → native。"""
+    """对外会话来源归一：
+    - bridge_owned（SDK 自建）→ "bridge"；
+    - bridge_native（桥经原生服务创建）与存量 native → "native"（避免客户端
+      把 bridge_native 当未知枚举，同时确保路由一律走原生代理，绝不进 SDK）。"""
     if m.get("origin") == "bridge_owned":
         return "bridge"
+    if m.get("origin") == "bridge_native":
+        return "native"
     if m.get("origin"):
         return m["origin"]
     if (m.get("kimi_adapter") or "").startswith("kimi-agent-sdk"):
@@ -357,6 +361,9 @@ async def list_sessions(
             np_ = (native_states.get(sid) or {}).get("pending_interaction") or "none"
             return np_ if np_ in ("approval", "question") else "none"
 
+        def _outcome_of(sid: str) -> str:
+            return (native_states.get(sid) or {}).get("last_turn_outcome") or ""
+
         native_by_id = {n["id"]: n for n in kimi_native_listing.scan()}
         for m in session_meta.list_all():
             if not _filter(m["archived"], m["deleted"]):
@@ -374,11 +381,14 @@ async def list_sessions(
                 if n and n["title"]:
                     title = session_meta.seed_native_title(
                         sid, n["title"])["title"]
+            last_prompt = ""
+            if origin == "native":
+                last_prompt = (native_by_id.get(sid) or {}).get("last_prompt") or ""
             items.append(
                 {
                     "id": sid,
                     "title": title or "（未命名会话）",
-                    "last_prompt": "",  # kimi v1 转录自存于 kimi 侧，bridge 无 last_prompt
+                    "last_prompt": last_prompt,
                     "updated_at": datetime.fromtimestamp(
                         m["_mtime"] or m["created_at"] or time.time(), timezone.utc
                     ).isoformat(),
@@ -389,6 +399,7 @@ async def list_sessions(
                     ),
                     "dispatch_id": m["dispatch_id"],
                     "pending_interaction": _merged_pending(sid),
+                    "last_turn_outcome": _outcome_of(sid) if origin == "native" else "",
                     "origin": origin,
                     **_last_run_fields(m),
                 }
@@ -433,6 +444,7 @@ async def list_sessions(
                 "workspace_id": "",
                 "dispatch_id": "",
                 "pending_interaction": _merged_pending(n["id"]),
+                "last_turn_outcome": _outcome_of(n["id"]),
                 "origin": origin,
                 **_last_run_fields(meta),
             })
@@ -532,10 +544,176 @@ async def list_sessions(
     return envelope({"items": items, "total": len(items)})
 
 
+def _adopt_native_created(native: dict, *, cwd: str,
+                          workspace_id: str, dispatch_id: str,
+                          owner_agent_id: str, title: str,
+                          permission_mode: str, model: str = "",
+                          plan_mode: bool = False) -> dict:
+    """原生建档确认后落桥 meta（origin=bridge_native），返回桥建会话响应。"""
+    new_id = str(native["id"])
+    native_ws = str(native.get("workspace_id") or "")
+    native_root = str(native.get("workspace_root") or native.get("cwd") or cwd)
+    effective_title = (native.get("title") or title or "")
+    eff_mode = permission_mode or "manual"
+    session_meta.update(
+        new_id,
+        workspace_id=workspace_id,
+        cwd=native_root,
+        created_at=time.time(),
+        backend="kimi",
+        origin="bridge_native",
+        native_id=new_id,
+        native_workspace_id=native_ws,
+        dispatch_id=dispatch_id,
+        owner_agent_id=owner_agent_id,
+        title=effective_title,
+        permission_mode=eff_mode,
+        model=model or "",
+        plan_mode=bool(plan_mode),
+    )
+    return envelope({
+        "id": new_id,
+        "title": effective_title,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "workspace_id": workspace_id,
+        "origin": "native",
+        "native_workspace_id": native_ws,
+    })
+
+
+def _reconcile_native_create(kimi_native_proxy, *, cwd: str, title: str,
+                             started_at: float) -> dict | None:
+    """5xx/超时后核对原生是否已建档：命中同 cwd 且 created_at >= started_at-5s
+    的会话则采用之；明确查无 → None（可安全回落 SDK）；查询失败抛异常（不可回落）。
+    """
+    candidates = kimi_native_proxy.list_sessions(
+        workspace_root=cwd, page_size=50)
+    cutoff = started_at - 5.0
+    matched: list[tuple[float, dict]] = []
+    for it in candidates:
+        if not str(it.get("id") or "").startswith("session_"):
+            continue
+        created = kimi_native_proxy._parse_iso_ts(it.get("created_at"))
+        if created is not None and created < cutoff:
+            continue
+        matched.append((created or 0.0, it))
+    if not matched:
+        return None
+    matched.sort(key=lambda x: x[0], reverse=True)
+    return matched[0][1]
+
+
+async def _try_create_native_kimi_session(
+        body: dict, *, cwd: str, workspace_id: str, dispatch_id: str,
+        owner_agent_id: str, title: str, permission_mode: str):
+    """用户手动新建 kimi 会话优先走原生服务（NATIVE-FIRST-CREATE）。
+
+    返回 (response, fallback_sdk)：
+    - (envelope, False)：已采用原生会话 ID（含 5xx/超时对账命中已建档）；
+    - (None, True)：仅连接未建立（请求未发出）→ 安全回落 SDK；
+    - (JSONResponse/envelope error, False)：4xx 参数错误 / 5xx / 超时未确认，拒绝双 ID。
+    """
+    from . import kimi_native_proxy, model_pool_cache, runtime_config
+    if not runtime_config.kimi_native_first_create():
+        return None, True
+    if not cwd:
+        # 原生要求 workspace_root 非空；桥未给 cwd 时无工作目录可归属，保持 SDK 原路径
+        return None, True
+    # 与 _model_gate 同口径的池校验前置（原生 40113 模型未解析不能误当 4xx 拒绝透传）
+    req_model = (body.get("model") or "").strip()
+    if not req_model:
+        req_model = ((body.get("metadata") or {}).get("model") or "").strip()
+    if req_model:
+        allowed, msg = await asyncio.to_thread(
+            model_pool_cache.check_model_allowed, req_model)
+        if not allowed:
+            return JSONResponse(
+                status_code=400,
+                content=envelope({"status": "error"}, code=40001, msg=msg)), False
+    plan_mode = body.get("plan_mode")
+    if plan_mode is None and "plan_mode" in (body.get("metadata") or {}):
+        plan_mode = bool(body["metadata"]["plan_mode"])
+    started_at = time.time()
+    try:
+        native = await asyncio.to_thread(
+            kimi_native_proxy.create_session,
+            workspace_root=cwd,
+            title=title or None,
+            model=req_model or None,
+            permission_mode=permission_mode or None,
+            plan_mode=plan_mode,
+        )
+    except kimi_native_proxy.NativeProxyError as e:
+        log = logging.getLogger("uvicorn")
+        # 1) 连接未建立（请求未发出）→ 安全回落 SDK
+        if e.status is None and not getattr(e, "request_sent", True):
+            log.info("native create unreachable before send for %s: %s; "
+                     "fallback to SDK", cwd, e.detail)
+            return None, True
+        # 2) 原生 4xx 参数校验拒绝（未建档）→ 明确错误透传，不回落 SDK
+        parsed = getattr(e, "parsed", None) or {}
+        native_code = parsed.get("code")
+        if isinstance(e.status, int) and 400 <= e.status < 500:
+            log.warning("native create rejected %s for %s: %s",
+                        e.status, cwd, e.detail)
+            return JSONResponse(
+                status_code=e.status,
+                content=envelope(
+                    {"status": "native_rejected", "native_status": e.status},
+                    code=(native_code if isinstance(native_code, int) and native_code
+                          else 40001),
+                    msg=f"原生服务拒绝创建会话：{parsed.get('msg') or e.detail}")), False
+        # 3) 5xx / 网关超时 / 读取超时 / 请求已发出后断连：原生可能已建档。
+        #    先对账：查到已建档直接采用该原生 ID；查不到或对账失败均返回
+        #    503/502，绝不回落 SDK（请求在途/原生最终落盘会造成双 ID）。
+        try:
+            existing = await asyncio.to_thread(
+                _reconcile_native_create, kimi_native_proxy,
+                cwd=cwd, title=title, started_at=started_at)
+        except Exception as re:
+            log.warning("native create outcome unknown for %s (%s); "
+                        "reconcile failed: %s — refuse SDK fallback",
+                        cwd, e.detail, re)
+            existing = None
+        if existing is not None:
+            log.info("native create reconciled existing session %s for %s",
+                     existing.get("id"), cwd)
+            return _adopt_native_created(
+                existing, cwd=cwd, workspace_id=workspace_id,
+                dispatch_id=dispatch_id, owner_agent_id=owner_agent_id,
+                title=title, permission_mode=permission_mode,
+                model=req_model, plan_mode=bool(plan_mode)), False
+        if isinstance(e.status, int) and e.status >= 500:
+            http_status = e.status
+            code = 50201
+            msg = f"原生 kimi 服务错误（{e.status}），未回落 SDK，避免双会话"
+        elif e.status is None:
+            http_status = 503
+            code = 50302
+            msg = "原生创建会话结果未确认，为避免双会话未回落 SDK，请稍后重试"
+        else:
+            http_status = 502
+            code = native_code if isinstance(native_code, int) and native_code else 50202
+            msg = f"原生服务拒绝创建会话：{parsed.get('msg') or e.detail}"
+        return JSONResponse(
+            status_code=http_status,
+            content=envelope(
+                {"status": "native_create_unconfirmed",
+                 "native_status": e.status},
+                code=code, msg=msg)), False
+    return _adopt_native_created(
+        native, cwd=cwd, workspace_id=workspace_id,
+        dispatch_id=dispatch_id, owner_agent_id=owner_agent_id,
+        title=title, permission_mode=permission_mode,
+        model=req_model, plan_mode=bool(plan_mode)), False
+
+
 @router.post("/sessions")
 async def create_session(body: dict):
-    cwd = ((body.get("metadata") or {}).get("cwd")) or ""
-    want_worktree = bool((body.get("metadata") or {}).get("worktree"))
+    md = body.get("metadata") or {}
+    cwd = md.get("cwd") or ""
+    want_worktree = bool(md.get("worktree"))
+    dispatch_id = md.get("dispatch_id") or ""
     if want_worktree and not cwd:
         return envelope({}, code=40001, msg="worktree 模式必须提供 cwd")
     if backend.is_codex():
@@ -591,6 +769,17 @@ async def create_session(body: dict):
     workspace_id = body.get("workspace_id") or (
         jsonl_store.workspace_id_of(cwd) if cwd else ""
     )
+    # NATIVE-FIRST-CREATE（方案 A，owner 2026-12-18）：仅用户手动新建
+    # （无 dispatch_id 且非 worktree）优先走原生 :58627；派工 worker 与
+    # worktree 会话保持 SDK 路径（看门狗 / turn_end_audit / worktree 生命周期）。
+    if backend.is_kimi() and not dispatch_id and not want_worktree:
+        native_resp, fallback_sdk = await _try_create_native_kimi_session(
+            body, cwd=cwd, workspace_id=workspace_id, dispatch_id=dispatch_id,
+            owner_agent_id=md.get("owner_agent_id") or "",
+            title=md.get("title") or "",
+            permission_mode=md.get("permission_mode") or "")
+        if not fallback_sdk:
+            return native_resp
     sid = str(uuid.uuid4())
     if want_worktree:
         from . import worktree
@@ -832,30 +1021,34 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
     holder = kimi_native_lock.native_holder(session_id)
     if holder is None:
         meta = session_meta.get(session_id)
-        if _origin_of(meta, session_id) != "native":
-            return None
-        # meta 未打标的存量会话：SDK 注册表已接管（bridge 会话）则不走代理。
-        # HOTFIX-2 2026-11-27：注册表存在性会被失败尝试"投毒"（首次漏判
-        # 建 SDK 对象后，后续请求全被本条短路回 SDK→防御 500，主控会话
-        # 实证）。真 native 会话有 agents/main/wire.jsonl（SDK 空壳只有
-        # context.jsonl）——有真 wire 档案时注册表存在不作数。
-        _d = _wc_find_session_dir(session_id)
-        _has_native_wire = bool(
-            _d and (_d / "agents" / "main" / "wire.jsonl").is_file())
-        if (not meta.get("origin")
-                and session_id in getattr(_registry(), "sessions", {})
-                and not _has_native_wire):
-            return None
-        known = (any(n["id"] == session_id
-                     for n in kimi_native_listing.scan())
-                 or kimi_native_proxy.get_session(session_id) is not None
-                 # HOTFIX 2026-11-27：与空壳防御同口径——档案目录存在即
-                 # native。scan() TTL 缓存/原生服务瞬时不可达曾致路由
-                 # 漏判回落 SDK 被防御 500（主控会话用户实证），权威
-                 # 判定（目录存在性）必须参与路由。
-                 or _wc_find_session_dir(session_id) is not None)
-        if not known:
-            return None
+        # NATIVE-FIRST-CREATE：bridge_native 由桥亲自经原生服务创建并确认 ID，
+        # 原生身份已确证——即使原生暂时不可达/扫描缓存未刷新，也必须走原生
+        # 代理（不可达回 503），绝不跌回 SDK 空壳。仅存量未确证会话需二次取证。
+        if meta.get("origin") != "bridge_native":
+            if _origin_of(meta, session_id) != "native":
+                return None
+            # meta 未打标的存量会话：SDK 注册表已接管（bridge 会话）则不走代理。
+            # HOTFIX-2 2026-11-27：注册表存在性会被失败尝试"投毒"（首次漏判
+            # 建 SDK 对象后，后续请求全被本条短路回 SDK→防御 500，主控会话
+            # 实证）。真 native 会话有 agents/main/wire.jsonl（SDK 空壳只有
+            # context.jsonl）——有真 wire 档案时注册表存在不作数。
+            _d = _wc_find_session_dir(session_id)
+            _has_native_wire = bool(
+                _d and (_d / "agents" / "main" / "wire.jsonl").is_file())
+            if (not meta.get("origin")
+                    and session_id in getattr(_registry(), "sessions", {})
+                    and not _has_native_wire):
+                return None
+            known = (any(n["id"] == session_id
+                         for n in kimi_native_listing.scan())
+                     or kimi_native_proxy.get_session(session_id) is not None
+                     # HOTFIX 2026-11-27：与空壳防御同口径——档案目录存在即
+                     # native。scan() TTL 缓存/原生服务瞬时不可达曾致路由
+                     # 漏判回落 SDK 被防御 500（主控会话用户实证），权威
+                     # 判定（目录存在性）必须参与路由。
+                     or _wc_find_session_dir(session_id) is not None)
+            if not known:
+                return None
     # 池校验（pool-ledger）：native 代理路径同样拦池外显式 model
     deny = await _model_gate(body.get("model") or "")
     if deny is not None:
@@ -1068,6 +1261,10 @@ def is_native_session(session_id: str) -> bool:
     if holder is not None:
         return True
     meta = session_meta.get(session_id)
+    if meta.get("origin") == "bridge_native":
+        # 桥经原生服务创建并确认 ID 的会话：身份已确证，原生暂时不可达
+        # 也仍是 native（steer/abort/undo/fork/compact 均走原生代理）。
+        return True
     if _origin_of(meta, session_id) != "native":
         return False
     _d = _wc.find_session_dir(session_id)

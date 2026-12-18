@@ -743,6 +743,10 @@ class _SdkHandle:
             raise NativeSessionBusyError(
                 session_id, int(_holder.get("pid") or 0))
         meta = session_meta.get(session_id)
+        if meta.get("origin") == "bridge_native":
+            # NATIVE-FIRST-CREATE：桥经原生服务创建的会话，即使原生档案尚未
+            # 落盘/原生服务暂时不可达，也绝不进 SDK 建空壳（路由失效时 loud fail）。
+            raise NativeSessionBusyError(session_id)
         if meta.get("origin") != "bridge_owned":
             archived = any(n["id"] == session_id
                            for n in kimi_native_listing.scan())
