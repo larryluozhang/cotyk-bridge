@@ -1,5 +1,10 @@
 ## [1.7.12] - 2026-12-18
 
+- **BACKLOG B1 修复：`/api/v1/version` 不再永远报 1.0.0**（`bridge/__init__.py`）：
+  去掉手写静态常量 `__version__ = "1.0.0"`，改 `_resolve_version()`——优先读同仓
+  `pyproject.toml` 的 `[project].version`（避免被仓库残留旧 `cotyk_bridge.egg-info`
+  的 1.0.0 污染），读不到再退 `importlib.metadata`，再不行 `0.0.0+unknown`。
+  `/api/v1/version`、`/api/v1/server-info` 同步正确。回归测试 2 条。
 - **用户手动新建 kimi 会话优先走原生服务（NATIVE-FIRST-CREATE，方案 A）**：
   1. **原生优先创建**（`bridge/api_sessions.py`、`bridge/kimi_native_proxy.py`）：
      `POST /api/v1/sessions` 在 kimi 后端且无 `metadata.dispatch_id`、非

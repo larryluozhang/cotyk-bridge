@@ -60,6 +60,19 @@ def test_version(client):
     data = _ok(client.get("/api/v1/version", headers=AUTH))
     assert set(data.keys()) == {"version", "api_version", "bridge_id"}
     assert data["api_version"] == "v1"
+    # BACKLOG B1 回归：/version 必须等于 pyproject.toml 的 [project].version，绝不是静态 1.0.0
+    import tomllib, pathlib
+    pp = pathlib.Path(__file__).resolve().parents[2] / "pyproject.toml"
+    want = tomllib.load(open(pp, "rb"))["project"]["version"]
+    assert data["version"] == want, f"/version={data['version']} != pyproject {want}"
+
+
+def test_version_matches_pyproject_even_with_stale_egg_info(client):
+    """残留 cotyk_bridge.egg-info（旧 Version: 1.0.0）不得污染 /version。"""
+    import bridge
+    assert bridge.__version__ != "1.0.0"
+    info = _ok(client.get("/api/v1/version", headers=AUTH))
+    assert info["version"] == bridge.__version__
 
 
 def test_meta(client):
