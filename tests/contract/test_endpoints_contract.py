@@ -372,3 +372,23 @@ def test_compact_kimi_sdk_via_send_ok(client, monkeypatch):
     assert _ok(client.post("/api/v1/sessions/s-ok:compact", headers=AUTH)) == {}
     assert calls["content"] == [{"type": "text", "text": "/compact"}]
     assert calls["cfg"] == ("m1", "auto")
+
+def test_workspaces_create_registers_dir(client, tmp_path):
+    """POST /workspaces 登记主机目录：列表并入（session_count 可为 0），非法路径 40000。"""
+    d = tmp_path / "my-proj"
+    d.mkdir()
+    created = _ok(client.post("/api/v1/workspaces", headers=AUTH, json={"path": str(d)}))
+    assert created["root"] == str(d.resolve())
+    assert created["name"] == "my-proj"
+    items = _ok(client.get("/api/v1/workspaces", headers=AUTH))["items"]
+    hit = [i for i in items if i["root"] == str(d.resolve())]
+    assert len(hit) == 1 and hit[0]["session_count"] == 0
+    # 幂等：重复登记不重复出现
+    _ok(client.post("/api/v1/workspaces", headers=AUTH, json={"path": str(d)}))
+    items2 = _ok(client.get("/api/v1/workspaces", headers=AUTH))["items"]
+    assert sum(1 for i in items2 if i["root"] == str(d.resolve())) == 1
+    # 非绝对路径 / 不存在目录 → 40000
+    b = _code(client.post("/api/v1/workspaces", headers=AUTH, json={"path": "relative/x"}))
+    assert b["code"] == 40000
+    b = _code(client.post("/api/v1/workspaces", headers=AUTH, json={"path": "/nonexistent-xyz-123"}))
+    assert b["code"] == 40000

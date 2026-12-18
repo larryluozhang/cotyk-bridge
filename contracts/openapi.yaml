@@ -179,9 +179,24 @@ paths:
   /api/v1/workspaces:
     get:
       tags: [misc]
-      summary: 工作区列表（distinct cwd 聚合；派工会话聚合为虚拟工作区 __agent_dispatch__）
+      summary: 工作区列表（distinct cwd 聚合；派工会话聚合为虚拟工作区 __agent_dispatch__；并入登记过的工作区清单）
       responses:
         "200": {$ref: "#/components/responses/EnvelopeOK"}
+    post:
+      tags: [misc]
+      summary: 登记新工作区（主机目录绝对路径，须已存在；写入桥配置 workspaces 清单，幂等）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path: {type: string, description: "主机上的目录绝对路径，如 /Users/cherrot/cotyk"}
+      responses:
+        "200":
+          description: "data={id,name,root,session_count:0}；路径非法/不存在回 envelope code=40000"
   /api/v1/files:
     post:
       tags: [misc]
