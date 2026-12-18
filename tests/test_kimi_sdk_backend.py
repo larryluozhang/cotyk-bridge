@@ -1210,3 +1210,159 @@ async def test_normal_turn_still_emits_turn_end_audit(monkeypatch, tmp_path,
               if op.get("op") == "turn.upsert"]
     assert states == ["running", "completed"]
     assert sess.session_id in calls
+
+
+# ---------- LLM 重试/失败 + 子代理结构化 op（A4/A5，v1.7.9） ----------
+
+def FakeWireData(name: str, **fields):
+    """带普通字段的假 wire 消息：model_dump() 返回 {type, **fields}。
+
+    FakeWireMsg 的构造器只收纳 callable attrs，普通字段（agent_id/
+    next_attempt/context_tokens 等）不会进实例——本工厂补齐该形态，
+    与真实 pydantic wire 模型（model_dump 含全部字段）对齐。"""
+
+    def model_dump(self):
+        def _norm(v):
+            # 对齐真实 pydantic 递归序列化：嵌套 wire 消息对象展开为 dict
+            if hasattr(v, "model_dump") and callable(v.model_dump):
+                return v.model_dump()
+            if isinstance(v, dict):
+                return {k: _norm(x) for k, x in v.items()}
+            if isinstance(v, (list, tuple)):
+                return [_norm(x) for x in v]
+            return v
+        return {"type": name,
+                **{k: _norm(v) for k, v in fields.items()}}
+
+    cls = type(name, (), {"model_dump": model_dump})
+    return cls()
+
+
+def _subagent_msg(agent_id="agent_1", subagent_type="research",
+                  inner=None, parent_tool_call_id="tc_parent"):
+    """按真实 wire 形状（kimi_cli/wire/types.py SubagentEvent）构造：
+    parent_tool_call_id / agent_id / subagent_type / event（嵌套 Event）。"""
+    return FakeWireData("SubagentEvent", agent_id=agent_id,
+                        subagent_type=subagent_type,
+                        parent_tool_call_id=parent_tool_call_id,
+                        event=inner if inner is not None else
+                        FakeWireData("TextPart", text="sub hi"))
+
+
+def _status_update_msg(context_usage=12.5, context_tokens=131072,
+                       max_context_tokens=1048576):
+    """按真实 wire 形状（kimi_cli/wire/types.py StatusUpdate）构造。"""
+    return FakeWireData("StatusUpdate", context_usage=context_usage,
+                        context_tokens=context_tokens,
+                        max_context_tokens=max_context_tokens,
+                        token_usage={"input_other": 100, "output": 20,
+                                     "input_cache_read": 5})
+
+
+def _step_retry_msg(next_attempt=2, max_attempts=3, error_type="RateLimitError",
+                    status_code=429, wait_s=1.5):
+    """按真实 wire 形状（kimi_cli/wire/types.py StepRetry）构造。"""
+    return FakeWireData("StepRetry", n=1, next_attempt=next_attempt,
+                        max_attempts=max_attempts, wait_s=wait_s,
+                        error_type=error_type, status_code=status_code)
+
+
+async def test_step_retry_emits_llm_retry_op(monkeypatch, tmp_path,
+                                              anyio_backend):
+    """StepRetry wire → llm.retry op（attempt/max/reason/status_code）。"""
+    handle = FakeHandle(wire_script=[
+        FakeWireMsg("TurnBegin"),
+        _step_retry_msg(),
+        TextPartMsg("ok after retry"),
+        FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    status = await sess.send([{"type": "text", "text": "hi"}], "", False,
+                             "manual")
+    assert status == "running"
+    await _drain(sess)
+    retries = [op for op in sess.hub.ops if op.get("op") == "llm.retry"]
+    assert len(retries) == 1
+    op = retries[0]
+    assert op["attempt"] == 2 and op["max"] == 3
+    assert op["reason"] == "RateLimitError" and op["status_code"] == 429
+    assert op["wait_s"] == 1.5
+    # 重试后轮次正常完成，不产生 llm.failed
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert states == ["running", "completed"]
+    assert not [op for op in sess.hub.ops if op.get("op") == "llm.failed"]
+
+
+async def test_turn_failure_emits_llm_failed_op(monkeypatch, tmp_path,
+                                                anyio_backend):
+    """终态 LLM 异常（无 StepRetry）→ llm.failed op + failed turn（A4 兜底）。"""
+    from bridge import audit as audit_mod
+    audit_file = tmp_path / "audit.jsonl"
+    monkeypatch.setattr(audit_mod, "AUDIT_FILE", audit_file)
+    handle = FailingHandle(exc=RuntimeError("429 rate limit exceeded"))
+    sess = make_session(handle, monkeypatch, tmp_path)
+    status = await sess.send([{"type": "text", "text": "hi"}], "", False,
+                             "manual")
+    assert status == "running"
+    await _drain(sess)
+    failed = [op for op in sess.hub.ops if op.get("op") == "llm.failed"]
+    assert len(failed) == 1
+    assert failed[0]["reason"] == "RuntimeError"
+    assert "429" in failed[0]["error"]
+    assert sess.busy is False                     # busy 一致性（A3）
+
+
+async def test_subagent_events_emit_structured_ops(monkeypatch, tmp_path,
+                                                    anyio_backend):
+    """SubagentEvent → subagent.started/event/finished 结构化 op（带 id/状态）。
+
+    子代理 token 窗口：嵌套 StatusUpdate 的 context_usage/context_tokens/
+    max_context_tokens/token_usage 随 op 带出（wire 可见数据源）。"""
+    handle = FakeHandle(wire_script=[
+        FakeWireMsg("TurnBegin"),
+        _subagent_msg(inner=FakeWireData("TextPart", text="sub begin")),
+        _subagent_msg(inner=_status_update_msg()),
+        _subagent_msg(agent_id="agent_2", subagent_type="review",
+                      inner=FakeWireData("TextPart", text="r1")),
+        FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    status = await sess.send([{"type": "text", "text": "hi"}], "", False,
+                             "manual")
+    assert status == "running"
+    await _drain(sess)
+    ops = [op for op in sess.hub.ops if str(op.get("op", "")).startswith(
+        "subagent.")]
+    kinds = [op["op"] for op in ops]
+    assert "subagent.started" in kinds
+    assert "subagent.event" in kinds
+    assert "subagent.finished" in kinds          # turn 收尾统一补发
+    started = [op for op in ops if op["op"] == "subagent.started"]
+    ids = {op["agent_id"] for op in ops}
+    assert ids == {"agent_1", "agent_2"}          # 两个子代理都可见
+    assert all(op["subagent_type"] for op in started)
+    # token 窗口：StatusUpdate 嵌套事件带 usage 快照
+    usage_ops = [op for op in ops if op.get("usage", {}).get(
+        "max_context_tokens") == 1048576]
+    assert usage_ops, "子代理 StatusUpdate 的窗口用量应随 op 带出"
+    # 兼容：原样 subagent 转发仍在
+    assert any(op.get("op") == "subagent" for op in sess.hub.ops)
+    states = [op["turn"]["state"] for op in sess.hub.ops
+              if op.get("op") == "turn.upsert"]
+    assert states == ["running", "completed"]
+
+
+async def test_subagent_finished_on_nested_turn_end(monkeypatch, tmp_path,
+                                                     anyio_backend):
+    """嵌套子代理 TurnEnd → 即时 subagent.finished（不等 turn 收尾）。"""
+    handle = FakeHandle(wire_script=[
+        FakeWireMsg("TurnBegin"),
+        _subagent_msg(inner=FakeWireData("TextPart", text="go")),
+        _subagent_msg(agent_id="agent_9", subagent_type="worker",
+                      inner=FakeWireData("TurnEnd")),
+        FakeWireMsg("TurnEnd")])
+    sess = make_session(handle, monkeypatch, tmp_path)
+    await sess.send([{"type": "text", "text": "hi"}], "", False, "manual")
+    await _drain(sess)
+    finished = [op for op in sess.hub.ops
+                if op.get("op") == "subagent.finished"]
+    assert any(op["agent_id"] == "agent_9" for op in finished)
