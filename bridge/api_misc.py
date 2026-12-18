@@ -391,6 +391,34 @@ async def list_models():
                      "policy_version": pol["policy_version"]})
 
 
+@router.post("/workspaces")
+async def create_workspace(request: Request):
+    """登记一个新工作区（按主机目录）：把 cwd 写进桥配置 workspaces 清单，
+    /workspaces 列表即包含它（session_count 可为 0）。客户端「新建到」选择器
+    因此可以选到尚未有会话的目录，首次在此建会话时自动归入。
+    body: {"path": "/abs/path"}（必须为绝对路径且目录已存在）"""
+    from . import runtime_config
+    from .config import SESSIONS_META_DIR
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    path = (body or {}).get("path") or (body or {}).get("cwd") or ""
+    path = str(path).strip()
+    if not path.startswith("/") or not os.path.isdir(path):
+        return envelope({}, code=40000, msg="路径必须是已存在的绝对路径")
+    root = os.path.realpath(path)
+    try:
+        wss = list(runtime_config.get().get("workspaces") or [])
+    except Exception:
+        wss = []
+    if root not in wss:
+        wss.append(root)
+        runtime_config.patch({"workspaces": wss})
+    return envelope({"id": jsonl_store.workspace_id_of(root),
+                     "name": os.path.basename(root.rstrip("/")) or root,
+                     "root": root, "session_count": 0})
+
 @router.get("/workspaces")
 async def list_workspaces():
     """从会话 jsonl 聚合 distinct cwd（codex 时走 thread/list）。"""
@@ -421,6 +449,13 @@ async def list_workspaces():
             agent_n += 1
         elif m.get("cwd"):
             counter[m["cwd"]] += 1
+    try:
+        from . import runtime_config as _rc
+        for _w in (_rc.get().get("workspaces") or []):
+            if isinstance(_w, str) and _w and _w not in counter:
+                counter[_w] = 0
+    except Exception:
+        pass
     items = [
         {
             "id": jsonl_store.workspace_id_of(cwd),

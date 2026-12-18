@@ -27,6 +27,8 @@ EDITABLE_FIELDS = {
     # wire 预热：startup 后台线程预扫最近 N 个 native 会话的解析缓存
     # （2026-11-26：冷启动首载 12s → <1s）。0=关；缺省 50。
     "wire_warmup_n": 50,
+    # 用户登记的工作区根目录清单（POST /workspaces 写入；/workspaces 列表并入，session_count 可为 0）
+    "workspaces": [],
 }
 _SECRET_MARKERS = ("key", "token", "secret", "password")
 
@@ -103,6 +105,11 @@ def worktree_base_ref() -> str:
     v = d.get("worktree_base_ref")
     return v if isinstance(v, str) and v else "origin/main"
 
+
+def get() -> dict:
+    """未脱敏的完整配置（内部调用：需读取 workspaces 等清单时用）。"""
+    with _thread_lock:
+        return _load_unlocked()
 
 def get_refresh_interval(default: int = 5) -> int:
     with _thread_lock:
