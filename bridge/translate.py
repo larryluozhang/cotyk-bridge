@@ -5,9 +5,13 @@ append 的 offset 按该帧已推送文本长度累计。
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any
+
+log = logging.getLogger("uvicorn")
 
 
 def summarize_input(name: str, inp: dict) -> str:
@@ -46,6 +50,78 @@ class Translator:
     turn_open: bool = False
     subagent_tracker: Any = None  # 可选 ClaudeSubagentTracker（FEAT-UNIFIED-SUBAGENTS）
     pending_subagent_ops: list[dict] = field(default_factory=list)
+    session_id: str = ""
+    _subagent_poll_task: Any = field(default=None, repr=False, compare=False)
+    _subagent_done_tool: str = field(default="", repr=False, compare=False)
+
+    def _bind_session(self, ev: dict) -> None:
+        """从 stream-json 帧顶层 session_id 惰性绑定子代理 tracker。
+
+        不依赖 claude_proc 改动：生产 ClaudeSession 直接 Translator() 即可
+        自动获得 Agent/Task 子代理生命周期与异步后台收尾能力。
+        """
+        sid = str(ev.get("session_id") or "")
+        if sid and sid != self.session_id:
+            self.session_id = sid
+            if self.subagent_tracker is None:
+                from .claude_subagents import ClaudeSubagentTracker
+                self.subagent_tracker = ClaudeSubagentTracker(sid)
+
+    def _maybe_start_subagent_poll(self) -> None:
+        """主轮次 result 后仍有异步子代理在跑：自起有界后台轮询直至完成。
+
+        轮询期间用 turn.upsert(running) 保活会话态（抵消 reader 已发的
+        turn completed / work_changed(False)），子代理 finished 后闭合轮次。
+        有最大时长兜底，防止 CLI 进程被杀后子代理任务永久空转。
+        """
+        if not self.session_id or self.subagent_tracker is None:
+            return
+        if not self.subagent_tracker.has_running():
+            return
+        task = self._subagent_poll_task
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._subagent_poll_task = loop.create_task(self._poll_subagents_until_done())
+
+    async def _poll_subagents_until_done(self) -> None:
+        from .ws import hub
+        sid = self.session_id
+        max_ticks = 1200  # 1.5s × 1200 = 30min 硬上限
+        try:
+            for _ in range(max_ticks):
+                if not self.subagent_tracker.has_running():
+                    break
+                ops = self.subagent_tracker.poll()
+                if ops:
+                    # 后台异步子代理仍在推进：保持会话忙碌态，避免目录徽章提前变空闲
+                    ops.insert(0, {"op": "turn.upsert", "turn": {"state": "running"}})
+                    await hub.broadcast_ops(sid, ops)
+                if not self.subagent_tracker.has_running():
+                    break
+                await asyncio.sleep(1.5)
+            fin_ops = self.flush_subagents()
+            for aid, st in self.subagent_tracker.agents.items():
+                if not st.get("finished"):
+                    st["finished"] = True
+            self._close_async_tool_frames()
+            if fin_ops:
+                fin_ops.insert(0, {"op": "turn.upsert",
+                                   "turn": {"state": "completed", "error": None}})
+                await hub.broadcast_ops(sid, fin_ops)
+            await hub.work_changed(sid, False)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("claude subagent background poll failed: %s", sid)
+
+    def _close_async_tool_frames(self) -> None:
+        for f in self.frames.values():
+            if f.kind == "tool" and f.name in ("Task", "Agent") and f.state != "done":
+                f.state = "done"
 
     def _on_tool_result(self, b: dict, f: Frame) -> list[dict]:
         """处理 tool_result；返回需要额外广播的 ops（如 subagent.*）。"""
@@ -98,6 +174,7 @@ class Translator:
         ops: list[dict] = []
         metas: list[dict] = []
         t = ev.get("type")
+        self._bind_session(ev)
 
         if t == "stream_event":
             ops += self._on_stream_event(ev.get("event") or {})
@@ -116,6 +193,7 @@ class Translator:
                                      "error": None if state == "completed" else subtype}})
                 metas.append({"phase": {"kind": "ended", "stream": ""},
                               "usage": ev.get("usage") or {}})
+            self._maybe_start_subagent_poll()
         return ops, metas
 
     def drain_subagent_ops(self) -> list[dict]:

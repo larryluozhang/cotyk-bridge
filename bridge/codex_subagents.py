@@ -17,7 +17,7 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .subagent_ops import SubagentOpsTracker, safe_agent_id, valid_agent_id
+from .claude_subagents import SubagentOpsTracker, safe_agent_id, valid_agent_id
 
 log = logging.getLogger("codex-backend")
 

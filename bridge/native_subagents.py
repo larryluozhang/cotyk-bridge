@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import backend, wire_canonical
-from .subagent_ops import SubagentOpsTracker, valid_agent_id
+from .claude_subagents import SubagentOpsTracker, valid_agent_id
 
 log = logging.getLogger("uvicorn")
 

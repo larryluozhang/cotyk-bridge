@@ -160,6 +160,72 @@ def test_async_agent_keeps_tool_running_then_poll_finishes(tmp_path):
     assert tracker.poll() == []
 
 
+def test_translator_auto_binds_session_and_polls_async(tmp_path, monkeypatch):
+    """无外部注入（ClaudeSession 原样 Translator()）：feed 自动绑定 session_id，
+    result 帧后自起后台轮询并广播 subagent.finished。"""
+    import asyncio
+    from bridge.ws import hub
+
+    root = tmp_path / "projects"
+    sdir = _seed_claude_session(root)
+    p = _write_agent_files(sdir, finished=False)
+    monkeypatch.setattr(claude_subagents, "CLAUDE_PROJECTS", root)
+
+    broadcast: list[tuple[str, list[dict]]] = []
+    busy: list[tuple[str, bool]] = []
+
+    async def fake_ops(sid, ops):
+        broadcast.append((sid, ops))
+
+    async def fake_busy(sid, b):
+        busy.append((sid, b))
+
+    async def scenario():
+        monkeypatch.setattr(hub, "broadcast_ops", fake_ops)
+        monkeypatch.setattr(hub, "work_changed", fake_busy)
+        tr = Translator()  # 与 bridge/claude_proc.py 生产实例化完全一致
+        tr.feed({"type": "assistant", "session_id": SID,
+                 "message": {"id": "m1", "content": [
+                     {"type": "tool_use", "id": "tool_1", "name": "Agent",
+                      "input": {"description": "后台排查", "subagent_type": "Explore"}}]}})
+        tr.feed({"type": "user", "session_id": SID,
+                 "message": {"role": "user", "content": [
+                     {"type": "tool_result", "tool_use_id": "tool_1", "content": "launched"}]},
+                 "toolUseResult": {"status": "async_launched", "agentId": AID}})
+        assert tr.subagent_tracker is not None
+        ops_res, _ = tr.feed({"type": "result", "session_id": SID, "subtype": "success"})
+        assert any(o["op"] == "turn.upsert" for o in ops_res)
+        assert tr._subagent_poll_task is not None
+
+        # 子代理落盘完成 → 后台轮询捕获并广播 finished
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "type": "assistant", "uuid": "a9", "agentId": AID,
+                "message": {"role": "assistant", "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 500, "output_tokens": 90},
+                            "content": [{"type": "text", "text": "最终报告"}]}}) + "\n")
+        meta_path = sdir / "subagents" / f"agent-{AID}.meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["finished"] = True
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+        for _ in range(40):
+            if any(op["op"] == "subagent.finished"
+                   for _, ops in broadcast for op in ops):
+                break
+            await asyncio.sleep(0.1)
+        if tr._subagent_poll_task is not None:
+            await tr._subagent_poll_task
+
+        flat = [op for _, ops in broadcast for op in ops]
+        assert any(op["op"] == "subagent.finished" and op["agent_id"] == AID
+                   for op in flat), flat
+        assert all(sid == SID for sid, _ in broadcast)
+        assert (SID, False) in busy
+
+    asyncio.run(scenario())
+
+
 def test_read_subagent_records_and_rest_route(tmp_path, monkeypatch):
     root = tmp_path / "projects"
     sdir = _seed_claude_session(root)

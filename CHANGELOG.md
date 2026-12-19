@@ -2,7 +2,7 @@
 
 - **FEAT-UNIFIED-SUBAGENTS：全 CLI 子代理统一接入（桌面端零改动消费）**：
   此前仅 Kimi SDK 发射 `subagent.started/event/finished`，原生 Kimi、Claude Code、
-  Codex CLI 均缺失。新增通用状态机 `bridge/subagent_ops.py`，三条链路统一产出
+  Codex CLI 均缺失。新增通用状态机 `SubagentOpsTracker`（`bridge/claude_subagents.py`），三条链路统一产出
   与 Kimi SDK 完全同构的 `subagent.*` WS ops 与只读 `/agents/{aid}/turns`：
   - **原生 Kimi（`:58627`）**：新增 `bridge/native_subagents.py`，挂到
     `kimi_native_watcher` 启停生命周期；按字节偏移增量 tail
@@ -12,10 +12,12 @@
     REST 只读转录复用 `kimi_native_proxy.list_agent_turns`（不可达回退本地 wire）。
   - **Claude Code（`:9100`）**：`translate.py` 识别 `Task` / `Agent` 工具，
     摘要取 `input.description`（不再截断原始 JSON）；`toolUseResult.status`
-    为 `async_launched` 时工具帧保持 `running`，后台轮询
+    为 `async_launched` 时工具帧保持 `running`，在 `Translator` 内按 stream-json
+    `session_id` 自动绑定 tracker 并自起有界后台轮询
     `<sid>/subagents/agent-<aid>.jsonl`（`.meta.json` 的 `finished:true` 或
-    末行 `end_turn`）直至发出 `subagent.finished`；同步 `completed` 直接闭合
-    生命周期。新增 `bridge/claude_subagents.py` 归一子代理转录供 `/turns` 分页。
+    末行 `end_turn`）直至发出 `subagent.finished`（无需改动 `claude_proc.py`）；
+    同步 `completed` 直接闭合生命周期。新增 `bridge/claude_subagents.py`
+    归一子代理转录供 `/turns` 分页。
   - **Codex CLI（`:9101`）**：`CodexTranslator` 与 `codex_backend._on_notification`
     处理 `collabAgentToolCall` / `subAgentActivity` 及 `thread/started.parentThreadId`
     （含 rollout `thread_spawn` 兜底），建立子 `threadId → 主 threadId` 路由；

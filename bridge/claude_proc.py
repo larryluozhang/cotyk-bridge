@@ -16,7 +16,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import session_meta
-from .claude_subagents import ClaudeSubagentTracker
 from .jsonl_store import find_session_file, session_cwd
 from .translate import Translator, summarize_input
 
@@ -78,9 +77,7 @@ class ClaudeSession:
         self.session_id = session_id
         self.hub = hub                      # WsHub：广播 ops/meta/work_changed
         self.proc: asyncio.subprocess.Process | None = None
-        self.subagent_tracker = ClaudeSubagentTracker(session_id)
-        self.translator = Translator(subagent_tracker=self.subagent_tracker)
-        self._subagent_poll_task: asyncio.Task | None = None
+        self.translator = Translator()
         self.queue: list[dict] = []         # [{prompt_id, content, created_at, ...}]
         self.active: dict | None = None
         self.busy = False
@@ -147,9 +144,6 @@ class ClaudeSession:
             pass
 
     async def stop(self) -> None:
-        if self._subagent_poll_task is not None and not self._subagent_poll_task.done():
-            self._subagent_poll_task.cancel()
-        self._subagent_poll_task = None
         if self.proc and self.proc.returncode is None:
             self.proc.terminate()
             try:
@@ -157,29 +151,6 @@ class ClaudeSession:
             except asyncio.TimeoutError:
                 self.proc.kill()
         self.proc = None
-
-    def _ensure_subagent_polling(self) -> None:
-        """异步子代理在父 turn 结束后仍继续跑：起轻量后台轮询直至完成。"""
-        if not self.subagent_tracker.has_running():
-            return
-        if self._subagent_poll_task is not None and not self._subagent_poll_task.done():
-            return
-        self._subagent_poll_task = asyncio.create_task(self._poll_subagents())
-
-    async def _poll_subagents(self) -> None:
-        try:
-            while self.subagent_tracker.has_running():
-                ops = self.subagent_tracker.poll()
-                if ops:
-                    await self.hub.broadcast_ops(self.session_id, ops)
-                if self.subagent_tracker.has_running():
-                    await asyncio.sleep(1.5)
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            import logging
-            logging.getLogger("uvicorn").exception(
-                "claude subagent poll failed: %s", self.session_id)
 
     # ---------- 发送 ----------
     async def send(self, content: list[dict], model: str, plan_mode: bool,
@@ -262,10 +233,6 @@ class ClaudeSession:
                     await self._turn_done()
         except (asyncio.CancelledError, ConnectionResetError):
             pass
-        except Exception:
-            import logging
-            logging.getLogger("uvicorn").exception(
-                "claude reader error: %s", self.session_id)
         finally:
             # 读循环异常退出（单行超限 ValueError 等）时进程往往仍卡在写管道上：
             # 必须终结旧进程再解除引用，否则每轮泄漏一个 claude 进程（实测 6 个同会话残留）
@@ -319,8 +286,6 @@ class ClaudeSession:
                 except Exception:
                     pass
                 await self.hub.work_changed(self.session_id, False)
-        # 无论是否有排队消息，异步子代理都需独立轮询直至 finished
-        self._ensure_subagent_polling()
 
     def queue_state(self) -> dict:
         return {"queued": [{"prompt_id": q["prompt_id"], "content": q["content"],
@@ -439,9 +404,6 @@ class ClaudeSession:
         self.busy = False
         self.active = None
         self.queue.clear()
-        fin_ops = self.translator.flush_subagents()
-        if fin_ops:
-            await self.hub.broadcast_ops(self.session_id, fin_ops)
         await self.hub.broadcast_ops(
             self.session_id, [{"op": "turn.upsert", "turn": {"state": "cancelled"}}])
         await self.hub.work_changed(self.session_id, False)
