@@ -33,6 +33,13 @@ EDITABLE_FIELDS = {
     # 获得原生 fork/undo/compact/agents turns 等能力；派工/工作树仍走 SDK。
     # env KIMI_NATIVE_FIRST_CREATE=0/false/off/no 优先于 config.json（灰度回退）。
     "kimi_native_first_create": True,
+    # 通用模型路由策略（productize v1.7.14）：默认空/关闭 = 不干预，完全跟随
+    # CLI 自身 config.toml 默认模型。结构：
+    #   {"default": "",
+    #    "rules": [{"timezone": "Asia/Shanghai", "days": ["fri","sat","sun"],
+    #               "start_hour": 23, "end_hour": 9, "model": "<模型名>"}]}
+    # 纯通用机制（解析在 bridge/model_routing.py），源码不含任何私有模型名。
+    "model_routing": {"default": "", "rules": []},
 }
 _SECRET_MARKERS = ("key", "token", "secret", "password")
 

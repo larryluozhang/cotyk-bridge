@@ -31,77 +31,50 @@ APPROVAL_POLICY = {"manual": "on-request", "yolo": "on-failure", "auto": "never"
 # 不在 worktrees 下的人工 codex 会话也不受影响。
 WORKTREE_CWD_MARK = ".claude-bridge/worktrees/"
 
-# 2026-12-19 实证：FreeLLMAPI 网关已下线 auto:146codex 路由组，周末/夜间窗口
-# 仍盲发该模型导致 codex 工人全部 400（Profile '146codex' not found）→ empty_delivery。
-# 窗口模型必须经网关 /v1/models 可用性校验，缺失时回退 auto:codex（60s 缓存）。
-_FALLBACK_MODEL = "auto:codex"
-_OFFPEAK_CANDIDATE = "auto:146codex"
-_gw_models_cache: tuple[float, set[str] | None] = (0.0, None)
+# 模型策略（productize v1.7.14）：不做私有路由/网关探测。
+# 解析顺序固定为：显式 model > 桥 model_routing 配置 > 不传 model（跟随 CLI）。
+# 绝不回退到任何硬编码模型名。见 bridge/model_routing.py。
 
-
-def _gateway_model_ids() -> set[str] | None:
-    """查询 FreeLLMAPI 网关可用模型 id 集合；不可达/未配 key 返回 None（60s 缓存）。"""
-    global _gw_models_cache
-    now = time.time()
-    if now - _gw_models_cache[0] < 60.0:
-        return _gw_models_cache[1]
-    ids: set[str] | None = None
+def _effective_model(explicit: str, now=None) -> str:
+    """按顺序解析当前生效模型名；返回空串 = 不传 model（跟随 CLI 默认）。"""
     try:
-        import urllib.request
-        from .codex_rpc import codex_env
-        cfg = tomllib.loads(Path.home().joinpath(".codex/config.toml").read_text())
-        prov = (cfg.get("model_providers") or {}).get("freellmapi") or {}
-        base = str(prov.get("base_url") or "").rstrip("/")
-        key = codex_env().get("FREELLMAPI_API_KEY") or ""
-        if base and key:
-            req = urllib.request.Request(
-                f"{base}/models", headers={"Authorization": f"Bearer {key}"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            ids = {str(m.get("id")) for m in (data.get("data") or [])
-                   if isinstance(m, dict) and m.get("id")}
+        from . import model_routing
+        return model_routing.resolve_model(model_routing.routing_config(), explicit, now)
     except Exception as e:
-        log.warning("gateway /models probe failed: %s", e)
-        ids = None
-    _gw_models_cache = (now, ids)
-    return ids
+        log.warning("model_routing: 解析失败视为不干预（跟随 CLI 默认）: %s", e)
+        return explicit
 
 
-def _available_offpeak_model() -> str:
-    """窗口内候选模型可用才用，否则回退 auto:codex；窗口外返回空串。"""
-    cand = _offpeak_model()
-    if not cand:
-        return ""
-    ids = _gateway_model_ids()
-    if ids is not None and cand not in ids:
-        log.warning("offpeak model %s absent from gateway; fallback to %s",
-                    cand, _FALLBACK_MODEL)
-        return _FALLBACK_MODEL
-    return cand
+# 模型被上游/CLI 拒绝的特征子串（通用，非任何私有网关专属）：
+# turn/start 或流内返回 model not found / invalid model / profile 缺失等 400 类错误。
+_MODEL_REJECT_MARKERS = (
+    "model not found",
+    "invalid model",
+    "profile not found",
+    "unknown model",
+    "model does not exist",
+    "not found or removed upstream",
+)
 
 
-def _offpeak_model() -> str:
-    """东八区免费额度窗口返回 auto:146codex，否则空串（用默认）。
+def _is_model_rejected(msg: str) -> bool:
+    """错误消息是否命中「模型不存在/被拒绝」特征（区分于普通网络/限流错误）。
 
-    窗口：每日 23:00-09:00 + 周末加长（周五 23:00 至周一 09:00，
-    2026-11-13 起 GLM 周末额度促销）。显式 model 永远优先。
+    通用 503/429 冷却由 gateway_guard / CLI 重试处理，不在这里拦截。"""
+    m = (msg or "").lower()
+    return any(k in m for k in _MODEL_REJECT_MARKERS)
 
-    窗口内走网关 auto:146codex 路由组（zcode shim → conatus-free → glm…）：
-    首选仍是 zcode 免费额度，grant 异常时由网关自动回退，不直指单路由。
-    2026-12-05 起作废两处直指：zcode-glm-5.3-flash 不在 grant 内（shim
-    "active grant covers: GLM-5.4" 拒答且 error=null 假成功）；降级目标
-    kimi-for-coding 是周额度，耗尽后 429 整周不恢复。
-    ~/.cotyk-bridge/glm_grant_broken 开关随之失效。
-    """
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    now = datetime.now(ZoneInfo("Asia/Shanghai"))
-    h, wd = now.hour, now.weekday()          # wd: 周一=0 ... 周日=6
-    weekend = (wd == 4 and h >= 23) or wd in (5, 6) or (wd == 0 and h < 9)
-    nightly = h >= 23 or h < 9
-    if weekend or nightly:
-        return "auto:146codex"
-    return ""
+
+def _model_rejected_message(explicit: str, upstream: str) -> str:
+    """构造可操作的模型拒绝错误信息：指出模型来源与上游原始错误。"""
+    if explicit:
+        source = f"显式参数 model={explicit!r}"
+    else:
+        from . import model_routing
+        src = model_routing.routing_config().get("default") or ""
+        source = f"model_routing 配置 default={src!r}" if src else "CLI 默认（未传 model）"
+    return (f"所选模型被上游拒绝（{source}）；上游错误: {upstream}。"
+            "请检查 codex config.toml 或 bridge model_routing 配置。")
 
 # turn/start 的 approvalPolicy 枚举（实测 codex 0.167.0）无 on-failure：
 # turn 级只能强制表达 manual/auto；yolo 依赖线程级 resume 设置的 on-failure
@@ -259,9 +232,8 @@ class CodexSession:
         # turn（默认 read-only 沙盒，写文件 operation not permitted），turn 必须自带
         params["sandboxPolicy"] = {"type": "dangerFullAccess"}
         explicit = model.split("/")[-1] if model else ""
-        # 东八区 23:00-09:00 窗口内默认走 zcode 免费额度（GLM 5.3 Flash）；
-        # 窗口外用配置默认模型。显式指定的 model 永远优先。
-        m = explicit or _available_offpeak_model()
+        # productize v1.7.14：模型策略——显式 > model_routing 配置 > 不传（跟随 CLI）。
+        m = _effective_model(explicit)
         if m:
             params["model"] = m
         try:
@@ -271,6 +243,18 @@ class CodexSession:
                 # app-server 重启后内存里没了：resume 从 rollout 文件恢复再试一次
                 await rpc.call("thread/resume", {"threadId": self.thread_id})
                 result = await rpc.call("turn/start", params)
+            elif _is_model_rejected(str(e)):
+                # 模型被上游/CLI 拒绝：给出可操作错误，绝不静默换模型
+                self.busy = False
+                self.active = None
+                self.active_turn_id = None
+                await hub.work_changed(self.thread_id, False)
+                errmsg = _model_rejected_message(explicit, str(e))
+                log.error("codex model rejected: %s", errmsg)
+                await hub.broadcast_ops(self.thread_id, [{
+                    "op": "turn.upsert",
+                    "turn": {"state": "failed", "error": errmsg[:200]}}])
+                return
             else:
                 raise
         turn = (result or {}).get("turn") or {}
@@ -707,14 +691,30 @@ async def session_usage(thread_id: str) -> tuple[int, int]:
     return (sess.context_tokens if sess else 0), limit
 
 
+def _cli_default_model() -> tuple[str, str]:
+    """读 codex CLI 自身 config.toml 的 model 与 model_provider；失败返回 ("", "")。"""
+    try:
+        import tomllib
+        cfg_path = Path(os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")) / "config.toml"
+        cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        return str(cfg.get("model") or ""), str(cfg.get("model_provider") or "")
+    except Exception:
+        return "", ""
+
+
 async def list_models() -> list[dict]:
-    """只暴露当前实际可用的默认路由模型（auto:146codex 下线时回退 auto:codex）。"""
+    """返回当前生效的默认模型（桥 model_routing.default > CLI config.toml），不含私有硬编码。"""
+    from . import model_routing
     limit = _context_limit()
-    ids = await asyncio.to_thread(_gateway_model_ids)
-    model = (_OFFPEAK_CANDIDATE if (ids is None or _OFFPEAK_CANDIDATE in ids)
-             else _FALLBACK_MODEL)
-    return [{"provider": "freellmapi", "model": model,
-             "display_name": model, "max_context_size": limit}]
+    default = model_routing.routing_config().get("default") or ""
+    if default:
+        return [{"provider": "model_routing", "model": default,
+                 "display_name": default, "max_context_size": limit}]
+    model, provider = _cli_default_model()
+    if model:
+        return [{"provider": provider, "model": model,
+                 "display_name": model, "max_context_size": limit}]
+    return []
 
 
 async def list_workspaces() -> list[dict]:
