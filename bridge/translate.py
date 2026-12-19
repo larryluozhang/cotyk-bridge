@@ -7,12 +7,16 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from typing import Any
 
 
 def summarize_input(name: str, inp: dict) -> str:
     """工具输入摘要（app 端还会再截 80 字符）。"""
     if not isinstance(inp, dict):
         return ""
+    if name in ("Task", "Agent"):
+        from .claude_subagents import summarize_agent_input
+        return summarize_agent_input(inp)
     if name == "Bash":
         return "$ " + str(inp.get("command", ""))[:200]
     if name in ("Read", "Edit", "Write", "NotebookEdit"):
@@ -40,6 +44,31 @@ class Translator:
     frames: dict[str, Frame] = field(default_factory=dict)
     order: list[str] = field(default_factory=list)  # 帧序（回放用）
     turn_open: bool = False
+    subagent_tracker: Any = None  # 可选 ClaudeSubagentTracker（FEAT-UNIFIED-SUBAGENTS）
+    pending_subagent_ops: list[dict] = field(default_factory=list)
+
+    def _on_tool_result(self, b: dict, f: Frame) -> list[dict]:
+        """处理 tool_result；返回需要额外广播的 ops（如 subagent.*）。"""
+        tool_use_id = str(b.get("tool_use_id") or "")
+        result_text = b.get("content")
+        if isinstance(result_text, list):
+            result_text = "".join(x.get("text", "") for x in result_text if isinstance(x, dict))
+        result_text = str(result_text or "").replace("\n", " ")[:60]
+        extra: list[dict] = []
+        keep_running = False
+        suffix = ""
+        if self.subagent_tracker is not None and f.name in ("Task", "Agent"):
+            extra, keep_running, suffix = self.subagent_tracker.on_tool_result(
+                tool_use_id, b.get("_toolUseResult"))
+            if suffix:
+                result_text = f"{result_text}{suffix}" if result_text else suffix
+        if not keep_running:
+            f.state = "done"
+        if result_text:
+            f.summary = f"{f.summary} → {result_text}" if f.summary else result_text
+        ops = [self._upsert(f)]
+        ops.extend(extra)
+        return ops
 
     # ---- 输出构造 ----
     def _upsert(self, f: Frame) -> dict:
@@ -75,7 +104,8 @@ class Translator:
         elif t == "assistant":
             ops += self._on_assistant(ev.get("message") or {})
         elif t == "user":
-            ops += self._on_user(ev.get("message") or {})
+            # toolUseResult 在 stream-json 帧顶层（不在 message 内）
+            ops += self._on_user(ev.get("message") or {}, ev.get("toolUseResult"))
         elif t == "result":
             if self.turn_open:
                 self.turn_open = False
@@ -87,6 +117,18 @@ class Translator:
                 metas.append({"phase": {"kind": "ended", "stream": ""},
                               "usage": ev.get("usage") or {}})
         return ops, metas
+
+    def drain_subagent_ops(self) -> list[dict]:
+        """取出后台轮询积累的 subagent ops（供 ClaudeSession 定时 flush）。"""
+        ops, self.pending_subagent_ops = self.pending_subagent_ops, []
+        return ops
+
+    def flush_subagents(self) -> list[dict]:
+        if self.subagent_tracker is None:
+            return []
+        ops = self.drain_subagent_ops()
+        ops.extend(self.subagent_tracker.ops_tracker.flush())
+        return ops
 
     def _ensure_turn(self) -> list[dict]:
         if self.turn_open:
@@ -135,15 +177,19 @@ class Translator:
                 ops += self._ensure_turn()
                 ops.append(self._upsert(f))
             elif bt == "tool_use":
+                name = b.get("name", "")
+                inp = b.get("input") or {}
+                summary = summarize_input(name, inp)
+                if name in ("Task", "Agent") and self.subagent_tracker is not None:
+                    summary = self.subagent_tracker.on_tool_use(str(b.get("id") or ""), name, inp)
                 f = Frame(frame_id=f"tool:{b.get('id','')}", kind="tool",
-                          name=b.get("name", ""), state="running",
-                          summary=summarize_input(b.get("name", ""), b.get("input") or {}))
+                          name=name, state="running", summary=summary)
                 self._touch(f)
                 ops += self._ensure_turn()
                 ops.append(self._upsert(f))
         return ops
 
-    def _on_user(self, msg: dict) -> list[dict]:
+    def _on_user(self, msg: dict, tool_use_result: Any = None) -> list[dict]:
         ops: list[dict] = []
         for b in msg.get("content") or []:
             if not isinstance(b, dict) or b.get("type") != "tool_result":
@@ -152,13 +198,8 @@ class Translator:
             f = self.frames.get(fid)
             if not f:
                 continue
-            f.state = "done"
-            result_text = b.get("content")
-            if isinstance(result_text, list):
-                result_text = "".join(x.get("text", "") for x in result_text if isinstance(x, dict))
-            result_text = (str(result_text or "")).replace("\n", " ")[:60]
-            f.summary = f"{f.summary} → {result_text}" if result_text else f.summary
-            ops.append(self._upsert(f))
+            b = {**b, "_toolUseResult": tool_use_result}
+            ops += self._on_tool_result(b, f)
         return ops
 
     def snapshot_frames(self) -> list[dict]:

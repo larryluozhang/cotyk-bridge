@@ -196,9 +196,14 @@ def start() -> asyncio.Task | None:
     """桥 startup 入口：仅 kimi backend 启用；其余后端零行为变化。"""
     if not backend.is_kimi():
         return None
+    # FEAT-UNIFIED-SUBAGENTS：同步挂载原生子代理 wire 增量监听
+    from . import native_subagents
+    native_subagents.start()
     return watcher.start()
 
 
 async def stop() -> None:
     """桥 shutdown 入口：非 kimi 后端未启动，调用为 no-op。"""
+    from . import native_subagents
+    await native_subagents.stop()
     await watcher.stop()

@@ -17,6 +17,7 @@ from pathlib import Path
 
 from . import session_meta
 from .codex_rpc import CodexRpc
+from .codex_subagents import CodexSubagentTracker, agent_id_for_thread
 from .codex_translate import CodexTranslator
 from .ws import hub
 
@@ -157,7 +158,13 @@ def _context_limit() -> int:
 class CodexSession:
     def __init__(self, thread_id: str):
         self.thread_id = thread_id
-        self.translator = CodexTranslator()
+        self.subagent_tracker = CodexSubagentTracker(thread_id)
+        self.translator = CodexTranslator(subagent_tracker=self.subagent_tracker)
+        self.parent_thread_id: str = ""
+        self.agent_id: str = ""
+        self.agent_role: str = ""
+        self.agent_nickname: str = ""
+        self.agent_path: str = ""
         self.queue: list[dict] = []
         self.active: dict | None = None
         self.active_turn_id: str | None = None
@@ -313,6 +320,20 @@ class CodexSession:
                           "（交巡逻/人工兜底）", self.thread_id)
         except Exception:
             log.exception("turn watchdog error: %s", self.thread_id)
+
+    def bind_parent(self, parent_tid: str, subagent_type: str = "",
+                    parent_tool_call_id: str = "") -> None:
+        """登记本线程为 parent_tid 的子代理（通知只路由到父会话）。"""
+        if not parent_tid or parent_tid == self.thread_id:
+            return
+        self.parent_thread_id = parent_tid
+        self.agent_id = agent_id_for_thread(self.thread_id)
+        parent = registry.sessions.get(parent_tid)
+        if parent is not None:
+            parent.subagent_tracker.register_child(
+                self.thread_id, self.agent_id, subagent_type, parent_tool_call_id,
+                {"agent_role": self.agent_role, "agent_nickname": self.agent_nickname,
+                 "agent_path": self.agent_path})
 
     async def _turn_done(self) -> None:
         async with self._lock:
@@ -474,6 +495,8 @@ class CodexSession:
 class CodexRegistry:
     def __init__(self):
         self.sessions: dict[str, CodexSession] = {}
+        # 子 threadId → 主 threadId（FEAT-UNIFIED-SUBAGENTS：子线程事件不独立成会话）
+        self.child_to_parent: dict[str, str] = {}
 
     def get(self, thread_id: str) -> CodexSession:
         s = self.sessions.get(thread_id)
@@ -481,6 +504,35 @@ class CodexRegistry:
             s = CodexSession(thread_id)
             self.sessions[thread_id] = s
         return s
+
+    def register_child(self, parent_tid: str, child_tid: str, agent_id: str = "",
+                       subagent_type: str = "", parent_tool_call_id: str = "",
+                       meta: dict | None = None) -> str:
+        if not parent_tid or not child_tid or parent_tid == child_tid:
+            return ""
+        self.child_to_parent[child_tid] = parent_tid
+        aid = agent_id or agent_id_for_thread(child_tid)
+        parent = self.get(parent_tid)
+        parent.subagent_tracker.register_child(
+            child_tid, aid, subagent_type, parent_tool_call_id, meta)
+        child = self.sessions.get(child_tid)
+        if child is not None and not child.parent_thread_id:
+            child.parent_thread_id = parent_tid
+            child.agent_id = aid
+        return aid
+
+    def resolve_parent(self, thread_id: str) -> str:
+        """返回 thread_id 所属的主会话 id（最多向上追 4 层嵌套）。"""
+        cur = thread_id
+        for _ in range(4):
+            nxt = self.child_to_parent.get(cur, "")
+            if not nxt:
+                s = self.sessions.get(cur)
+                nxt = s.parent_thread_id if s else ""
+            if not nxt or nxt == cur:
+                break
+            cur = nxt
+        return cur
 
     def busy(self, thread_id: str) -> bool:
         s = self.sessions.get(thread_id)
@@ -505,9 +557,88 @@ hub.sessions = registry.sessions  # WS reset 快照读取用
 
 
 # ---------- 通知分发 ----------
+def _discover_child_from_rollout(thread_id: str) -> tuple[str, dict]:
+    """rollout session_meta 兜底识别子代理（parent_thread_id / thread_spawn）。
+
+    返回 (parent_thread_id, meta)；非子代理返回 ("", {})。
+    """
+    path = _find_rollout_path(thread_id)
+    if path is None:
+        return "", {}
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for _ in range(8):
+                line = f.readline()
+                if not line:
+                    break
+                if "parent_thread_id" not in line and "subagent" not in line:
+                    continue
+                d = json.loads(line)
+                p = d.get("payload") if isinstance(d.get("payload"), dict) else {}
+                if d.get("type") not in ("session_meta", None) and "id" not in p:
+                    continue
+                parent = str(p.get("parent_thread_id") or "")
+                src = p.get("source")
+                ts = (src or {}).get("thread_spawn") if isinstance(src, dict) else None
+                if isinstance(ts, dict) and ts.get("parent_thread_id"):
+                    parent = str(ts["parent_thread_id"])
+                    return parent, {
+                        "subagent_type": ts.get("agent_role") or ts.get("agent_nickname") or "codex-agent",
+                        "agent_path": ts.get("agent_path"),
+                        "agent_nickname": ts.get("agent_nickname"),
+                    }
+                if parent and parent != thread_id:
+                    return parent, {"subagent_type": p.get("agent_role") or "codex-agent"}
+    except (OSError, json.JSONDecodeError):
+        pass
+    return "", {}
+
+
+async def _route_subagent_notification(method: str, tid: str, params: dict) -> bool:
+    """若 tid 是已知/可识别的子代理线程，把事件归并到主会话并返回 True。"""
+    parent_tid = registry.resolve_parent(tid)
+    if not parent_tid or parent_tid == tid:
+        # thread/started 携带完整 Thread 元数据（parentThreadId / agentRole / agentNickname）
+        if method == "thread/started":
+            th = params.get("thread") or {}
+            ptid = str(th.get("parentThreadId") or th.get("parent_thread_id") or "")
+            if ptid and ptid != tid:
+                stype = str(th.get("agentRole") or th.get("agentNickname") or "codex-agent")
+                registry.register_child(ptid, tid, subagent_type=stype, meta={
+                    "agent_role": th.get("agentRole"),
+                    "agent_nickname": th.get("agentNickname"),
+                })
+                parent_tid = ptid
+        if not parent_tid or parent_tid == tid:
+            ptid, meta = await asyncio.to_thread(_discover_child_from_rollout, tid)
+            if not ptid:
+                return False
+            registry.register_child(ptid, tid, subagent_type=meta.get("subagent_type", ""), meta=meta)
+            parent_tid = ptid
+
+    parent = registry.get(parent_tid)
+    aid = registry.register_child(parent_tid, tid)
+    child_ops, child_meta = parent.subagent_tracker.handle_child_notification(tid, method, params)
+    child_ops.extend(parent.subagent_tracker.sync_tool_frames(
+        parent.translator.frames, parent.translator.order))
+    if child_ops:
+        await hub.broadcast_ops(parent_tid, child_ops)
+    if child_meta and child_meta.get("usage"):
+        # 子代理 token 用量不覆盖主会话 context_window；仅广播子代理自身事件已足够
+        pass
+    # 主会话正忙时子代理仍在跑，保持主会话活性信号（不触发主会话 busy_changed）
+    if method in ("turn/started", "item/started") and parent.busy:
+        _notify_activity(parent_tid, "running")
+    return True
+
+
 async def _on_notification(method: str, params: dict) -> None:
     tid = params.get("threadId", "")
+    if not tid and method == "thread/started":
+        tid = str((params.get("thread") or {}).get("id") or "")
     if not tid:
+        return
+    if await _route_subagent_notification(method, tid, params):
         return
     sess = registry.get(tid)
     sess._turn_events += 1  # FIX-10 看门狗：turn 存活信号
@@ -582,7 +713,17 @@ async def list_sessions(page_size: int = 50, include_archive: bool = False,
     res = await rpc.call("thread/list", {"limit": max(page_size, 200)})
     items = []
     for t in res.get("data", []):
-        meta = session_meta.get(t["id"])
+        tid = t["id"]
+        # 子代理线程归入父会话的 subagent.*，不作为独立会话出现在列表
+        if t.get("parentThreadId") or tid in registry.child_to_parent:
+            ptid = t.get("parentThreadId") or registry.child_to_parent.get(tid, "")
+            if ptid:
+                registry.register_child(
+                    ptid, tid, subagent_type=t.get("agentRole") or t.get("agentNickname") or "",
+                    meta={"agent_role": t.get("agentRole"),
+                          "agent_nickname": t.get("agentNickname")})
+            continue
+        meta = session_meta.get(tid)
         cwd = t.get("cwd") or meta["cwd"]
         if (WORKTREE_CWD_MARK in cwd
                 and not meta["dispatch_id"] and not meta["owner_agent_id"]):
@@ -651,6 +792,7 @@ async def create_session(cwd: str, workspace_id: str) -> dict:
 
 def _item_to_message(item: dict) -> dict | None:
     it = item.get("type")
+    extra: dict = {}
     if it == "userMessage":
         content = [{"type": "text", "text": b.get("text", "")}
                    for b in (item.get("content") or []) if b.get("type") == "text"]
@@ -658,12 +800,35 @@ def _item_to_message(item: dict) -> dict | None:
     elif it == "agentMessage":
         content = [{"type": "text", "text": item.get("text", "")}]
         role = "assistant"
+    elif it == "reasoning":
+        parts = [str(x) for x in (item.get("summary") or []) + (item.get("content") or []) if x]
+        content = [{"type": "text", "text": "\n".join(parts)}]
+        role = "thinking"
+    elif it == "commandExecution":
+        cmd = str(item.get("command") or "")
+        out = str(item.get("aggregatedOutput") or "")
+        status = str(item.get("status") or "inProgress")
+        done = status in ("completed", "failed", "declined")
+        body = f"$ {cmd[:200]}" + (f"\n{out[:2000]}" if out else "")
+        content = [{"type": "text", "text": body}]
+        role = "tool"
+        extra = {"tool_name": "Bash", "tool_done": done}
+    elif it in ("collabAgentToolCall", "subAgentActivity"):
+        from .codex_translate import _collab_tool_frame
+        fr = _collab_tool_frame(item)
+        content = [{"type": "text", "text": fr["display"]["summary"]}]
+        role = "tool"
+        extra = {"tool_name": "Agent", "tool_done": fr["state"] == "done"}
     else:
         return None
     if not any(b["text"] for b in content):
         return None
+    ts = item.get("createdAt") or item.get("timestamp") or ""
+    if not ts:
+        from .codex_subagents import _ms_to_iso
+        ts = _ms_to_iso(item.get("startedAtMs") or item.get("completedAtMs"))
     return {"id": item.get("id", ""), "role": role, "content": content,
-            "created_at": item.get("createdAt") or item.get("timestamp") or ""}
+            "created_at": ts, **extra}
 
 
 async def read_messages(thread_id: str, page_size: int = 100,
