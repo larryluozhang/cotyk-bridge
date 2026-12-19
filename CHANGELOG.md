@@ -1,3 +1,16 @@
+## [1.7.14] - 2026-12-19
+
+- **产品化：codex 桥模型策略去私货（PRODUCTIZE-CODEX-MODEL-POLICY）**：
+  移除 v1.7.13 应急热修中的私有路由别名、促销时段硬编码与 FreeLLMAPI `/v1/models` 探测。
+  - 模型解析顺序固定为：**显式 `model` > `runtime_config.model_routing` > 不传 `model`（跟随 CLI `config.toml`）**；
+    默认空配置完全不干预，源码不含任何私有模型名。
+  - 新增通用纯函数引擎 `bridge/model_routing.py`：支持 `timezone` / `days` / 跨午夜小时窗，
+    非法配置记 warning 并安全回落为不干预。
+  - 模型被上游拒绝（model not found / invalid model 等）时：明确上报模型来源与原始错误、
+    复位 `busy` 并广播 `turn.upsert failed`，绝不静默切换硬编码模型。
+  - `list_models()` 跟随 `model_routing.default` 或 CLI `config.toml`，不再编造私有 provider。
+  - 测试：`tests/test_offpeak_model.py` 改为通用路由与拒绝语义测试（不再断言私有模型名）。
+
 ## [1.7.13] - 2026-12-19
 
 - **修复 codex 夜间/周末窗口盲发已下线模型 `auto:146codex` 致工人空交付**：
