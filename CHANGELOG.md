@@ -1,3 +1,11 @@
+## [1.7.13] - 2026-12-19
+
+- **修复 codex 夜间/周末窗口盲发已下线模型 `auto:146codex` 致工人空交付**：
+  FreeLLMAPI 网关已下线 `auto:146codex` 路由组，但 `_offpeak_model()` 在每日 23:00-09:00
+  及周末仍强制指定该模型，导致 `turn/start` 报 `Profile '146codex' not found` → `empty_delivery`。
+  新增 `_available_offpeak_model()`：经网关 `/v1/models`（60s 缓存）确认候选模型存在才使用，
+  缺失时回退 `auto:codex`；`list_models()` 同步返回实际可用模型。回归测试 3 条。
+
 ## [1.7.12] - 2026-12-18
 
 - **BACKLOG B1 修复：`/api/v1/version` 不再永远报 1.0.0**（`bridge/__init__.py`）：

@@ -31,6 +31,54 @@ APPROVAL_POLICY = {"manual": "on-request", "yolo": "on-failure", "auto": "never"
 # 不在 worktrees 下的人工 codex 会话也不受影响。
 WORKTREE_CWD_MARK = ".claude-bridge/worktrees/"
 
+# 2026-12-19 实证：FreeLLMAPI 网关已下线 auto:146codex 路由组，周末/夜间窗口
+# 仍盲发该模型导致 codex 工人全部 400（Profile '146codex' not found）→ empty_delivery。
+# 窗口模型必须经网关 /v1/models 可用性校验，缺失时回退 auto:codex（60s 缓存）。
+_FALLBACK_MODEL = "auto:codex"
+_OFFPEAK_CANDIDATE = "auto:146codex"
+_gw_models_cache: tuple[float, set[str] | None] = (0.0, None)
+
+
+def _gateway_model_ids() -> set[str] | None:
+    """查询 FreeLLMAPI 网关可用模型 id 集合；不可达/未配 key 返回 None（60s 缓存）。"""
+    global _gw_models_cache
+    now = time.time()
+    if now - _gw_models_cache[0] < 60.0:
+        return _gw_models_cache[1]
+    ids: set[str] | None = None
+    try:
+        import urllib.request
+        from .codex_rpc import codex_env
+        cfg = tomllib.loads(Path.home().joinpath(".codex/config.toml").read_text())
+        prov = (cfg.get("model_providers") or {}).get("freellmapi") or {}
+        base = str(prov.get("base_url") or "").rstrip("/")
+        key = codex_env().get("FREELLMAPI_API_KEY") or ""
+        if base and key:
+            req = urllib.request.Request(
+                f"{base}/models", headers={"Authorization": f"Bearer {key}"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            ids = {str(m.get("id")) for m in (data.get("data") or [])
+                   if isinstance(m, dict) and m.get("id")}
+    except Exception as e:
+        log.warning("gateway /models probe failed: %s", e)
+        ids = None
+    _gw_models_cache = (now, ids)
+    return ids
+
+
+def _available_offpeak_model() -> str:
+    """窗口内候选模型可用才用，否则回退 auto:codex；窗口外返回空串。"""
+    cand = _offpeak_model()
+    if not cand:
+        return ""
+    ids = _gateway_model_ids()
+    if ids is not None and cand not in ids:
+        log.warning("offpeak model %s absent from gateway; fallback to %s",
+                    cand, _FALLBACK_MODEL)
+        return _FALLBACK_MODEL
+    return cand
+
 
 def _offpeak_model() -> str:
     """东八区免费额度窗口返回 auto:146codex，否则空串（用默认）。
@@ -213,7 +261,7 @@ class CodexSession:
         explicit = model.split("/")[-1] if model else ""
         # 东八区 23:00-09:00 窗口内默认走 zcode 免费额度（GLM 5.3 Flash）；
         # 窗口外用配置默认模型。显式指定的 model 永远优先。
-        m = explicit or _offpeak_model()
+        m = explicit or _available_offpeak_model()
         if m:
             params["model"] = m
         try:
@@ -660,15 +708,13 @@ async def session_usage(thread_id: str) -> tuple[int, int]:
 
 
 async def list_models() -> list[dict]:
-    """只暴露网关的 auto:146codex 一个模型。
-
-    此前列 freellmapi 池子全量模型（/v1/models 几十个 id）+ 失败时回退 codex 官方注册表，
-    app 模型下拉被灌成多选列表；实际路由由 codex CLI（CC-Switch → freellmapi 池）自行决定，
-    桥只应提供唯一选项 auto:146codex。
-    """
+    """只暴露当前实际可用的默认路由模型（auto:146codex 下线时回退 auto:codex）。"""
     limit = _context_limit()
-    return [{"provider": "freellmapi", "model": "auto:146codex",
-             "display_name": "auto:146codex", "max_context_size": limit}]
+    ids = await asyncio.to_thread(_gateway_model_ids)
+    model = (_OFFPEAK_CANDIDATE if (ids is None or _OFFPEAK_CANDIDATE in ids)
+             else _FALLBACK_MODEL)
+    return [{"provider": "freellmapi", "model": model,
+             "display_name": model, "max_context_size": limit}]
 
 
 async def list_workspaces() -> list[dict]:
