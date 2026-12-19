@@ -268,10 +268,14 @@ async def get_agent_turns(session_id: str, agent_id: str,
     """只读子代理 turns：与原生 kimi-web 点开会话子代理卡片同路径。
 
     - agent_id == "main"：直接委托 get_turns（行为与 /agents/main/turns 一致）。
+    - codex 会话：经 app-server thread/items/list（或 rollout jsonl 回退）
+      读取子 thread 转录，聚合 + 同款分页。
+    - claude 会话：直读 ~/.claude/projects/<slug>/<sid>/subagents/agent-<aid>.jsonl。
     - native 会话且原生服务可达：转发原生 agents/{agent_id}/turns；原生
       不可达时回落本地 wire 直读（native 子代理在 agents/<aid>/wire.jsonl）。
-    - 桥/SDK 会话：直读 <session_dir>/subagents/<aid>/wire.jsonl（无 wire
+    - kimi 桥/SDK 会话：直读 <session_dir>/subagents/<aid>/wire.jsonl（无 wire
       回退 context.jsonl），聚合 + 同款分页；turn 标 agent_id/readonly=True。
+    所有后端无转录时统一返回 code=40404。
     """
     from . import kimi_sdk_backend as _ksb
     if agent_id == "main":
@@ -282,8 +286,39 @@ async def get_agent_turns(session_id: str, agent_id: str,
             content=envelope({}, code=40001, msg="非法的 agent_id"))
 
     session_id = _canon(session_id)
+    if backend.is_codex():
+        from . import codex_backend as _cb
+        from . import codex_subagents as _cs
+        sess = _cb.registry.sessions.get(session_id)
+        tracker = sess.subagent_tracker if sess is not None else None
+        result = await _cs.read_subagent_records(
+            session_id, agent_id, _cb.rpc, tracker)
+        if result is None:
+            return envelope({}, code=40404, msg="子代理转录不存在")
+        records, meta = result
+        turns = aggregate_turns(records[::-1])
+        for t in turns:
+            t["agent_id"] = agent_id
+            t["readonly"] = True
+        page, has_more = _paginate_turns(turns, page_size, before_ordinal)
+        return envelope({"turns": page, "has_more": has_more, "meta": meta})
+
+    if not backend.is_kimi():
+        from . import claude_subagents as _csa
+        result = await asyncio.to_thread(
+            _csa.read_subagent_records, session_id, agent_id)
+        if result is None:
+            return envelope({}, code=40404, msg="子代理转录不存在")
+        _sdir, records, meta = result
+        turns = aggregate_turns(records[::-1])
+        for t in turns:
+            t["agent_id"] = agent_id
+            t["readonly"] = True
+        page, has_more = _paginate_turns(turns, page_size, before_ordinal)
+        return envelope({"turns": page, "has_more": has_more, "meta": meta})
+
     from . import api_sessions
-    if backend.is_kimi() and api_sessions.is_native_session(session_id):
+    if api_sessions.is_native_session(session_id):
         from . import kimi_native_proxy as _knp
         try:
             data = await asyncio.to_thread(

@@ -6,6 +6,30 @@ codex 原生 token 级 delta → append op（比 claude 后端体验好）。
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
+
+
+def _collab_tool_frame(item: dict) -> dict:
+    """collabAgentToolCall / subAgentActivity → 主对话工具帧（摘要友好）。"""
+    from .codex_subagents import collab_agent_type
+    it = item.get("type")
+    fid = f"tool:{item.get('id', '')}"
+    if it == "subAgentActivity":
+        kind = str(item.get("kind") or "started")
+        apath = str(item.get("agentPath") or "")
+        return {"frameId": fid, "kind": "tool", "role": "assistant",
+                "name": "Agent", "state": "done" if kind in ("completed", "interrupted") else "running",
+                "display": {"summary": f"[{collab_agent_type(item)}] {kind}"}}
+    tool = str(item.get("tool") or "collabAgent")
+    prompt = str(item.get("prompt") or "").strip().splitlines()
+    first = prompt[0][:160] if prompt else ""
+    summary = f"[{tool}] {first}" if first else f"[{tool}] 子代理协作"
+    # spawnAgent 工具返回只代表子代理已启动，子代理本身仍在后台跑
+    done = (item.get("status") in ("completed", "failed", "interrupted")
+            and tool not in ("spawnAgent", "sendInput", "resumeAgent", "followupTask"))
+    return {"frameId": fid, "kind": "tool", "role": "assistant",
+            "name": "Agent", "state": "done" if done else "running",
+            "display": {"summary": summary}}
 
 
 @dataclass
@@ -16,6 +40,7 @@ class CodexTranslator:
     frames: dict = field(default_factory=dict)
     order: list = field(default_factory=list)
     busy_changed: list = field(default_factory=list)  # 副作用：busy 状态变化队列
+    subagent_tracker: Any = None  # 可选 CodexSubagentTracker（FEAT-UNIFIED-SUBAGENTS）
 
     def _touch(self, f: dict) -> None:
         fid = f["frameId"]
@@ -49,6 +74,12 @@ class CodexTranslator:
                      "display": {"summary": "$ " + str(item.get("command", ""))[:200]}}
                 self._touch(f)
                 ops.append({"op": "frame.upsert", "turnId": "current", "frame": f})
+            elif it in ("collabAgentToolCall", "subAgentActivity"):
+                f = _collab_tool_frame(item)
+                self._touch(f)
+                ops.append({"op": "frame.upsert", "turnId": "current", "frame": f})
+                if self.subagent_tracker is not None:
+                    ops.extend(self.subagent_tracker.handle_collab_item(method, item))
 
         elif method == "item/agentMessage/delta":
             fid = p.get("itemId", "")
@@ -78,6 +109,16 @@ class CodexTranslator:
                     if out:
                         f["display"]["summary"] = f["display"]["summary"] + " → " + out
                     ops.append({"op": "frame.upsert", "turnId": "current", "frame": f})
+            elif it in ("collabAgentToolCall", "subAgentActivity"):
+                fid = f"tool:{item.get('id', '')}"
+                nf = _collab_tool_frame(item)
+                f = self.frames.get(fid) or nf
+                f["state"] = nf["state"]
+                f["display"] = nf["display"]
+                self._touch(f)
+                ops.append({"op": "frame.upsert", "turnId": "current", "frame": f})
+                if self.subagent_tracker is not None:
+                    ops.extend(self.subagent_tracker.handle_collab_item(method, item))
 
         elif method == "turn/completed":
             turn = p.get("turn") or {}
@@ -90,6 +131,12 @@ class CodexTranslator:
             self.busy_changed.append(False)
             ops.append({"op": "turn.upsert", "turn": {"state": state, "error": err}})
             metas.append({"phase": {"kind": "ended", "stream": ""}})
+            if self.subagent_tracker is not None:
+                # spawnAgent/subAgentActivity 为异步执行：主轮次正常 completed
+                # 不代表子线程结束，子代理由其自身 turn/completed 驱动 finished；
+                # 仅主轮次失败/取消时按中断语义终结仍在运行的子代理。
+                if state in ("failed", "cancelled"):
+                    ops.extend(self.subagent_tracker.flush())
 
         elif method == "error":
             # 顶层错误通知（如模型调用失败 willRetry=false）：终结当前 turn

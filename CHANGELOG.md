@@ -1,3 +1,47 @@
+## [1.7.15] - 2026-12-19
+
+- **FEAT-UNIFIED-SUBAGENTS：全 CLI 子代理统一接入（桌面端零改动消费）**：
+  此前仅 Kimi SDK 发射 `subagent.started/event/finished`，原生 Kimi、Claude Code、
+  Codex CLI 均缺失。新增通用状态机 `SubagentOpsTracker`（`bridge/claude_subagents.py`），三条链路统一产出
+  与 Kimi SDK 完全同构的 `subagent.*` WS ops 与只读 `/agents/{aid}/turns`：
+  - **原生 Kimi（`:58627`）**：新增 `bridge/native_subagents.py`，挂到
+    `kimi_native_watcher` 启停生命周期；按字节偏移增量 tail
+    `<session_dir>/agents/<aid>/wire.jsonl`（含半行缓冲、inode/截断检测、
+    符号链接防逃逸），兼容 v1.1 `{"timestamp","message"}` 与 v1.5 扁平
+    `context.append_loop_event` / `turn.ended` 两种方言，元数据回退读 `state.json`；
+    REST 只读转录复用 `kimi_native_proxy.list_agent_turns`（不可达回退本地 wire）。
+  - **Claude Code（`:9100`）**：`translate.py` 识别 `Task` / `Agent` 工具，
+    摘要取 `input.description`（不再截断原始 JSON）；`toolUseResult.status`
+    为 `async_launched` 时工具帧保持 `running`，在 `Translator` 内按 stream-json
+    `session_id` 自动绑定 tracker 并自起有界后台轮询
+    `<sid>/subagents/agent-<aid>.jsonl`（`.meta.json` 的 `finished:true` 或
+    末行 `end_turn`）直至发出 `subagent.finished`（无需改动 `claude_proc.py`）；
+    同步 `completed` 直接闭合生命周期。新增 `bridge/claude_subagents.py`
+    归一子代理转录供 `/turns` 分页。
+  - **Codex CLI（`:9101`）**：`CodexTranslator` 与 `codex_backend._on_notification`
+    处理 `collabAgentToolCall` / `subAgentActivity` 及 `thread/started.parentThreadId`
+    （含 rollout `thread_spawn` 兜底），建立子 `threadId → 主 threadId` 路由；
+    子线程 `turn/*`、`item/*`、`tokenUsage` 全部归入父会话 `subagent.*`，**不再
+    把子线程内容广播进主对话，也不在会话列表中生成独立子会话**；补全
+    `_item_to_message` 对 `commandExecution`、`reasoning`、`collabAgentToolCall`
+    的映射。新增 `bridge/codex_subagents.py` 经 `thread/items/list`（或 rollout
+    jsonl 回退）提供子代理 turns。
+  - **异步子代理状态机加固（二审回归修复）**：
+    - Claude 后台轮询绑定 `_turn_epoch` 与 `turn_open`（含真实 user prompt 回显
+      即时推进代际）：子代理运行期间用户发起新主轮次或 30min 轮询超时时，
+      仅发 `subagent.*`，绝不广播 `turn.upsert(completed)` 或 `work_changed(False)`
+      覆盖新主轮次；绑定前的 `Agent`/`Task` `tool_use` 暂存并在 `session_id`
+      绑定时回灌；`meta.finished` 时冲刷 `buf` 中无换行末行 JSON（幂等去重），
+      最终报告与 usage 不丢失。
+    - Codex 主轮次 `turn/completed(completed)` 不再 `flush()` 终结异步子代理
+      （仅 `failed`/`cancelled` 按中断语义终结）；支持同一 `agent_id` 经
+      `sendInput`/`resumeAgent`/`followupTask` 或新 `turn/started` 多轮续跑
+      （`SubagentOpsTracker.restart` 重新发 `subagent.started`，忽略迟到旧轮次
+      `turn/completed`）；`register_child` 保留首次 spawn 的 `parent_tool_call_id`，
+      嵌套 `wait`/`sendInput` 不再覆盖主会话原始工具帧外键。
+  - 测试：新增 `tests/test_native_subagents.py`、`tests/test_claude_subagents.py`、
+    `tests/test_codex_subagents.py`（含上述跨主轮次、多轮续跑、无换行末行等回归）。
+
 ## [1.7.14] - 2026-12-19
 
 - **产品化：codex 桥模型策略去私货（PRODUCTIZE-CODEX-MODEL-POLICY）**：
