@@ -226,6 +226,194 @@ def test_translator_auto_binds_session_and_polls_async(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_async_subagent_does_not_close_new_main_turn(tmp_path, monkeypatch):
+    """缺陷 1 回归：异步子代理运行期间用户发起新主轮次，后台轮询结束或超时
+    均不得广播 turn.upsert(completed) 或 work_changed(False) 覆盖新轮次。"""
+    import asyncio
+    from bridge.ws import hub
+
+    root = tmp_path / "projects"
+    sdir = _seed_claude_session(root)
+    p = _write_agent_files(sdir, finished=False)
+    monkeypatch.setattr(claude_subagents, "CLAUDE_PROJECTS", root)
+
+    broadcast: list[tuple[str, list[dict]]] = []
+    busy: list[tuple[str, bool]] = []
+
+    async def fake_ops(sid, ops):
+        broadcast.append((sid, ops))
+
+    async def fake_busy(sid, b):
+        busy.append((sid, b))
+
+    async def scenario():
+        monkeypatch.setattr(hub, "broadcast_ops", fake_ops)
+        monkeypatch.setattr(hub, "work_changed", fake_busy)
+        tr = Translator()
+        tr.feed({"type": "assistant", "session_id": SID,
+                 "message": {"id": "m1", "content": [
+                     {"type": "tool_use", "id": "tool_1", "name": "Agent",
+                      "input": {"description": "后台排查", "subagent_type": "Explore"}}]}})
+        tr.feed({"type": "user", "session_id": SID,
+                 "message": {"role": "user", "content": [
+                     {"type": "tool_result", "tool_use_id": "tool_1", "content": "launched"}]},
+                 "toolUseResult": {"status": "async_launched", "agentId": AID}})
+        tr.feed({"type": "result", "session_id": SID, "subtype": "success"})
+        poll_task = tr._subagent_poll_task
+        assert poll_task is not None
+        broadcast.clear()
+
+        # 用户在子代理运行期间发起新主轮次（CLI 回显真实 user prompt）
+        ops_new, _ = tr.feed({"type": "user", "session_id": SID,
+                              "message": {"role": "user", "content": "第二轮新问题"}})
+        assert tr.turn_open is True
+        assert any(o.get("turn", {}).get("state") == "running" for o in ops_new)
+
+        # 子代理在新主轮次进行中完成
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "type": "assistant", "uuid": "a9", "agentId": AID,
+                "message": {"role": "assistant", "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 500, "output_tokens": 90},
+                            "content": [{"type": "text", "text": "最终报告"}]}}) + "\n")
+        meta_path = sdir / "subagents" / f"agent-{AID}.meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["finished"] = True
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+        await asyncio.wait_for(poll_task, timeout=5)
+        flat = [op for _, ops in broadcast for op in ops]
+        # 必须收到 subagent.finished，但绝不出现 turn.upsert(completed) 或 work_changed(False)
+        assert any(op["op"] == "subagent.finished" for op in flat), flat
+        assert not [op for op in flat
+                    if op["op"] == "turn.upsert" and op.get("turn", {}).get("state") != "running"], flat
+        assert busy == [], f"新主轮次运行中不得被后台轮询置闲: {busy}"
+        assert tr.turn_open is True
+
+        # 新主轮次自己结束时才闭合
+        ops_end, _ = tr.feed({"type": "result", "session_id": SID, "subtype": "success"})
+        assert any(o.get("turn", {}).get("state") == "completed" for o in ops_end)
+
+    asyncio.run(scenario())
+
+
+def test_async_subagent_timeout_does_not_close_main_turn(tmp_path, monkeypatch):
+    """缺陷 1（超时分支）：30min 轮询上限到达时只冲刷 subagent.finished，
+    不伪造 turn.upsert(completed)，也不调用 work_changed(False)。"""
+    import asyncio
+    from bridge.ws import hub
+
+    root = tmp_path / "projects"
+    _seed_claude_session(root)
+    _write_agent_files(sdir := root / "-tmp-demo" / SID, finished=False)
+    monkeypatch.setattr(claude_subagents, "CLAUDE_PROJECTS", root)
+
+    broadcast: list[list[dict]] = []
+    busy: list[bool] = []
+
+    async def fake_ops(sid, ops):
+        broadcast.append(ops)
+
+    async def fake_busy(sid, b):
+        busy.append(b)
+
+    async def fake_sleep(_):
+        return None
+
+    async def scenario():
+        monkeypatch.setattr(hub, "broadcast_ops", fake_ops)
+        monkeypatch.setattr(hub, "work_changed", fake_busy)
+        monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+        tr = Translator()
+        tr.session_id = SID
+        tr.subagent_tracker = ClaudeSubagentTracker(SID)
+        tr.subagent_tracker.on_tool_use("tool_1", "Agent", {"description": "挂起任务"})
+        tr.subagent_tracker.on_tool_result("tool_1", {"status": "async_launched", "agentId": AID})
+        await tr._poll_subagents_until_done(epoch=0)
+        flat = [op for ops in broadcast for op in ops]
+        assert any(op["op"] == "subagent.finished" for op in flat)
+        # 允许超时前的 running 保活，但绝不伪造 completed / failed 闭合
+        assert not [op for op in flat
+                    if op["op"] == "turn.upsert" and op.get("turn", {}).get("state") != "running"], flat
+        assert busy == []
+
+    asyncio.run(scenario())
+
+
+def test_poll_flushes_unterminated_final_json_line(tmp_path, monkeypatch):
+    """缺陷 5 回归：末行 JSON 无换行符时，finish 前冲刷 st['buf']，最终报告与
+    usage 不丢失，且 subagent.event(text) 先于 subagent.finished。"""
+    root = tmp_path / "projects"
+    sdir = _seed_claude_session(root)
+    p = _write_agent_files(sdir, finished=False)
+    monkeypatch.setattr(claude_subagents, "CLAUDE_PROJECTS", root)
+    tracker = ClaudeSubagentTracker(SID)
+    tracker.on_tool_use("tool_1", "Agent", {"description": "后台排查", "subagent_type": "Explore"})
+    tracker.on_tool_result("tool_1", {"status": "async_launched", "agentId": AID})
+
+    # 写入无换行符的最终行（上一轮 poll 把它留在 st['buf']）
+    final_line = json.dumps({
+        "type": "assistant", "uuid": "a_tail", "agentId": AID,
+        "message": {"role": "assistant", "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 777, "output_tokens": 88},
+                    "content": [{"type": "text", "text": "无换行最终报告"}]}})
+    with p.open("a", encoding="utf-8") as f:
+        f.write(final_line)  # 故意不加 \n
+    # 第一轮 poll：半行留 buf，且 _is_jsonl_finished 已见 end_turn → 同轮冲刷 buf
+    ops = tracker.poll()
+    text_events = [o for o in ops if o["op"] == "subagent.event" and o["event_type"] == "text"]
+    assert any(o["event"]["text"] == "无换行最终报告" for o in text_events), ops
+    fins = [o for o in ops if o["op"] == "subagent.finished"]
+    assert len(fins) == 1
+    assert fins[0]["usage"]["context_tokens"] == 777
+    assert fins[0]["usage"]["token_usage"] == {"input": 777, "output": 88}
+    assert ops.index(text_events[-1]) < ops.index(fins[0])
+
+    # 场景 2：meta.finished 先置真时，残留的半行 buf 也在 finish 前被解析
+    p2 = _write_agent_files(sdir, aid="afedcba0987654321", finished=False)
+    tracker.on_tool_use("tool_2", "Agent", {"description": "任务2", "subagent_type": "Explore"})
+    tracker.on_tool_result("tool_2", {"status": "async_launched", "agentId": "afedcba0987654321"})
+    tracker.poll()
+    st2 = tracker.agents["afedcba0987654321"]
+    st2["buf"] = final_line.encode("utf-8")
+    meta_path2 = sdir / "subagents" / "agent-afedcba0987654321.meta.json"
+    m2 = json.loads(meta_path2.read_text(encoding="utf-8"))
+    m2["finished"] = True
+    meta_path2.write_text(json.dumps(m2), encoding="utf-8")
+    ops2 = tracker.poll()
+    assert any(o["op"] == "subagent.event" and o["event"].get("text") == "无换行最终报告"
+               for o in ops2), ops2
+    assert ops2[-1]["op"] == "subagent.finished"
+
+
+def test_tool_use_before_session_bind_replays_pending(tmp_path, monkeypatch):
+    """缺陷 6 回归：首个 Agent tool_use 早于 session_id 绑定时暂存 input，
+    绑定后 tool_result 仍能拿到原始 subagent_type 与 description。"""
+    root = tmp_path / "projects"
+    _seed_claude_session(root)
+    monkeypatch.setattr(claude_subagents, "CLAUDE_PROJECTS", root)
+    tr = Translator()
+    # 首帧故意不带 session_id
+    ops1, _ = tr.feed({"type": "assistant", "message": {"id": "m1", "content": [
+        {"type": "tool_use", "id": "tool_early", "name": "Agent",
+         "input": {"description": "提前到达的任务", "subagent_type": "code-reviewer",
+                   "prompt": "review"}}]}})
+    assert tr.subagent_tracker is None
+    assert "tool_early" in tr._pre_bind_tools
+    # tool_result 帧携带 session_id 触发绑定
+    ops2, _ = tr.feed({"type": "user", "session_id": SID,
+                       "message": {"role": "user", "content": [
+                           {"type": "tool_result", "tool_use_id": "tool_early", "content": "ok"}]},
+                       "toolUseResult": {"status": "completed", "agentId": AID,
+                                         "content": [{"type": "text", "text": "review done"}]}})
+    assert tr.subagent_tracker is not None
+    assert tr._pre_bind_tools == {}
+    started = [o for o in ops2 if o["op"] == "subagent.started"]
+    assert len(started) == 1
+    assert started[0]["subagent_type"] == "code-reviewer"
+    assert started[0]["parent_tool_call_id"] == "tool_early"
+
+
 def test_read_subagent_records_and_rest_route(tmp_path, monkeypatch):
     root = tmp_path / "projects"
     sdir = _seed_claude_session(root)

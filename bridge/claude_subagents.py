@@ -154,6 +154,17 @@ class SubagentOpsTracker:
         })
         return ops
 
+    def restart(self, agent_id: str, subagent_type: str = "",
+                parent_tool_call_id: str = "") -> list[dict]:
+        """同一 agent_id 多轮续跑（如 codex resumeAgent/sendInput/followupTask）：
+        复位 finished 并重新发出 subagent.started。"""
+        if not valid_agent_id(agent_id):
+            return []
+        st = self.states.setdefault(agent_id, {})
+        st["finished"] = False
+        st.pop("started", None)
+        return self.ensure_started(agent_id, subagent_type, parent_tool_call_id)
+
     def flush(self) -> list[dict]:
         """主轮次收尾：为所有已启动但未结束的子代理补发 finished。"""
         ops: list[dict] = []
@@ -507,12 +518,15 @@ class ClaudeSubagentTracker:
             new_records: list[dict] = []
             if path is not None and path.is_file():
                 new_records, usage_stats = self._tail_records(path, st)
-                if usage_stats.get("token_usage", {}).get("input") or usage_stats.get("token_usage", {}).get("output"):
-                    st["usage"] = {
-                        "context_tokens": usage_stats["context_tokens"],
-                        "token_usage": usage_stats["token_usage"],
-                    }
-                    self.ops_tracker.states.setdefault(aid, {}).update(st["usage"])
+                self._absorb_usage(st, usage_stats)
+            finished = bool(meta.get("finished"))
+            if not finished and new_records and path is not None:
+                finished = _is_jsonl_finished(path)
+            if finished and path is not None:
+                # finish 前冲刷 st['buf'] 中无换行的末行 JSON（最终报告 + usage）
+                tail_recs, tail_usage = self._flush_tail_buf(path, st)
+                new_records.extend(tail_recs)
+                self._absorb_usage(st, tail_usage)
             for rec in new_records:
                 role = rec.get("role")
                 if role == "thinking":
@@ -526,13 +540,58 @@ class ClaudeSubagentTracker:
                         aid, "tool_use",
                         {"tool_name": rec.get("tool_name", ""), "text": _text_of(rec.get("content"))},
                         stype, parent))
-            finished = bool(meta.get("finished"))
-            if not finished and new_records and path is not None:
-                finished = _is_jsonl_finished(path)
             if finished:
                 ops.extend(self.ops_tracker.finish(aid, stype, parent, st.get("usage")))
                 st["finished"] = True
         return ops
+
+    @staticmethod
+    def _absorb_usage(st: dict, usage_stats: dict) -> None:
+        if not usage_stats:
+            return
+        if usage_stats.get("token_usage", {}).get("input") or usage_stats.get("token_usage", {}).get("output"):
+            st["usage"] = {
+                "context_tokens": usage_stats["context_tokens"],
+                "token_usage": usage_stats["token_usage"],
+            }
+
+    def _flush_tail_buf(self, path: Path, st: dict) -> tuple[list[dict], dict]:
+        """冲刷并解析 buf 中残留的无换行末行 JSON。
+
+        若此前半行被留在 buf、而后续写入已把剩余字节读入 offset 之前的旧逻辑
+        遗留，或文件最终一行未以 \n 结尾：优先解析 st['buf']；若 buf 为空但
+        offset 落在文件中部（例如上一轮把半行之后的字节消费掉），则从文件尾
+        重新读取最后一个完整 JSON 行兜底。
+        """
+        recs: list[dict] = []
+        stats: dict = {}
+        raw_buf = st.get("buf") or b""
+        candidates: list[bytes] = []
+        if raw_buf.strip():
+            candidates.append(raw_buf.strip())
+        if not candidates:
+            try:
+                with path.open("rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    size = f.tell()
+                    f.seek(max(0, size - 65536))
+                    tail = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+                if tail:
+                    candidates.append(tail[-1])
+            except OSError:
+                pass
+        st["buf"] = b""
+        for raw in candidates:
+            # 幂等去重：若该末行此前已被 _tail_records 作为完整行解析过，跳过
+            if raw == st.get("last_line"):
+                continue
+            st["last_line"] = raw
+            recs.extend(_parse_single_line(raw, 0))
+            if b'"usage"' in raw:
+                u_stats = _usage_from_raw_line(raw)
+                if u_stats:
+                    stats = u_stats
+        return recs, stats
 
     def _tail_records(self, path: Path, st: dict) -> tuple[list[dict], dict]:
         try:
@@ -551,29 +610,34 @@ class ClaudeSubagentTracker:
         data = st["buf"] + chunk
         lines = data.split(b"\n")
         st["buf"] = lines.pop()
-        # 末尾无换行说明最后一行可能尚未写完：若该行为 assistant end_turn，
-        # 仍需可见，因此解析完整行 + 可解析的末行（不写回半行偏移）
         recs: list[dict] = []
         stats: dict = {}
         for raw in lines:
             if not raw.strip():
                 continue
+            st["last_line"] = raw.strip()
             recs.extend(_parse_single_line(raw, len(recs)))
-        # 从完整 records 里取末态 usage 太重；增量行轻量提取 usage
-        for raw in lines:
-            if b'"usage"' in raw:
-                try:
-                    d = json.loads(raw.decode("utf-8", errors="replace"))
-                    u = ((d.get("message") or {}).get("usage")) or {}
-                    inp = (u.get("input_tokens", 0) or 0) + \
-                          (u.get("cache_read_input_tokens", 0) or 0) + \
-                          (u.get("cache_creation_input_tokens", 0) or 0)
-                    outp = u.get("output_tokens", 0) or 0
-                    if inp or outp:
-                        stats = {"context_tokens": inp, "token_usage": {"input": inp, "output": outp}}
-                except json.JSONDecodeError:
-                    pass
+            u_stats = _usage_from_raw_line(raw)
+            if u_stats:
+                stats = u_stats
         return recs, stats
+
+
+def _usage_from_raw_line(raw: bytes) -> dict:
+    if b'"usage"' not in raw:
+        return {}
+    try:
+        d = json.loads(raw.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return {}
+    u = ((d.get("message") or {}).get("usage")) or {}
+    inp = (u.get("input_tokens", 0) or 0) + \
+          (u.get("cache_read_input_tokens", 0) or 0) + \
+          (u.get("cache_creation_input_tokens", 0) or 0)
+    outp = u.get("output_tokens", 0) or 0
+    if inp or outp:
+        return {"context_tokens": inp, "token_usage": {"input": inp, "output": outp}}
+    return {}
 
 
 def _parse_single_line(raw: bytes, seq: int) -> list[dict]:

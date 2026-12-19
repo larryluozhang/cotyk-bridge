@@ -88,12 +88,16 @@ class CodexSubagentTracker:
         self.child_threads[child_thread_id] = agent_id
         self.agent_threads[agent_id] = child_thread_id
         meta = self.agent_meta.setdefault(agent_id, {})
-        if subagent_type:
+        if subagent_type and not meta.get("subagent_type"):
             meta["subagent_type"] = subagent_type
-        if parent_tool_call_id:
+        # 保留首次 spawn 的 parent_tool_call_id：子线程内部嵌套的 wait/sendInput
+        # 不得覆盖主会话原始 spawnAgent 工具帧的外键，否则原工具帧无法闭合。
+        if parent_tool_call_id and not meta.get("parent_tool_call_id"):
             meta["parent_tool_call_id"] = parent_tool_call_id
         if extra:
-            meta.update({k: v for k, v in extra.items() if v is not None})
+            for k, v in extra.items():
+                if v is not None and (k not in meta or k not in ("tool", "prompt", "model")):
+                    meta[k] = v
         return agent_id
 
     def agent_id_of_thread(self, child_thread_id: str) -> str:
@@ -136,39 +140,52 @@ class CodexSubagentTracker:
         if tool == "listAgents" or not receivers:
             return ops
 
+        # 续跑类工具：同一 agent_id 开启新一轮执行，重置 finished 状态
+        _RESUME_TOOLS = ("sendInput", "resumeAgent", "followupTask")
+
         for rtid in receivers:
             aid = agent_id_for_thread(rtid)
             st = states.get(rtid) if isinstance(states.get(rtid), dict) else {}
             stype = str(st.get("agent_role") or st.get("agentRole")
                         or self.agent_meta.get(aid, {}).get("subagent_type")
                         or collab_agent_type(item))
-            self.register_child(rtid, aid, stype, parent, {
+            spawn_parent = parent if tool == "spawnAgent" else ""
+            self.register_child(rtid, aid, stype, spawn_parent, {
                 "tool": tool, "prompt": item.get("prompt"), "model": item.get("model"),
             })
+            eff_parent = str(self.agent_meta.get(aid, {}).get("parent_tool_call_id") or parent)
             status = str(st.get("status") or item.get("status") or "")
             msg = st.get("message")
             if tool in ("closeAgent", "interruptAgent") and completed:
-                ops.extend(self.ops.finish(aid, stype, parent))
+                ops.extend(self.ops.finish(aid, stype, eff_parent))
                 self._finished_children.add(rtid)
-            elif status in _TERMINAL_AGENT_STATUS:
+            elif status in _TERMINAL_AGENT_STATUS and tool not in _RESUME_TOOLS:
                 if msg:
                     ops.extend(self.ops.event(aid, "status", {"status": status, "message": msg},
-                                              stype, parent))
-                ops.extend(self.ops.finish(aid, stype, parent))
+                                              stype, eff_parent))
+                ops.extend(self.ops.finish(aid, stype, eff_parent))
                 self._finished_children.add(rtid)
+            elif tool in _RESUME_TOOLS:
+                # 多轮续跑：重启子代理状态机（重新发 subagent.started），
+                # 后续子线程 turn/started、item/* 不再被 finished 吞掉。
+                self._finished_children.discard(rtid)
+                ops.extend(self.ops.restart(aid, stype, eff_parent))
+                if msg:
+                    ops.extend(self.ops.event(aid, tool, {"status": status, "message": msg},
+                                              stype, eff_parent))
             else:
                 if completed and tool == "spawnAgent":
                     # spawnAgent 调用本身完成 ≠ 子代理跑完（子代理异步执行）
                     ops.extend(self.ops.event(
                         aid, "spawnAgent",
                         {"status": status or "running", "prompt": item.get("prompt", "")},
-                        stype, parent))
+                        stype, eff_parent))
                 elif completed:
                     ops.extend(self.ops.event(
                         aid, tool, {"status": status or "completed", "message": msg or ""},
-                        stype, parent))
+                        stype, eff_parent))
                 else:
-                    ops.extend(self.ops.ensure_started(aid, stype, parent))
+                    ops.extend(self.ops.ensure_started(aid, stype, eff_parent))
         return ops
 
     def handle_child_notification(self, child_tid: str, method: str, p: dict) -> tuple[list[dict], dict | None]:
@@ -185,9 +202,27 @@ class CodexSubagentTracker:
         meta_event: dict | None = None
 
         if method == "turn/started":
-            ops.extend(self.ops.ensure_started(aid, stype, parent))
+            tid_now = str((p.get("turn") or {}).get("id") or "")
+            if tid_now:
+                self.agent_meta[aid]["current_turn_id"] = tid_now
+            if aid in self.ops.states and self.ops.states[aid].get("finished"):
+                # 子线程第 2 轮及以后续跑：重置 finished 并重新发 subagent.started
+                self._finished_children.discard(child_tid)
+                ops.extend(self.ops.restart(aid, stype, parent))
+            else:
+                ops.extend(self.ops.ensure_started(aid, stype, parent))
         elif method == "turn/completed":
             turn = p.get("turn") or {}
+            turn_id = str(turn.get("id") or p.get("turnId") or "")
+            last_done = str(self.agent_meta.get(aid, {}).get("last_completed_turn_id") or "")
+            cur_turn = str(self.agent_meta.get(aid, {}).get("current_turn_id") or "")
+            if turn_id and turn_id == last_done:
+                return ops, meta_event
+            if cur_turn and turn_id and turn_id != cur_turn:
+                # 迟到的旧轮次 turn/completed：不得终结已开启的新一轮续跑
+                return ops, meta_event
+            if turn_id:
+                self.agent_meta[aid]["last_completed_turn_id"] = turn_id
             status = str(turn.get("status") or "completed")
             if status in ("failed", "errored"):
                 err = ((turn.get("error") or {}).get("message")) or "subagent turn failed"

@@ -132,7 +132,11 @@ class CodexTranslator:
             ops.append({"op": "turn.upsert", "turn": {"state": state, "error": err}})
             metas.append({"phase": {"kind": "ended", "stream": ""}})
             if self.subagent_tracker is not None:
-                ops.extend(self.subagent_tracker.flush())
+                # spawnAgent/subAgentActivity 为异步执行：主轮次正常 completed
+                # 不代表子线程结束，子代理由其自身 turn/completed 驱动 finished；
+                # 仅主轮次失败/取消时按中断语义终结仍在运行的子代理。
+                if state in ("failed", "cancelled"):
+                    ops.extend(self.subagent_tracker.flush())
 
         elif method == "error":
             # 顶层错误通知（如模型调用失败 willRetry=false）：终结当前 turn

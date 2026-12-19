@@ -53,12 +53,15 @@ class Translator:
     session_id: str = ""
     _subagent_poll_task: Any = field(default=None, repr=False, compare=False)
     _subagent_done_tool: str = field(default="", repr=False, compare=False)
+    _turn_epoch: int = 0
+    _pre_bind_tools: dict[str, tuple[str, dict]] = field(default_factory=dict)
 
     def _bind_session(self, ev: dict) -> None:
         """从 stream-json 帧顶层 session_id 惰性绑定子代理 tracker。
 
         不依赖 claude_proc 改动：生产 ClaudeSession 直接 Translator() 即可
         自动获得 Agent/Task 子代理生命周期与异步后台收尾能力。
+        绑定前到达的 Agent/Task tool_use 暂存在 _pre_bind_tools，绑定后回灌。
         """
         sid = str(ev.get("session_id") or "")
         if sid and sid != self.session_id:
@@ -66,13 +69,17 @@ class Translator:
             if self.subagent_tracker is None:
                 from .claude_subagents import ClaudeSubagentTracker
                 self.subagent_tracker = ClaudeSubagentTracker(sid)
+            if self.subagent_tracker is not None and self._pre_bind_tools:
+                for tid, (tname, tinput) in list(self._pre_bind_tools.items()):
+                    self.subagent_tracker.on_tool_use(tid, tname, tinput)
+                self._pre_bind_tools.clear()
 
     def _maybe_start_subagent_poll(self) -> None:
         """主轮次 result 后仍有异步子代理在跑：自起有界后台轮询直至完成。
 
-        轮询期间用 turn.upsert(running) 保活会话态（抵消 reader 已发的
-        turn completed / work_changed(False)），子代理 finished 后闭合轮次。
-        有最大时长兜底，防止 CLI 进程被杀后子代理任务永久空转。
+        绑定启动时的 _turn_epoch：仅在主会话无活跃新轮次（not turn_open 且
+        epoch 未变）时才发 turn 保活/收尾与 work_changed(False)；一旦用户在
+        子代理运行期间发起新主轮次，后台轮询只发 subagent.*，绝不覆盖新轮次。
         """
         if not self.session_id or self.subagent_tracker is None:
             return
@@ -85,34 +92,55 @@ class Translator:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._subagent_poll_task = loop.create_task(self._poll_subagents_until_done())
+        epoch = self._turn_epoch
+        self._subagent_poll_task = loop.create_task(
+            self._poll_subagents_until_done(epoch))
 
-    async def _poll_subagents_until_done(self) -> None:
+    def _owns_idle_turn(self, epoch: int) -> bool:
+        """后台轮询是否仍拥有空闲主轮次的收尾权（无新主轮次开启）。"""
+        return not self.turn_open and epoch == self._turn_epoch
+
+    async def _poll_subagents_until_done(self, epoch: int) -> None:
         from .ws import hub
         sid = self.session_id
         max_ticks = 1200  # 1.5s × 1200 = 30min 硬上限
+        owns_turn = self._owns_idle_turn(epoch)
         try:
             for _ in range(max_ticks):
                 if not self.subagent_tracker.has_running():
                     break
                 ops = self.subagent_tracker.poll()
                 if ops:
-                    # 后台异步子代理仍在推进：保持会话忙碌态，避免目录徽章提前变空闲
-                    ops.insert(0, {"op": "turn.upsert", "turn": {"state": "running"}})
+                    if owns_turn and self._owns_idle_turn(epoch):
+                        # 仍无新主轮次：后台异步子代理推进时保持会话忙碌态
+                        ops.insert(0, {"op": "turn.upsert", "turn": {"state": "running"}})
+                    else:
+                        owns_turn = False
                     await hub.broadcast_ops(sid, ops)
+                elif owns_turn and not self._owns_idle_turn(epoch):
+                    owns_turn = False
                 if not self.subagent_tracker.has_running():
                     break
                 await asyncio.sleep(1.5)
+            timed_out = self.subagent_tracker.has_running()
             fin_ops = self.flush_subagents()
-            for aid, st in self.subagent_tracker.agents.items():
-                if not st.get("finished"):
-                    st["finished"] = True
+            for st in self.subagent_tracker.agents.values():
+                st["finished"] = True
             self._close_async_tool_frames()
-            if fin_ops:
-                fin_ops.insert(0, {"op": "turn.upsert",
-                                   "turn": {"state": "completed", "error": None}})
+            if owns_turn and self._owns_idle_turn(epoch):
+                if timed_out:
+                    # 超时仅终结子代理自身，不伪造主轮次 completed，也不将会话置闲
+                    if fin_ops:
+                        await hub.broadcast_ops(sid, fin_ops)
+                else:
+                    if fin_ops:
+                        fin_ops.insert(0, {"op": "turn.upsert",
+                                           "turn": {"state": "completed", "error": None}})
+                        await hub.broadcast_ops(sid, fin_ops)
+                    await hub.work_changed(sid, False)
+            elif fin_ops:
+                # 已有新主轮次（或状态已易主）：只发 subagent.finished，绝不动主轮次
                 await hub.broadcast_ops(sid, fin_ops)
-            await hub.work_changed(sid, False)
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -212,6 +240,7 @@ class Translator:
         if self.turn_open:
             return []
         self.turn_open = True
+        self._turn_epoch += 1
         return [{"op": "turn.upsert", "turn": {"state": "running"}}]
 
     def _on_stream_event(self, e: dict) -> list[dict]:
@@ -258,8 +287,13 @@ class Translator:
                 name = b.get("name", "")
                 inp = b.get("input") or {}
                 summary = summarize_input(name, inp)
-                if name in ("Task", "Agent") and self.subagent_tracker is not None:
-                    summary = self.subagent_tracker.on_tool_use(str(b.get("id") or ""), name, inp)
+                if name in ("Task", "Agent"):
+                    tid = str(b.get("id") or "")
+                    if self.subagent_tracker is not None:
+                        summary = self.subagent_tracker.on_tool_use(tid, name, inp)
+                    else:
+                        # session_id 尚未绑定：先暂存 input，绑定后回灌 pending_tools
+                        self._pre_bind_tools[tid] = (name, dict(inp))
                 f = Frame(frame_id=f"tool:{b.get('id','')}", kind="tool",
                           name=name, state="running", summary=summary)
                 self._touch(f)
@@ -269,7 +303,23 @@ class Translator:
 
     def _on_user(self, msg: dict, tool_use_result: Any = None) -> list[dict]:
         ops: list[dict] = []
-        for b in msg.get("content") or []:
+        content = msg.get("content")
+        # 新主轮次用户输入（CLI 回显的真实 prompt，非 tool_result）：
+        # 立即推进轮次代际并开启 turn，防止旧异步子代理轮询在新 prompt
+        # 注入后、首个 assistant 帧到达前误闭合会话。
+        has_prompt_text = (
+            isinstance(content, str) and bool(content.strip())
+        ) or (
+            isinstance(content, list) and any(
+                isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+                for b in content)
+        )
+        if has_prompt_text and not self.turn_open:
+            self.turn_open = True
+            self._turn_epoch += 1
+            ops.append({"op": "turn.upsert", "turn": {"state": "running"}})
+        blocks = content if isinstance(content, list) else []
+        for b in blocks:
             if not isinstance(b, dict) or b.get("type") != "tool_result":
                 continue
             fid = f"tool:{b.get('tool_use_id','')}"

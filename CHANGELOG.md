@@ -26,8 +26,21 @@
     `_item_to_message` 对 `commandExecution`、`reasoning`、`collabAgentToolCall`
     的映射。新增 `bridge/codex_subagents.py` 经 `thread/items/list`（或 rollout
     jsonl 回退）提供子代理 turns。
+  - **异步子代理状态机加固（二审回归修复）**：
+    - Claude 后台轮询绑定 `_turn_epoch` 与 `turn_open`（含真实 user prompt 回显
+      即时推进代际）：子代理运行期间用户发起新主轮次或 30min 轮询超时时，
+      仅发 `subagent.*`，绝不广播 `turn.upsert(completed)` 或 `work_changed(False)`
+      覆盖新主轮次；绑定前的 `Agent`/`Task` `tool_use` 暂存并在 `session_id`
+      绑定时回灌；`meta.finished` 时冲刷 `buf` 中无换行末行 JSON（幂等去重），
+      最终报告与 usage 不丢失。
+    - Codex 主轮次 `turn/completed(completed)` 不再 `flush()` 终结异步子代理
+      （仅 `failed`/`cancelled` 按中断语义终结）；支持同一 `agent_id` 经
+      `sendInput`/`resumeAgent`/`followupTask` 或新 `turn/started` 多轮续跑
+      （`SubagentOpsTracker.restart` 重新发 `subagent.started`，忽略迟到旧轮次
+      `turn/completed`）；`register_child` 保留首次 spawn 的 `parent_tool_call_id`，
+      嵌套 `wait`/`sendInput` 不再覆盖主会话原始工具帧外键。
   - 测试：新增 `tests/test_native_subagents.py`、`tests/test_claude_subagents.py`、
-    `tests/test_codex_subagents.py`。
+    `tests/test_codex_subagents.py`（含上述跨主轮次、多轮续跑、无换行末行等回归）。
 
 ## [1.7.14] - 2026-12-19
 
