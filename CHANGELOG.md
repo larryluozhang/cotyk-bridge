@@ -1,3 +1,24 @@
+## [1.7.17] - 2026-12-21
+
+- **FIX-NATIVE-MODEL-PREFLIGHT：发送前模型可用性校验，明确 400 替代 502**
+  （owner 实测会话 `session_c23780c9` 选 `unwalled/auto:cc-main` 报 502 且
+  不落盘）：`bridge/api_sessions.py` 在原生代理 `_model_gate` 之后、
+  `kimi_native_proxy.send_prompt` / `create_session` 之前校验显式 model
+  是否在 `kimi_sdk_config.kimi_declared_model_keys()`（native config +
+  kimi overlay）内；不存在直接 HTTP 400 + `code=40012`、
+  `data.status="model_not_on_host"`，msg 指明目标机与模型，不再转发原生
+  产生 502。裸 `auto:*` 保持由 `kimi_native_proxy` 剥离走默认路由；
+  declared 返回 `None`（配置不可读）时宽松放行。
+- **FEAT-CRED-SYNC-NATIVE：授权 kimi 模型自动增量同步进原生 `config.toml`**
+  （`bridge/cred_sync.py`）：kimi overlay 收尾后把本桥已授权且 enabled 的
+  provider/model 增量合并进 `kimi_sdk_config.native_config_file()`，本机已有
+  同名 `[providers.*]`/`[models.*]` 绝不覆盖；撤销授权仅移除本桥此前写入且
+  未被用户改动的表（`DATA_DIR/kimi_native_sync.json` 记录 managed 键摘要）；
+  写前 `config.toml.bak-credsync-<ts>` 备份、tmp + `os.replace` 原子写入、
+  0600；TOML 损坏时备份后跳过，绝不覆盖。合并后调用
+  `ensure_sdk_share_dir()` 保持 SDK share 同步。默认开启，可用
+  `KIMI_CRED_SYNC_NATIVE=0` 关闭。
+
 ## [1.7.16] - 2026-12-21
 
 - **FIX-HOOK-RESULT-USER-ECHO：修复桌面端用户消息总排在最尾部**：

@@ -34,8 +34,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from bridge import (api_sessions, backend, kimi_native_listing,
-                    kimi_native_proxy, kimi_sdk_backend, runtime_config,
-                    session_meta)
+                    kimi_native_proxy, kimi_sdk_backend, kimi_sdk_config,
+                    runtime_config, session_meta)
 from bridge.kimi_native_proxy import NativeProxyError
 
 
@@ -66,6 +66,9 @@ class NativeFirstCreateTests(unittest.TestCase):
         self._old_backend = backend.BACKEND
         self._old_registry = api_sessions._registry
         self._old_scan_root = kimi_native_listing._root
+        self._old_declared = kimi_sdk_config.kimi_declared_model_keys
+        kimi_sdk_config.kimi_declared_model_keys = (
+            lambda: ["kimi-code/k3", "kimi-k2"])
         self._old_env = {
             k: os.environ.get(k)
             for k in ("KIMI_NATIVE_FIRST_CREATE", "KIMI_NATIVE_BASE_URL")
@@ -155,6 +158,7 @@ class NativeFirstCreateTests(unittest.TestCase):
         kimi_native_listing._root = self._old_scan_root
         kimi_native_listing.invalidate()
         kimi_native_proxy.invalidate()
+        kimi_sdk_config.kimi_declared_model_keys = self._old_declared
         for k, v in self._old_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -225,6 +229,15 @@ class NativeFirstCreateTests(unittest.TestCase):
         self.assertEqual(pr2.status_code, 503)
         self.assertEqual(pr2.json()["code"], 50301)
         self.assertEqual(self.ensure_calls, [])
+
+    def test_unknown_model_on_create_returns_400_without_native_call(self):
+        resp = self._post_session(model="unwalled/auto:cc-main")
+        self.assertEqual(resp.status_code, 400, resp.text)
+        body = resp.json()
+        self.assertEqual(body["code"], 40012)
+        self.assertEqual(body["data"]["status"], "model_not_on_host")
+        self.assertIn("unwalled/auto:cc-main", body["msg"])
+        self.assertEqual(self.native_calls, [])
 
     # 2. 派工 / worktree → 保持 SDK
     def test_dispatch_and_worktree_stay_sdk(self):

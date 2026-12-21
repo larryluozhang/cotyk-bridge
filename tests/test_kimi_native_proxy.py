@@ -67,7 +67,7 @@ except Exception:
     sys.modules["fastapi.responses"] = responses
 
 from bridge import api_sessions, backend, kimi_native_listing, session_meta  # noqa: E402
-from bridge import kimi_native_lock, kimi_native_proxy  # noqa: E402
+from bridge import kimi_native_lock, kimi_native_proxy, kimi_sdk_config  # noqa: E402
 
 
 def _http_status(resp) -> int:
@@ -139,7 +139,11 @@ class ProxyRouteBase(unittest.TestCase):
         self.proxy_calls: list[dict] = []
         self._old_send = kimi_native_proxy.send_prompt
         self._old_get_session = kimi_native_proxy.get_session
+        self._old_declared = kimi_sdk_config.kimi_declared_model_keys
         kimi_native_proxy.get_session = lambda sid: None
+        # 缺省声明常见测试模型，避免宿主真实 ~/.kimi-code 配置影响用例
+        kimi_sdk_config.kimi_declared_model_keys = (
+            lambda: ["kimi-k2", "auto:cc-main"])
 
     def tearDown(self):
         session_meta.SESSIONS_META_DIR = self._old_meta_dir
@@ -150,6 +154,7 @@ class ProxyRouteBase(unittest.TestCase):
         kimi_native_listing.invalidate()
         kimi_native_proxy.send_prompt = self._old_send
         kimi_native_proxy.get_session = self._old_get_session
+        kimi_sdk_config.kimi_declared_model_keys = self._old_declared
         self._tmp.cleanup()
 
     def _stub_proxy_ok(self):
@@ -269,6 +274,53 @@ class TestProxyFailures(ProxyRouteBase):
         self.assertIn("content: Invalid input", content["msg"])
         self.assertEqual(self.fake.get_calls, [])
 
+
+class TestProxyModelPreflight(ProxyRouteBase):
+    """Part A：未配置到目标机的显式模型 → 明确 400，绝不转发原生（502）。"""
+
+    def test_unknown_model_returns_400_without_forward(self):
+        kimi_sdk_config.kimi_declared_model_keys = lambda: ["kimi-k2"]
+        self._stub_proxy_ok()
+        self._make_native_archive(self.SID)
+        resp = self.send(self.SID, {"content": [{"type": "text", "text": "hi"}],
+                                    "model": "unwalled/auto:cc-main"})
+        self.assertEqual(_http_status(resp), 400)
+        content = _http_content(resp)
+        self.assertEqual(content["code"], 40012)
+        self.assertEqual(content["data"]["status"], "model_not_on_host")
+        self.assertIn("unwalled/auto:cc-main", content["msg"])
+        self.assertEqual(self.proxy_calls, [])
+        self.assertEqual(self.fake.get_calls, [])
+
+    def test_auto_alias_not_blocked_and_proxy_still_strips(self):
+        kimi_sdk_config.kimi_declared_model_keys = lambda: ["kimi-k2"]
+        self._stub_proxy_ok()
+        self._make_native_archive(self.SID)
+        resp = self.send(self.SID, {"content": [{"type": "text", "text": "hi"}],
+                                    "model": "auto:cc-main"})
+        self.assertEqual(resp["code"], 0)
+        self.assertEqual(len(self.proxy_calls), 1)
+        # 路由层不剥别名，剥离仍由 kimi_native_proxy.send_prompt 负责
+        self.assertEqual(self.proxy_calls[0]["model"], "auto:cc-main")
+
+    def test_declared_none_stays_permissive(self):
+        kimi_sdk_config.kimi_declared_model_keys = lambda: None
+        self._stub_proxy_ok()
+        self._make_native_archive(self.SID)
+        resp = self.send(self.SID, {"content": [{"type": "text", "text": "hi"}],
+                                    "model": "unwalled/auto:cc-main"})
+        self.assertEqual(resp["code"], 0)
+        self.assertEqual(len(self.proxy_calls), 1)
+
+    def test_bare_official_name_matches_prefixed_declared_key(self):
+        kimi_sdk_config.kimi_declared_model_keys = (
+            lambda: ["kimi-code/kimi-for-coding"])
+        self._stub_proxy_ok()
+        self._make_native_archive(self.SID)
+        resp = self.send(self.SID, {"content": [{"type": "text", "text": "hi"}],
+                                    "model": "kimi-for-coding"})
+        self.assertEqual(resp["code"], 0)
+        self.assertEqual(len(self.proxy_calls), 1)
 
 class TestBridgeSessionUnaffected(ProxyRouteBase):
     """4. origin=bridge（SDK 自建）会话不受影响：仍走 SDK 注册表。"""

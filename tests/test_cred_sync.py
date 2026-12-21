@@ -73,6 +73,9 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(cred_sync, "APPLIED_FILE", data_dir / "cred_applied.json")
     monkeypatch.setattr(cred_sync, "_kimi_config_path", lambda: share_dir / "config.toml")
     monkeypatch.setattr(kimi_sdk_config, "sdk_share_dir", lambda: share_dir)
+    native_cfg = tmp_path / "kimi-code" / "config.toml"
+    monkeypatch.setattr(kimi_sdk_config, "native_config_file",
+                        lambda: native_cfg)
     # overlay 清单落在桥 data 目录（kimi_sdk_config 读同一 DATA_DIR 合并）
     import bridge.config as bridge_config
     monkeypatch.setattr(bridge_config, "DATA_DIR", data_dir)
@@ -87,7 +90,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("CRED_SYNC_SHELL_RC_PATH", str(tmp_path / "absent-rc"))
     cred_sync.reset_for_test()
     yield {"data": data_dir, "codex": codex_path, "share": share_dir,
-           "root": tmp_path}
+           "native": native_cfg, "root": tmp_path}
     cred_sync.reset_for_test()
 
 
@@ -207,8 +210,10 @@ def test_kimi_writes_share_config_only(env, monkeypatch, tmp_path):
     assert written["models"]["k1/kimi-k2"]["provider"] == "k1"
     assert written["models"]["k1/kimi-k2"]["max_context_size"] == 1048576
     assert "base_url" not in written["models"]["k1/kimi-k2"]  # SDK LLMModel 不认
-    # 用户原件与 secrets.env 都不碰（kimi 走 share config，不落 env）
-    assert user_config.read_text() == '[providers]\n[models]\n'
+    # native 配置由受管增量同步补齐（用户原有空表保留，不写 env）
+    native = _load(user_config)
+    assert native["providers"]["k1"]["api_key"] == _TOKEN
+    assert "k1/kimi-k2" in native["models"]
     assert not (env["data"] / "secrets.env").exists()
 
 
@@ -275,6 +280,134 @@ def test_kimi_cred_removed_prunes_overlay(env, monkeypatch):
     assert "k2/m2" not in overlay["models"] and "k2" not in overlay["providers"]
     assert "k1/m1" in overlay["models"]
 
+
+# ---------- 原生 kimi config.toml 同步（Part B） ----------
+
+def _kimi_cred(cred_id="cred-k", provider_key="k1", models=("m1",), **kw):
+    return _cred(cred_id=cred_id, backend="kimi", provider_key=provider_key,
+                 env_key="", models=list(models), **kw)
+
+def test_native_sync_adds_authorized_models(env, monkeypatch):
+    env["native"].parent.mkdir(parents=True, exist_ok=True)
+    env["native"].write_text('[providers]\n[models]\n')
+    _stub_fetch(monkeypatch, [_kimi_cred(models=["m1", "m2"])])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    parsed = _load(env["native"])
+    assert parsed["providers"]["k1"]["base_url"] == "https://api.example.test/v1"
+    assert parsed["providers"]["k1"]["type"] == "openai"
+    assert parsed["models"]["k1/m1"]["provider"] == "k1"
+    assert parsed["models"]["k1/m2"]["model"] == "m2"
+    # 写前备份存在且 0600
+    backups = list(env["native"].parent.glob("config.toml.bak-credsync-*"))
+    assert backups and oct(backups[0].stat().st_mode & 0o777) == "0o600"
+    assert oct(env["native"].stat().st_mode & 0o777) == "0o600"
+    # SDK share 由合并后的 native+overlay 重生成
+    share = _load(env["share"] / "config.toml")
+    assert "k1/m1" in share["models"]
+
+def test_native_sync_does_not_override_local_config(env, monkeypatch):
+    env["native"].parent.mkdir(parents=True, exist_ok=True)
+    env["native"].write_text(
+        'default_model = "local/demo"\n'
+        '[providers.k1]\n'
+        'type = "kimi"\n'
+        'base_url = "https://local.example.test"\n'
+        f'api_key = "{_USER_OWN_KEY}"\n'
+        '[models."k1/m1"]\n'
+        'provider = "k1"\n'
+        'model = "local-m1"\n'
+        'max_context_size = 4096\n')
+    _stub_fetch(monkeypatch, [_kimi_cred(models=["m1", "m2"])])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    parsed = _load(env["native"])
+    assert parsed["providers"]["k1"]["base_url"] == "https://local.example.test"
+    assert parsed["providers"]["k1"]["type"] == "kimi"
+    assert parsed["models"]["k1/m1"]["model"] == "local-m1"
+    assert parsed["models"]["k1/m2"]["provider"] == "k1"      # 缺失项补齐
+    state = json.loads((env["data"] / "kimi_native_sync.json").read_text())
+    assert "k1" not in state["managed"]["providers"]
+    assert "k1/m1" not in state["managed"]["models"]
+    assert "k1/m2" in state["managed"]["models"]
+
+def test_native_sync_revocation_only_removes_managed_keys(env, monkeypatch):
+    env["native"].parent.mkdir(parents=True, exist_ok=True)
+    env["native"].write_text(
+        '[providers.user]\n'
+        'type = "kimi"\n'
+        'base_url = "https://user.example.test"\n'
+        f'api_key = "{_USER_OWN_KEY}"\n')
+    _stub_fetch(monkeypatch, [_kimi_cred()])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    assert "k1" in _load(env["native"])["providers"]
+    # 取消授权（账本不再返回该 cred）
+    _stub_fetch(monkeypatch, [], backend="kimi")
+    cred_sync.sync_once()
+    parsed = _load(env["native"])
+    assert "k1" not in parsed["providers"]
+    assert "k1/m1" not in parsed.get("models", {})
+    assert parsed["providers"]["user"]["api_key"] == _USER_OWN_KEY
+    state = json.loads((env["data"] / "kimi_native_sync.json").read_text())
+    assert state["managed"]["providers"] == {}
+    assert state["managed"]["models"] == {}
+
+def test_native_sync_keeps_user_modified_managed_table(env, monkeypatch):
+    env["native"].parent.mkdir(parents=True, exist_ok=True)
+    _stub_fetch(monkeypatch, [_kimi_cred()])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    # 用户手改桥写入的表：撤销授权时不得删除
+    text = env["native"].read_text().replace(
+        'base_url = "https://api.example.test/v1"',
+        'base_url = "https://edited.example.test"')
+    env["native"].write_text(text)
+    _stub_fetch(monkeypatch, [], backend="kimi")
+    cred_sync.sync_once()
+    parsed = _load(env["native"])
+    assert parsed["providers"]["k1"]["base_url"] == "https://edited.example.test"
+    assert "k1/m1" not in parsed.get("models", {})  # 未改动的 model 表仍清理
+
+def test_native_sync_revocation_keeps_user_edited_table(env, monkeypatch):
+    env["native"].parent.mkdir(parents=True, exist_ok=True)
+    _stub_fetch(monkeypatch, [_kimi_cred()])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    # 用户手改本桥写入的 provider 表后撤销授权：该表转为用户所有，不删
+    text = env["native"].read_text().replace(
+        'base_url = "https://api.example.test/v1"',
+        'base_url = "https://edited.example.test"')
+    env["native"].write_text(text)
+    _stub_fetch(monkeypatch, [], backend="kimi")
+    cred_sync.sync_once()
+    parsed = _load(env["native"])
+    assert parsed["providers"]["k1"]["base_url"] == "https://edited.example.test"
+    assert "k1/m1" not in parsed.get("models", {})
+    state = json.loads((env["data"] / "kimi_native_sync.json").read_text())
+    assert "k1" not in state["managed"]["providers"]
+
+def test_native_sync_corrupt_toml_backs_up_and_skips(env, monkeypatch):
+    env["native"].parent.mkdir(parents=True, exist_ok=True)
+    broken = '[providers.k1\napi_key = "x"\n'
+    env["native"].write_text(broken)
+    _stub_fetch(monkeypatch, [_kimi_cred()])
+    _stub_no_restart(monkeypatch)
+    stats = cred_sync.sync_once()
+    assert stats["errors"] == 0
+    assert env["native"].read_text() == broken      # 绝不覆盖损坏文件
+    backups = list(env["native"].parent.glob("config.toml.bak-credsync-*"))
+    assert backups and backups[0].read_text() == broken
+
+def test_native_sync_can_be_disabled(env, monkeypatch):
+    monkeypatch.setenv("KIMI_CRED_SYNC_NATIVE", "0")
+    env["native"].parent.mkdir(parents=True, exist_ok=True)
+    env["native"].write_text('[providers]\n[models]\n')
+    _stub_fetch(monkeypatch, [_kimi_cred()])
+    _stub_no_restart(monkeypatch)
+    cred_sync.sync_once()
+    assert "k1" not in _load(env["native"])["providers"]
+    assert not (env["data"] / "kimi_native_sync.json").exists()
 
 # ---------- claude 不写用户 settings ----------
 

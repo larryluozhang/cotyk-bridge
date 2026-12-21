@@ -597,6 +597,275 @@ def _refresh_kimi_share() -> None:
     except Exception as exc:  # 不因 share 重生成失败崩 sync
         _log.warning("cred sync: kimi share config 重生成失败: %s", exc)
 
+# ---------- 原生 kimi config.toml 同步（2026-12-21：授权模型闭环） ----------
+
+# 本桥自动写入原生 ~/.kimi-code/config.toml 的受管键状态（DATA_DIR，0600）。
+# 只记录键名与写入内容的摘要，不记录 token/base_url 等敏感原文；撤销授权
+# 时只删「仍由本桥写入且内容未被用户改动」的表，用户手配同名键绝不覆盖。
+_NATIVE_STATE_LOCK = threading.Lock()
+_NATIVE_MANAGED_MARK = "# kimi-cred-sync:managed"
+
+def _kimi_native_state_path() -> Path:
+    return DATA_DIR / "kimi_native_sync.json"
+
+def _native_sync_enabled() -> bool:
+    return os.environ.get("KIMI_CRED_SYNC_NATIVE", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+def _load_native_state() -> dict:
+    try:
+        data = json.loads(_kimi_native_state_path().read_text())
+    except (OSError, ValueError):
+        return {"managed": {"providers": {}, "models": {}}}
+    if not isinstance(data, dict):
+        return {"managed": {"providers": {}, "models": {}}}
+    managed = data.get("managed")
+    if not isinstance(managed, dict):
+        managed = {}
+        data["managed"] = managed
+    for section in ("providers", "models"):
+        if not isinstance(managed.get(section), dict):
+            managed[section] = {}
+    return data
+
+def _save_native_state(state: dict) -> None:
+    ensure_dirs()
+    path = _kimi_native_state_path()
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, sort_keys=True, ensure_ascii=False))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+def _native_digest(entry) -> str:
+    blob = json.dumps(entry, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+def _native_backup(path: Path) -> Path | None:
+    """写前备份到同目录 config.toml.bak-credsync-<ts>（不覆盖旧备份）。"""
+    if not path.exists():
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    candidate = path.with_name(f"{path.name}.bak-credsync-{stamp}")
+    serial = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.bak-credsync-{stamp}-{serial}")
+        serial += 1
+    candidate.write_bytes(path.read_bytes())
+    os.chmod(candidate, 0o600)
+    return candidate
+
+def _native_atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+def _native_provider_fields(entry: dict) -> dict:
+    """overlay provider 条目 → 原生 config.toml provider 字段。
+
+    overlay 由 SDK 序列化口径生成（openai_legacy），原生 CLI 认 openai；
+    只保留原生 provider 表可能接受的键，绝不写桥内部字段。"""
+    fields = {}
+    for key, value in (entry or {}).items():
+        if key in ("type", "base_url", "api_key", "custom_headers", "env",
+                   "reasoning_key"):
+            fields[str(key)] = value
+    # SDK 口径的两种 openai 变体在原生 CLI 中统一为 openai
+    if fields.get("type") in ("openai_legacy", "openai_responses"):
+        fields["type"] = "openai"
+    return fields
+
+def _native_model_fields(entry: dict) -> dict:
+    """overlay model 条目 → 原生 config.toml model 字段（已是 LLMModel 口径）。"""
+    return {str(k): v for k, v in (entry or {}).items()}
+
+def _toml_header_path(line: str) -> tuple[str, ...] | None:
+    stripped = line.strip()
+    if not stripped.startswith("[") or stripped.startswith("[["):
+        return None
+    try:
+        data = tomllib.loads(stripped)
+    except tomllib.TOMLDecodeError:
+        return None
+    path: list[str] = []
+    while isinstance(data, dict) and len(data) == 1:
+        key = next(iter(data))
+        path.append(str(key))
+        data = data[key]
+    return tuple(path) if path else None
+
+def _remove_toml_tables(text: str, paths: set[tuple[str, ...]]) -> str:
+    """按 table 头精确删除本桥追加块（含 managed 标记行）。
+
+    只删传入路径；用户其他 table/注释/顶层字段原样保留。"""
+    if not paths:
+        return text
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        path = _toml_header_path(lines[i])
+        if path in paths:
+            # 回退紧邻的空行 + managed 标记（本桥追加块专属）
+            while out and out[-1].strip() == _NATIVE_MANAGED_MARK:
+                out.pop()
+            while out and out[-1].strip() == "":
+                out.pop()
+            i += 1
+            while i < len(lines):
+                nxt = _toml_header_path(lines[i])
+                if nxt is not None:
+                    break
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    result = "".join(out)
+    if result and not result.endswith("\n"):
+        result += "\n"
+    return result
+
+def _append_toml_block(text: str, section: str, key: str, fields: dict,
+                       *, dumps_toml) -> str:
+    """只追加具体 table 块（不含父表头，避免与本机已有 [providers]/[models] 重复）。"""
+    rendered = dumps_toml({section: {key: fields}}).splitlines()
+    while rendered and rendered[0].strip() in ("", f"[{section}]"):
+        rendered.pop(0)
+    block = "\n".join(rendered).rstrip() + "\n"
+    prefix = text
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    if prefix.strip():
+        prefix += "\n"
+    return prefix + _NATIVE_MANAGED_MARK + "\n" + block
+
+def _desired_native_tables(kept_cred_ids: set[str] | None
+                           ) -> tuple[dict, dict]:
+    """由 overlay by_cred 生成应同步到原生配置的 provider/model 表。"""
+    overlay = _load_kimi_overlay()
+    by_cred = overlay.get("by_cred")
+    providers = overlay.get("providers")
+    models = overlay.get("models")
+    by_cred = by_cred if isinstance(by_cred, dict) else {}
+    providers = providers if isinstance(providers, dict) else {}
+    models = models if isinstance(models, dict) else {}
+    want_providers: dict[str, dict] = {}
+    want_models: dict[str, dict] = {}
+    for cred_id, prior in by_cred.items():
+        if kept_cred_ids is not None and cred_id not in kept_cred_ids:
+            continue
+        if not isinstance(prior, dict):
+            continue
+        pkey = str(prior.get("provider_key") or "")
+        if pkey and isinstance(providers.get(pkey), dict):
+            want_providers[pkey] = _native_provider_fields(providers[pkey])
+        for mkey in (prior.get("model_keys") or []):
+            mkey = str(mkey)
+            if isinstance(models.get(mkey), dict):
+                want_models[mkey] = _native_model_fields(models[mkey])
+    return want_providers, want_models
+
+def _sync_kimi_native_config(kept_cred_ids: set[str] | None = None) -> dict:
+    """把本桥授权并启用的 kimi provider/model 增量合并进原生 config.toml。
+
+    - 本机已有同名 [providers.*]/[models.*]（含手配或非本桥来源）绝不覆盖；
+    - 本桥此前写入的键在授权撤销/凭证轮换时更新或删除，用户改写后放弃管理；
+    - TOML 不可读时不写入（备份后跳过），绝不覆盖损坏文件；
+    - 写前备份、tmp + os.replace 原子落盘、0600。"""
+    if not _native_sync_enabled():
+        return {"status": "disabled"}
+    from . import kimi_sdk_config
+    path = kimi_sdk_config.native_config_file()
+    with _NATIVE_STATE_LOCK:
+        state = _load_native_state()
+        managed = state["managed"]
+        managed_providers = managed["providers"]
+        managed_models = managed["models"]
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = ""
+        except OSError as exc:
+            _log.warning("cred sync: native config 不可读（%s），跳过同步: %s",
+                         path, exc)
+            return {"status": "unreadable"}
+        try:
+            parsed = tomllib.loads(text) if text.strip() else {}
+        except (tomllib.TOMLDecodeError, ValueError) as exc:
+            backup = _native_backup(path)
+            _log.warning("cred sync: native config 解析失败（%s，备份=%s），"
+                         "跳过同步: %s", path, backup, exc)
+            return {"status": "corrupt", "backup": str(backup or "")}
+        if not isinstance(parsed, dict):
+            parsed = {}
+        current_providers = parsed.get("providers")
+        current_models = parsed.get("models")
+        current_providers = (current_providers
+                             if isinstance(current_providers, dict) else {})
+        current_models = current_models if isinstance(current_models, dict) else {}
+        want_providers, want_models = _desired_native_tables(kept_cred_ids)
+        remove_paths: set[tuple[str, ...]] = set()
+        append_providers: dict[str, dict] = {}
+        append_models: dict[str, dict] = {}
+
+        def _plan(section: str, want: dict, current: dict,
+                  managed_map: dict, append_to: dict) -> None:
+            for key, old_digest in list(managed_map.items()):
+                current_entry = current.get(key)
+                if current_entry is None:
+                    managed_map.pop(key, None)
+                    continue
+                if _native_digest(current_entry) != old_digest:
+                    # 用户改过本桥写过的表：放弃管理，以后绝不再删/改。
+                    managed_map.pop(key, None)
+                    continue
+                if key not in want:
+                    remove_paths.add((section, key))
+                    managed_map.pop(key, None)
+                    continue
+                if _native_digest(want[key]) != old_digest:
+                    remove_paths.add((section, key))
+                    managed_map.pop(key, None)
+                    append_to[key] = want[key]
+            for key, fields in want.items():
+                if key in managed_map:
+                    continue
+                if key in current and (section, key) not in remove_paths:
+                    continue  # 本机已有同名表：不覆盖、不接管
+                append_to[key] = fields
+
+        _plan("providers", want_providers, current_providers,
+              managed_providers, append_providers)
+        _plan("models", want_models, current_models,
+              managed_models, append_models)
+        new_text = _remove_toml_tables(text, remove_paths)
+        for key, fields in append_providers.items():
+            new_text = _append_toml_block(new_text, "providers", key, fields,
+                                          dumps_toml=kimi_sdk_config.dumps_toml)
+            managed_providers[key] = _native_digest(fields)
+        for key, fields in append_models.items():
+            new_text = _append_toml_block(new_text, "models", key, fields,
+                                          dumps_toml=kimi_sdk_config.dumps_toml)
+            managed_models[key] = _native_digest(fields)
+        changed = new_text != text
+        if changed:
+            try:
+                tomllib.loads(new_text)
+            except (tomllib.TOMLDecodeError, ValueError) as exc:
+                _log.warning("cred sync: 合并后的 native config 不可解析，"
+                             "放弃写入: %s", exc)
+                return {"status": "invalid_merge"}
+            _native_backup(path)
+            _native_atomic_write(path, new_text)
+        _save_native_state(state)
+    if changed:
+        try:
+            kimi_sdk_config.ensure_sdk_share_dir()
+        except Exception as exc:
+            _log.warning("cred sync: native 合并后 SDK share 重生成失败: %s", exc)
+    return {"status": "updated" if changed else "unchanged"}
+
 
 # ---------- 落地：claude ----------
 
@@ -737,6 +1006,7 @@ def sync_once() -> dict:
     if mine == "kimi":
         try:
             _prune_kimi_overlay(kimi_ids)
+            _sync_kimi_native_config(kimi_ids)
             _refresh_kimi_share()
         except Exception as exc:
             _log.warning("cred sync: kimi overlay 收尾失败: %s", exc)

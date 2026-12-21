@@ -67,7 +67,7 @@ except Exception:
     sys.modules["fastapi.responses"] = responses
 
 from bridge import (api_sessions, backend, kimi_native_listing,  # noqa: E402
-                    kimi_native_proxy, session_meta)
+                    kimi_native_proxy, kimi_sdk_config, session_meta)
 from bridge import kimi_native_lock as L
 
 SID = "session_dead1234-5678-9abc-def0-123456789abc"
@@ -121,7 +121,8 @@ class NativeActiveLockTest(unittest.TestCase):
                      api_sessions._registry, L._locks_root,
                      kimi_native_listing._root,
                      kimi_native_proxy.get_session,
-                     kimi_native_proxy.send_prompt)
+                     kimi_native_proxy.send_prompt,
+                     kimi_sdk_config.kimi_declared_model_keys)
         session_meta.SESSIONS_META_DIR = tmp / "meta"
         session_meta.SESSIONS_META_DIR.mkdir()
         backend.BACKEND = "kimi"
@@ -140,13 +141,16 @@ class NativeActiveLockTest(unittest.TestCase):
         # 默认：原生服务不可达（早拦语义生效场景）
         kimi_native_proxy.get_session = lambda sid: None
         kimi_native_proxy.send_prompt = self._no_proxy
+        # 隔离宿主真实 native 配置；BODY 的 kimi-k2 视为已声明
+        kimi_sdk_config.kimi_declared_model_keys = lambda: ["kimi-k2"]
 
     def tearDown(self):
         (session_meta.SESSIONS_META_DIR, backend.BACKEND,
          api_sessions._registry, L._locks_root,
          kimi_native_listing._root,
          kimi_native_proxy.get_session,
-         kimi_native_proxy.send_prompt) = self._old
+         kimi_native_proxy.send_prompt,
+         kimi_sdk_config.kimi_declared_model_keys) = self._old
         import bridge.wire_canonical as wc
         wc.SESSIONS_ROOT = self._old_wc_root
         kimi_native_listing.invalidate()

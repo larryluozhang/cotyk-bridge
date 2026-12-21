@@ -37,6 +37,40 @@ def _registry():
 
 router = APIRouter(prefix="/api/v1")
 
+async def _native_model_availability_gate(model: str):
+    """native 发送/创建前模型可用性校验（2026-12-21 502 根治）。
+
+    原生 Kimi 服务读本机 config.toml；桥 overlay 已授权的模型须同步进原生
+    配置才可解析。此处只拦「显式真名且未声明」的请求：裸 auto:* 由
+    kimi_native_proxy 剥掉后走原生默认路由，不校验；declared 为 None
+    （配置不可读）时保持宽松放行，不阻塞发送。"""
+    from . import kimi_sdk_config
+    m = (model or "").strip()
+    if not m or m.startswith("auto:"):
+        return None
+    try:
+        declared = kimi_sdk_config.kimi_declared_model_keys()
+    except Exception:
+        return None
+    if declared is None:
+        return None
+    if m in declared:
+        return None
+    try:
+        canonical = kimi_sdk_config.canonical_model_key(m, declared)
+    except Exception:
+        canonical = m
+    if canonical in declared:
+        return None
+    import socket
+    host = (socket.gethostname() or "目标机").strip() or "目标机"
+    return JSONResponse(
+        status_code=400,
+        content=envelope(
+            {"status": "model_not_on_host", "model": m, "host": host},
+            code=40012,
+            msg=f"目标机 {host} 未配置模型 {m}，请在模型选择器切换或同步配置"))
+
 async def _model_gate(model: str):
     """池校验（pool-ledger v1.6.0 三态）：显式 model 被策略拒绝 → 400
     透传 app（msg 含 MODEL_DENIED / MODEL_NOT_ALLOWED）；空 model 不干预
@@ -630,6 +664,9 @@ async def _try_create_native_kimi_session(
             return JSONResponse(
                 status_code=400,
                 content=envelope({"status": "error"}, code=40001, msg=msg)), False
+    missing = await _native_model_availability_gate(req_model)
+    if missing is not None:
+        return missing, False
     plan_mode = body.get("plan_mode")
     if plan_mode is None and "plan_mode" in (body.get("metadata") or {}):
         plan_mode = bool(body["metadata"]["plan_mode"])
@@ -1053,6 +1090,9 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
     deny = await _model_gate(body.get("model") or "")
     if deny is not None:
         return deny
+    missing = await _native_model_availability_gate(body.get("model") or "")
+    if missing is not None:
+        return missing
     try:
         # 模式优先级：prompt 显式带 > 桥 meta（用户曾在 app 显式设置）> 省略
         # （原生保持 CLI 侧所设）。此前缺省强灌 "manual"——CLI 设的放权被

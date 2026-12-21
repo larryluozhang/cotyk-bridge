@@ -68,7 +68,8 @@ except Exception:
     sys.modules["fastapi.responses"] = responses
 
 from bridge import api_sessions, backend, jsonl_store, kimi_native_listing  # noqa: E402
-from bridge import kimi_native_lock, kimi_native_proxy, session_meta  # noqa: E402
+from bridge import kimi_native_lock, kimi_native_proxy, kimi_sdk_config  # noqa: E402
+from bridge import session_meta  # noqa: E402
 
 
 class FakeSession:
@@ -126,7 +127,9 @@ class RuntimeStateBase(unittest.TestCase):
         self.proxy_calls: list[dict] = []
         self._old_send = kimi_native_proxy.send_prompt
         self._old_get_session = kimi_native_proxy.get_session
+        self._old_declared = kimi_sdk_config.kimi_declared_model_keys
         kimi_native_proxy.get_session = lambda sid: None
+        kimi_sdk_config.kimi_declared_model_keys = lambda: ["kimi-k2"]
 
     def tearDown(self):
         session_meta.SESSIONS_META_DIR = self._old_meta_dir
@@ -137,6 +140,7 @@ class RuntimeStateBase(unittest.TestCase):
         kimi_native_listing.invalidate()
         kimi_native_proxy.send_prompt = self._old_send
         kimi_native_proxy.get_session = self._old_get_session
+        kimi_sdk_config.kimi_declared_model_keys = self._old_declared
         self._tmp.cleanup()
 
     def _stub_proxy_ok(self):
