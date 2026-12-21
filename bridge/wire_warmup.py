@@ -39,7 +39,7 @@ SESSIONS_ROOT = Path.home() / ".kimi-code" / "sessions"
 
 _DEFAULT_N = 50
 # 落盘格式版本：out/pending 结构变更时 bump，旧文件自动作废重扫
-_PERSIST_VERSION = 1
+_PERSIST_VERSION = 2  # v2: user 记录剥离 <hook_result> 并过滤纯系统注入块
 # 单条落盘序列化上限（与内存护栏 wire_canonical._RECORDS_MAX 同源）
 _PERSIST_MAX_RECORDS = 200_000
 

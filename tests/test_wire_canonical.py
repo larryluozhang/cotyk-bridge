@@ -158,6 +158,32 @@ def test_user_from_append_message_filters_reminder(tmp_path):
     assert [r["id"] for r in records] == ["m1", "m3"]  # m2 整条过滤
 
 
+def test_hook_result_prefix_stripped_and_system_blocks_filtered(tmp_path):
+    """Kimi Code 把 <hook_result> 拼在 prompt 前、<notification> 当 user 落盘：
+    剥离前缀保留真实提问，纯注入块整条不进显示流（否则客户端回显无法确认）。"""
+    hook = '<hook_result hook_event="UserPromptSubmit">\n<<<HANDOFF\n# 交接\nHANDOFF>>>\n</hook_result>\n'
+    p = _wire(tmp_path, [
+        {"type": "context.append_message", "time": 1, "message": {
+            "role": "user", "id": "m1",
+            "content": [{"type": "text", "text": hook + "真实提问"}]}},
+        {"type": "context.append_message", "time": 2, "message": {
+            "role": "user", "id": "m2",
+            "content": [{"type": "text", "text": '<hook_result hook_event="SessionStart">\n仅注入\n</hook_result>'}]}},
+        {"type": "context.append_message", "time": 3, "message": {
+            "role": "user", "id": "m3",
+            "content": [{"type": "text", "text": '<notification id="task:bash-1:completed">完成</notification>'}]}},
+        {"type": "context.append_message", "time": 4, "message": {
+            "role": "user", "id": "m4",
+            "content": [{"type": "text", "text": 'Skill tool loaded instructions for this request. Follow them.\n<skill-loaded name="handoff">正文</skill-loaded>'}]}},
+        _msg_appended("user", [{"type": "text", "text": hook + "真实提问"}],
+                      meta={"promptId": "m1", "source": "input"}),
+    ])
+    records = wc.parse_native_wire(p)
+    assert [(r["id"], r["role"], r["content"][0]["text"]) for r in records] == [
+        ("m1", "user", "真实提问"),
+    ]
+
+
 def test_append_message_dedup_with_appended(tmp_path):
     """append_message 与 appended 双份落盘：同 id 只留一条（语义 17）。"""
     user = {"role": "user", "id": "msg_1",

@@ -161,10 +161,14 @@ def _to_turn_item(entry: dict) -> dict:
             "tool_done": done,
             "status": "ended" if done else "running",
         }
+    text = "\n".join(text_parts)
+    if role == "user":
+        from .wire_canonical import clean_user_display_text
+        text = clean_user_display_text(text)
     return {
         "item_id": entry.get("id", ""),
         "type": "user_message" if role == "user" else "assistant_message",
-        "text": "\n".join(text_parts),
+        "text": text,
         "created_at": entry.get("created_at", ""),
         "origin": {"kind": role},
         "attachments": attachments,
@@ -178,6 +182,8 @@ def aggregate_turns(items: list[dict]) -> list[dict]:
     turns: list[dict] = []
     for entry in reversed(items):  # 最新在前 → 时间序
         item = _to_turn_item(entry)
+        if not item["text"] and not item.get("attachments") and item["type"] == "user_message":
+            continue
         if entry.get("role") == "user" or not turns:
             turns.append({"ordinal": len(turns) + 1, "items": []})
         turns[-1]["items"].append(item)

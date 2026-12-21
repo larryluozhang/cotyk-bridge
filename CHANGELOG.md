@@ -1,3 +1,18 @@
+## [1.7.16] - 2026-12-21
+
+- **FIX-HOOK-RESULT-USER-ECHO：修复桌面端用户消息总排在最尾部**：
+  Kimi Code 原生 `wire.jsonl` 会把 `UserPromptSubmit` / `SessionStart` hook 的
+  `<hook_result>…</hook_result>` 拼在用户 prompt 前，并把后台任务 `<notification>`、
+  `<skill-loaded>` 技能注入当 `role=user` 落盘。桥原样透传导致客户端历史文本与本地
+  回显（echo）永远匹配不上，未确认回显被排序逻辑堆到列表末尾并误标「未送达」。
+  - `wire_canonical.py` 新增 `clean_user_display_text`：剥离开头的 `<hook_result>` 块，
+    过滤纯 hook / notification / skill-loaded 注入项；`context.append_message` 与
+    `agent.message.appended` 双通道统一清洗。
+  - `api_interactions.py`：`aggregate_turns` 对 canonical / SDK / Codex / Claude 历史
+    同样剥离 `<hook_result>` 并跳过清洗后为空的纯注入 user 项，防止空 user 项撑出空 turn。
+  - `wire_warmup.py`：磁盘解析缓存 `_PERSIST_VERSION` 1 → 2，旧格式缓存自动失效重扫。
+  - 回归测试：`test_wire_canonical.py`、`test_api27_interactions.py` 各 +1 用例。
+
 ## [1.7.15] - 2026-12-19
 
 - **FEAT-UNIFIED-SUBAGENTS：全 CLI 子代理统一接入（桌面端零改动消费）**：

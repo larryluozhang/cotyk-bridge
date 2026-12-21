@@ -44,8 +44,34 @@ TOOL_SUMMARY_MAX = 400  # 工具结果回填截断（WireHistory.TOOL_SUMMARY_MA
 _REMINDER_MARK = "<system-reminder>"
 
 
-def _is_reminder_injection(text: str) -> bool:
-    return text.lstrip().startswith(_REMINDER_MARK)
+_HOOK_RESULT_OPEN = "<hook_result"
+_HOOK_RESULT_CLOSE = "</hook_result>"
+_SYSTEM_BLOCK_PREFIXES = (
+    "<notification",
+    "<skill-loaded",
+    "<cron-fire",
+)
+
+
+def clean_user_display_text(text: str) -> str:
+    """剥离 Kimi Code 注入到 user 消息开头的 <hook_result>…</hook_result>。
+
+    返回空串表示整条均为系统注入（hook 块 / notification / skill-loaded），
+    不应作为用户消息展示或参与回显确认；用户在正文中引用这些标签不受影响。
+    """
+    s = text.strip()
+    while s.startswith(_HOOK_RESULT_OPEN):
+        end = s.find(_HOOK_RESULT_CLOSE, len(_HOOK_RESULT_OPEN))
+        if end < 0:
+            break
+        s = s[end + len(_HOOK_RESULT_CLOSE):].lstrip()
+    if not s or s.startswith(_REMINDER_MARK):
+        return ""
+    if s.startswith(_SYSTEM_BLOCK_PREFIXES):
+        return ""
+    if "<skill-loaded" in s and s.startswith("Skill tool loaded instructions"):
+        return ""
+    return s
 
 # looks_native 采样上限：扫前 N 个非空行即判定方言
 _SNIFF_LINES = 400
@@ -134,11 +160,9 @@ class _Assembler:
             m = m["message"]
         if m.get("role") != "user":
             return  # assistant 不经此类型落盘（走 agent.message.appended）
-        text = _texts_of(m.get("content"))
+        text = clean_user_display_text(_texts_of(m.get("content")))
         if not text:
             return
-        if _is_reminder_injection(text):
-            return  # system-reminder 注入不进显示流（owner 验收红线）
         origin = m.get("origin") or {}
         self.out.append(_record(
             str(m.get("id") or f"w{lineno}"), "user", [_text_block(text)],
@@ -153,7 +177,7 @@ class _Assembler:
         role = m.get("role", "")
         time_ms = d.get("time")
         if role == "user":
-            text = _texts_of(m.get("content"))
+            text = clean_user_display_text(_texts_of(m.get("content")))
             if not text:
                 return
             self.out.append(_record(

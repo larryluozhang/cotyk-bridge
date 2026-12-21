@@ -66,6 +66,17 @@ class AggregateTurnsTests(unittest.TestCase):
         self.assertEqual([i["item_id"] for i in turns[1]["items"]], ["c", "d"])
         self.assertEqual(turns[1]["items"][0]["type"], "user_message")
 
+    def test_hook_result_stripped_and_pure_injection_skipped(self):
+        hook = '<hook_result hook_event="UserPromptSubmit">\nHANDOFF 内容\n</hook_result>\n'
+        items = [
+            msg("c", "assistant", "ok", "t3"),
+            msg("b", "user", hook + "用户指令", "t2"),
+            msg("a", "user", '<notification id="task:x:completed">done</notification>', "t1"),
+        ]
+        turns = api_interactions.aggregate_turns(items)
+        self.assertEqual(len(turns), 1)
+        self.assertEqual([i["text"] for i in turns[0]["items"]], ["用户指令", "ok"])
+
     def test_leading_assistant_opens_first_turn(self):
         turns = api_interactions.aggregate_turns(
             [msg("b", "user", "hi", "t2"), msg("a", "assistant", "preamble", "t1")])
