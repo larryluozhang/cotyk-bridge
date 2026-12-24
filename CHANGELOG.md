@@ -1,3 +1,20 @@
+## [1.7.21] - 2026-12-25
+
+**FIX-NATIVE-SUBAGENT-BROADCAST：子代理 watcher 同源 never-awaited 丢事件。**
+
+1.7.20 修了 `native_turn_events` 的广播缺陷，但同类问题仍在
+`bridge/native_subagents.py`：`_run` 用 `asyncio.to_thread(scan_once)` 扫盘，
+工作线程无运行中事件循环，`_dispatch` 里 `get_running_loop()` 抛
+`RuntimeError` 被吞 → 广播协程 never awaited，**原生子代理事件实际全部丢弃**
+（12-25 重启后日志仍有 3 条 `coroutine
+'NativeSubagentWatcher._default_broadcast' was never awaited`）。
+
+修法同 1.7.20：`scan_once` 只读盘返回 batches（默认不广播，`dispatch=True`
+保留旧式同步调用）；`_run` 回到事件循环 `await self.dispatch(batches)`。
+
+新增回归测试 `test_run_loop_awaits_async_broadcast`（已验证：改回旧行为该测试
+必红）。`tests/test_native_subagents.py` + `test_native_turn_events.py` 13 项全过。
+
 ## [1.7.20] - 2026-12-24
 
 **FIX-NATIVE-TURN-EVENTS-BROADCAST：1.7.19 的广播在线程里被静默丢弃。**

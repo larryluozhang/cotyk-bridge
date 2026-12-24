@@ -262,13 +262,30 @@ class NativeSubagentWatcher:
     async def _run(self) -> None:
         while True:
             try:
-                # 磁盘扫描放到线程池，避免大量会话目录 iterdir 阻塞事件循环
-                await asyncio.to_thread(self.scan_once)
+                # 磁盘扫描放到线程池，避免大量会话目录 iterdir 阻塞事件循环；
+                # 广播必须回到事件循环上 await——to_thread 工作线程没有运行中
+                # loop，原先在 scan_once 里 create_task 会抛 RuntimeError 被吞，
+                # 协程 never awaited、事件实际丢失（2026-12-25 重启日志实证
+                # `coroutine 'NativeSubagentWatcher._default_broadcast' was
+                # never awaited`，与 native_turn_events v1.7.20 同源缺陷）。
+                batches = await asyncio.to_thread(self.scan_once)
+                if batches:
+                    await self.dispatch(batches)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("native subagent watcher 扫描异常")
             await self._sleep(self._interval_fn())
+
+    async def dispatch(self, batches: list[tuple[str, list[dict]]]) -> None:
+        """在事件循环上广播扫描结果（同步 broadcast 也可直调，供测试）。"""
+        for sid, ops in batches:
+            try:
+                res = self._broadcast(sid, ops)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                log.exception("native subagent 广播失败 %s", sid)
 
     # ---------- 增量扫描 ----------
     def _read_new_lines(self, tail: _AgentTail, wire: Path) -> list[dict]:
@@ -306,8 +323,12 @@ class NativeSubagentWatcher:
                 out.append(obj)
         return out
 
-    def scan_once(self) -> list[tuple[str, list[dict]]]:
-        """扫一轮所有原生会话的子代理 wire，返回 [(sid, ops), ...] 并派发广播。"""
+    def scan_once(self, *, dispatch: bool = False) -> list[tuple[str, list[dict]]]:
+        """扫一轮所有原生会话的子代理 wire，返回 [(sid, ops), ...]。
+
+        默认只读盘不广播（生产由 _run 在事件循环上 await dispatch 发出）；
+        dispatch=True 时同步尝试派发（仅旧式同步调用/测试用）。
+        """
         batches: list[tuple[str, list[dict]]] = []
         for sid, sdir in self._roots_fn():
             if not sid or not isinstance(sdir, Path):
@@ -388,7 +409,8 @@ class NativeSubagentWatcher:
             self._baseline_done.add(sid)
             if sid_ops:
                 batches.append((sid, sid_ops))
-                self._dispatch(sid, sid_ops)
+                if dispatch:
+                    self._dispatch(sid, sid_ops)
         return batches
 
     @staticmethod

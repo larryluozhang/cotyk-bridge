@@ -167,3 +167,45 @@ def test_symlink_escape_rejected(tmp_path):
     w = NativeSubagentWatcher(roots_fn=lambda: [("session_native_sub", sdir)],
                               broadcast_fn=lambda sid, ops: None)
     assert w.scan_once() == []
+
+def test_run_loop_awaits_async_broadcast(tmp_path):
+    """回归：_run 用 to_thread 扫盘后必须在事件循环上 await 广播。
+
+    此前 scan_once 在线程里 _dispatch：无运行中 loop → RuntimeError 被吞，
+    协程 never awaited，subagent 事件实际丢失（2026-12-25 重启日志实证，
+    与 native_turn_events v1.7.20 同源缺陷）。
+    """
+    import asyncio
+
+    sdir = _make_session(tmp_path)
+    adir = sdir / "agents" / "agent-7"
+    adir.mkdir()
+    wire = adir / "wire.jsonl"
+    wire.write_text("", encoding="utf-8")
+
+    sent: list[tuple[str, list[dict]]] = []
+
+    async def async_broadcast(sid, ops):
+        sent.append((sid, ops))
+
+    w = NativeSubagentWatcher(
+        roots_fn=lambda: [("session_native_sub", sdir)],
+        broadcast_fn=async_broadcast,
+        sleep_fn=lambda d: asyncio.sleep(0),
+    )
+
+    async def scenario():
+        w.scan_once()  # 基线
+        wire.write_text("\n".join(_v15_lines()) + "\n", encoding="utf-8")
+        task = asyncio.create_task(w._run())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.new_event_loop().run_until_complete(scenario())
+    assert sent, "异步广播必须被 await 发出"
+    kinds = [o["op"] for o in sent[0][1]]
+    assert any(k.startswith("subagent.") for k in kinds)
