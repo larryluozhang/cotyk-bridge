@@ -1,3 +1,30 @@
+## [1.7.19] - 2026-12-24
+
+**FIX-NATIVE-TURN-EVENTS：native 会话失败时客户端无限转圈（~11 分半才报错）。**
+
+背景（owner 12-24 实证 `session_8c960a94`）：选 `unwalled/deepseek-aideepseek-v4.1-flash-1214`
+发送后客户端一直转圈、无任何错误提示。wire 实测：原生 CLI 对 429/5xx 内部
+反复重试（两次尝试间隔恰好 600s，整轮 689s/700s），期间 prompt 一直报
+`running`；成功 turn 仅 4s。
+
+根因：native 会话走 `kimi_native_proxy`，桥只做 HTTP 透传，**没有任何 WS
+广播**；客户端只能靠 15-30s 一次 `/prompts` 轮询，而原生侧 prompt 在重试
+期间始终 `running`。SDK 路径不同：`kimi_sdk_backend._turn` 失败会直接
+`broadcast_ops(llm.failed + turn.upsert failed)`。
+
+修法：新增 `bridge/native_turn_events.py`，按字节偏移增量 tail 各 native
+会话的 `agents/main/wire.jsonl`（排除 SDK/bridge_owned 会话，避免重复）：
+- `step.end` finishReason=error → 立即广播 `llm.failed`（提前结束转圈，
+  不等重试耗尽）
+- `turn.ended` reason=failed → `llm.failed` + `turn.upsert{state:failed,error}`
+- `turn.ended` completed/cancelled → `turn.upsert{state:completed|cancelled}`
+
+帧形与 SDK 路径一致，客户端 `WsClient.kt`（`llm.failed` / `turn.upsert`）
+零改动可直接消费。启动基线：历史 wire 内容不补发；半行缓冲 + 事件去重。
+
+测试：`tests/test_native_turn_events.py` 6 项全过；桥全量 644 passed
+（11 failed 为既有基线红，stash 对照一致，与本改动无关）。
+
 ## [1.7.18] - 2026-12-24
 
 **FIX-POOL-CACHE-REVISION：后台新授模型后桥一直报 MODEL_NOT_ALLOWED。**

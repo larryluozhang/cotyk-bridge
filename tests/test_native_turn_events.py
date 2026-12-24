@@ -1,0 +1,117 @@
+"""native 主 wire turn 终态广播测试（native-turn-events-01）。
+
+覆盖：
+1. step.end finishReason=error → 提前广播 llm.failed（不等 600s 重试耗尽）
+2. turn.ended reason=failed → llm.failed + turn.upsert{state:failed,error}
+3. turn.ended completed/cancelled → turn.upsert 单一状态
+4. 启动基线：历史 wire 内容不补发；只跟新增行
+5. SDK(bridge_owned) 会话跳过，不重复广播
+6. 半行缓冲 / 增量偏移不重复消费
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from bridge.native_turn_events import NativeTurnEventWatcher
+
+def _write(wire: Path, lines: list[dict]) -> None:
+    wire.parent.mkdir(parents=True, exist_ok=True)
+    with wire.open("a", encoding="utf-8") as f:
+        for x in lines:
+            f.write(json.dumps(x, ensure_ascii=False) + "\n")
+
+def _step_end_error(turn: str = "0", step: int = 1, uuid: str = "u1") -> dict:
+    return {"type": "context.append_loop_event", "agentId": "main",
+            "event": {"type": "step.end", "uuid": uuid, "turnId": turn,
+                      "step": step, "finishReason": "error"},
+            "time": 1798091343485}
+
+def _turn_ended(reason: str, turn: int = 0, **kw) -> dict:
+    return {"type": "turn.ended", "agentId": "main", "turnId": turn,
+            "reason": reason, "time": 1798092030333, **kw}
+
+def _mk(tmp_path: Path, sid: str = "session_native_x"):
+    wire = tmp_path / "wd_proj" / sid / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    wire.write_text("", encoding="utf-8")
+    sent: list[tuple[str, list[dict]]] = []
+    w = NativeTurnEventWatcher(
+        wires_fn=lambda: [(sid, wire)],
+        broadcast_fn=lambda s, ops: sent.append((s, ops)),
+        sdk_owned_fn=lambda s: False,
+    )
+    return wire, sent, w
+
+def test_step_end_error_emits_llm_failed_early(tmp_path):
+    wire, sent, w = _mk(tmp_path)
+    w.scan_once()  # 基线：空文件
+    _write(wire, [_step_end_error()])
+    batches = w.scan_once()
+    assert len(batches) == 1
+    sid, ops = batches[0]
+    assert sid == "session_native_x"
+    assert [o["op"] for o in ops] == ["llm.failed"]
+    assert ops[0]["agent_id"] == "main"
+    assert ops[0]["error"]
+    assert sent == batches
+
+def test_turn_ended_failed_emits_failed_ops(tmp_path):
+    wire, sent, w = _mk(tmp_path)
+    w.scan_once()
+    _write(wire, [_turn_ended("failed", 1, error={
+        "code": "provider.rate_limit",
+        "message": "All models rate-limited after 1 attempt.",
+        "name": "APIStatusError"})])
+    batches = w.scan_once()
+    assert batches
+    ops = batches[0][1]
+    kinds = [o["op"] for o in ops]
+    assert "llm.failed" in kinds and "turn.upsert" in kinds
+    up = [o for o in ops if o["op"] == "turn.upsert"][0]
+    assert up["turn"]["state"] == "failed"
+    assert "rate-limited" in up["turn"]["error"]
+
+def test_turn_ended_completed_and_cancelled(tmp_path):
+    wire, sent, w = _mk(tmp_path)
+    w.scan_once()
+    _write(wire, [_turn_ended("completed", 2)])
+    ops = w.scan_once()[0][1]
+    assert ops == [{"op": "turn.upsert", "turn": {"state": "completed"}}]
+    _write(wire, [_turn_ended("cancelled", 3)])
+    ops = w.scan_once()[0][1]
+    assert ops == [{"op": "turn.upsert", "turn": {"state": "cancelled"}}]
+
+def test_baseline_does_not_replay_history(tmp_path):
+    wire, sent, w = _mk(tmp_path)
+    # 启动前已有历史失败 turn
+    _write(wire, [_step_end_error(turn="9"), _turn_ended("failed", 9)])
+    w.scan_once()  # 基线：只记偏移
+    assert sent == []
+    # 新增一条才广播
+    _write(wire, [_turn_ended("completed", 10)])
+    assert w.scan_once()
+    assert sent[-1][1][0]["op"] == "turn.upsert"
+
+def test_sdk_owned_skipped(tmp_path):
+    wire, sent, w2 = _mk(tmp_path, "session_sdk_owned")
+    w2._sdk_owned = lambda s: True
+    w2.scan_once()
+    _write(wire, [_turn_ended("failed", 0)])
+    assert w2.scan_once() == []
+    assert sent == []
+
+def test_dedup_same_step_end_and_partial_line(tmp_path):
+    wire, sent, w = _mk(tmp_path)
+    w.scan_once()
+    line = json.dumps(_step_end_error())[:40]  # 半行
+    with wire.open("a", encoding="utf-8") as f:
+        f.write(line)
+    assert w.scan_once() == []  # 半行不解析
+    with wire.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(_step_end_error())[40:] + "\n")
+    first = w.scan_once()
+    assert len(first[0][1]) == 1
+    # 重复同一 step.end（异常重复写）→ 不重复广播
+    _write(wire, [_step_end_error()])
+    assert w.scan_once() == []

@@ -82,6 +82,11 @@ async def _startup():
     # 仅 backend.is_kimi() 时启动，其余后端零行为变化。
     from . import kimi_native_watcher
     kimi_native_watcher.start()
+    # native-turn-events-01（2026-12-24）：native 会话主 wire 的 turn 终态广播——
+    # 原生 CLI 失败/重试期间 prompt 一直 running，客户端只能干转圈；本 watcher
+    # 把 step.end error / turn.ended failed 翻成 llm.failed / turn.upsert 下发。
+    from . import native_turn_events
+    native_turn_events.start()
     # 模型池缓存+runner 能力上报（pool-ledger）：配置了账本（COTYK_LEDGER_URL）
     # 才启动后台线程（60s 刷新 + 启动/每日能力上报）；未配置零行为变化
     from . import model_pool_cache
@@ -96,6 +101,8 @@ async def _startup():
 async def _shutdown():
     from . import kimi_native_watcher
     await kimi_native_watcher.stop()
+    from . import native_turn_events
+    await native_turn_events.stop()
     advertiser.stop()
 
 
