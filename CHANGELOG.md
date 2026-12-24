@@ -1,3 +1,13 @@
+## [1.7.20] - 2026-12-24
+
+**FIX-NATIVE-TURN-EVENTS-BROADCAST：1.7.19 的广播在线程里被静默丢弃。**
+
+1.7.19 重启后桥日志出现 `RuntimeWarning: coroutine 'NativeTurnEventWatcher._default_broadcast' was never awaited`：`_run` 用 `asyncio.to_thread(scan_once)` 扫盘，工作线程没有运行中的事件循环，`_dispatch` 里 `get_running_loop()` 抛 `RuntimeError` 被 `except RuntimeError: pass` 吞掉，广播协程从未 await——功能实际未生效。
+
+修法：`scan_once` 只读盘返回 batches（默认不广播）；`_run` 里回到事件循环 `await self.dispatch(batches)`。新增回归测试 `test_run_loop_awaits_async_broadcast` 断言异步广播确实被 await。
+
+测试：`tests/test_native_turn_events.py` 7 项全过。
+
 ## [1.7.19] - 2026-12-24
 
 **FIX-NATIVE-TURN-EVENTS：native 会话失败时客户端无限转圈（~11 分半才报错）。**

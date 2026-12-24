@@ -47,7 +47,7 @@ def test_step_end_error_emits_llm_failed_early(tmp_path):
     wire, sent, w = _mk(tmp_path)
     w.scan_once()  # 基线：空文件
     _write(wire, [_step_end_error()])
-    batches = w.scan_once()
+    batches = w.scan_once(dispatch=True)
     assert len(batches) == 1
     sid, ops = batches[0]
     assert sid == "session_native_x"
@@ -76,10 +76,10 @@ def test_turn_ended_completed_and_cancelled(tmp_path):
     wire, sent, w = _mk(tmp_path)
     w.scan_once()
     _write(wire, [_turn_ended("completed", 2)])
-    ops = w.scan_once()[0][1]
+    ops = w.scan_once(dispatch=True)[0][1]
     assert ops == [{"op": "turn.upsert", "turn": {"state": "completed"}}]
     _write(wire, [_turn_ended("cancelled", 3)])
-    ops = w.scan_once()[0][1]
+    ops = w.scan_once(dispatch=True)[0][1]
     assert ops == [{"op": "turn.upsert", "turn": {"state": "cancelled"}}]
 
 def test_baseline_does_not_replay_history(tmp_path):
@@ -90,7 +90,7 @@ def test_baseline_does_not_replay_history(tmp_path):
     assert sent == []
     # 新增一条才广播
     _write(wire, [_turn_ended("completed", 10)])
-    assert w.scan_once()
+    assert w.scan_once(dispatch=True)
     assert sent[-1][1][0]["op"] == "turn.upsert"
 
 def test_sdk_owned_skipped(tmp_path):
@@ -110,8 +110,45 @@ def test_dedup_same_step_end_and_partial_line(tmp_path):
     assert w.scan_once() == []  # 半行不解析
     with wire.open("a", encoding="utf-8") as f:
         f.write(json.dumps(_step_end_error())[40:] + "\n")
-    first = w.scan_once()
+    first = w.scan_once(dispatch=True)
     assert len(first[0][1]) == 1
     # 重复同一 step.end（异常重复写）→ 不重复广播
     _write(wire, [_step_end_error()])
     assert w.scan_once() == []
+
+def test_run_loop_awaits_async_broadcast(tmp_path):
+    """回归：_run 用 to_thread 扫盘后必须在事件循环上 await 广播。
+
+    此前 scan_once 在线程里 _dispatch：无运行中 loop → RuntimeError 被吞，
+    协程 never awaited，广播实际未发出（2026-12-24 重启日志实证）。
+    """
+    import asyncio
+
+    wire, _, _ = _mk(tmp_path)
+    sent: list[tuple[str, list[dict]]] = []
+
+    async def async_broadcast(sid, ops):
+        sent.append((sid, ops))
+
+    w = NativeTurnEventWatcher(
+        wires_fn=lambda: [("session_native_x", wire)],
+        broadcast_fn=async_broadcast,
+        sdk_owned_fn=lambda s: False,
+        sleep_fn=lambda d: asyncio.sleep(0),
+    )
+
+    async def scenario():
+        w.scan_once()  # 基线（同步，建偏移）
+        _write(wire, [_turn_ended("failed", 0, error={"message": "boom"})])
+        task = asyncio.create_task(w._run())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.new_event_loop().run_until_complete(scenario())
+    assert sent, "异步广播必须被 await 发出"
+    ops = sent[0][1]
+    assert any(o["op"] == "turn.upsert" for o in ops)

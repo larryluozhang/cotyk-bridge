@@ -171,12 +171,28 @@ class NativeTurnEventWatcher:
     async def _run(self) -> None:
         while True:
             try:
-                await asyncio.to_thread(self.scan_once)
+                # 磁盘扫描放到线程池；广播必须回到事件循环上 await——
+                # to_thread 工作线程没有运行中 loop，原先在 scan_once 里
+                # create_task 会抛 RuntimeError 被吞掉，协程 never awaited
+                # （2026-12-24 重启后日志实证，广播实际未发出）。
+                batches = await asyncio.to_thread(self.scan_once)
+                if batches:
+                    await self.dispatch(batches)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("native turn event watcher 扫描异常")
             await self._sleep(self._interval_fn())
+
+    async def dispatch(self, batches: list[tuple[str, list[dict]]]) -> None:
+        """在事件循环上广播扫描结果（sync broadcast 也兼容，供测试直调）。"""
+        for sid, ops in batches:
+            try:
+                res = self._broadcast(sid, ops)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                log.exception("native turn event 广播失败 %s", sid)
 
     # ---------- 增量扫描 ----------
     def _read_new_lines(self, tail: _MainTail, wire: Path) -> list[dict]:
@@ -215,8 +231,12 @@ class NativeTurnEventWatcher:
                 out.append(obj)
         return out
 
-    def scan_once(self) -> list[tuple[str, list[dict]]]:
-        """扫一轮全部 native 会话主 wire，返回 [(sid, ops), ...] 并派发广播。"""
+    def scan_once(self, *, dispatch: bool = False) -> list[tuple[str, list[dict]]]:
+        """扫一轮全部 native 会话主 wire，返回 [(sid, ops), ...]。
+
+        默认只读盘不广播（生产由 _run 在事件循环上 await dispatch 发出）；
+        dispatch=True 时同步尝试派发（仅旧式同步调用/测试用）。
+        """
         batches: list[tuple[str, list[dict]]] = []
         first_scan = not self._baseline_done
         for sid, wire in self._wires_fn():
@@ -247,7 +267,8 @@ class NativeTurnEventWatcher:
                 ops.extend(self._ops_for_line(tail, line))
             if ops:
                 batches.append((sid, ops))
-                self._dispatch(sid, ops)
+                if dispatch:
+                    self._dispatch(sid, ops)
         self._baseline_done = True
         return batches
 
