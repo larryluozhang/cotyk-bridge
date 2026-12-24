@@ -1,3 +1,28 @@
+## [1.7.18] - 2026-12-24
+
+**FIX-POOL-CACHE-REVISION：后台新授模型后桥一直报 MODEL_NOT_ALLOWED。**
+
+背景（owner 12-24 实证）：在账本后台给 `kimi:deepseek-aideepseek-v4.1-flash-1214`
+授了 allow，客户端会话 `session_8c960a94` 发送仍返回
+`model 不在本 realm 允许集（MODEL_NOT_ALLOWED）`。账本侧授权正常，桥的
+`_fetch_pool('kimi')` 直连账本也能拿到该模型——问题在桥内存缓存。
+
+根因在 `bridge/model_pool_cache.py:_version_changed()`：TTL 窗口内做
+「cheap 对账」时只比 `policy_version`，而 `policy_version` 只在 realm
+策略模式（OPEN/ALLOWLIST）切换时才 +1，**增删授权行不改它**。于是 TTL
+内的每次校验都认为「没变化」返回旧快照，新授权要等进程重启才生效。
+（且因为 `refresh_if_due` 的 TTL 内分支比 version 不符就提前 `return snap`，
+后半段的 `revision` 比对路径根本走不到。）
+
+修法：`_version_changed()` 改为 `policy_version` 或 `revision` 任一变化即
+刷新。`revision` 覆盖 catalog/grants/policy 三表时间戳水位，是授权变更的
+正确信号。
+
+新增回归测试 `test_grant_change_same_policy_version_refreshes`：同一
+`policy_version` 下仅 `revision` 前进（新授权），校验必须立刻放行。
+
+测试：`tests/test_model_pool_cache.py` 42 项全过。
+
 ## [1.7.17] - 2026-12-21
 
 - **FIX-NATIVE-MODEL-PREFLIGHT：发送前模型可用性校验，明确 400 替代 502**

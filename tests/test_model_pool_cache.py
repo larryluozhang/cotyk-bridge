@@ -394,6 +394,28 @@ def test_same_version_within_ttl_keeps_cache(monkeypatch):
     assert len(f.calls) == 2  # 第二次仅 cheap 对账
 
 
+def test_grant_change_same_policy_version_refreshes(monkeypatch):
+    """2026-12-24 实证：新增/撤销授权只改 revision，不改 policy_version。
+
+    TTL 窗口内后台新授模型后，桥必须立刻拿到新 allow 集，否则一直报
+    MODEL_NOT_ALLOWED 直到进程重启（owner 遇 deepseek-aideepseek-v4.1-
+    flash-1214 被拒即此因）。"""
+    f = _Fetcher([
+        _pool_payload(revision=100, policy_mode="ALLOWLIST",
+                      policy_version="3", grants=[_grant("m-a")]),
+        # 同一 policy_version=3，仅 revision 前进（新授 m-new）
+        _pool_payload(revision=200, policy_mode="ALLOWLIST",
+                      policy_version="3", grants=[_grant("m-a"),
+                                                   _grant("m-new")]),
+    ])
+    monkeypatch.setattr(model_pool_cache, "_http_json", f)
+    allowed, msg = check_model_allowed("m-new")
+    assert not allowed and "MODEL_NOT_ALLOWED" in msg
+    # 不人为过期：revision 变化即刷新，新授权立刻可发
+    assert check_model_allowed("m-new") == (True, "")
+    assert check_model_allowed("m-a") == (True, "")
+
+
 def test_version_probe_failure_keeps_cache(monkeypatch):
     """TTL 内 version 对账失败：静默沿用缓存（不锁聊天）。"""
     f = _Fetcher([

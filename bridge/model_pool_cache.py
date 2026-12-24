@@ -229,11 +229,17 @@ def refresh_if_due(max_age: float = REFRESH_INTERVAL,
 
 
 def _version_changed(old: dict, new: dict) -> bool:
-    """policy_version 变化判定（version 缺省时退化 revision 比对）。"""
+    """池内容是否变化：policy_version **或** revision 任一变化即刷新。
+
+    policy_version 只随 realm 策略模式（OPEN/ALLOWLIST）变更 +1，**增删
+    授权行不改它**；revision 才是覆盖 catalog/grants/policy 三表的时间戳
+    水位。旧实现「有 version 就只比 version」（2026-12-24 实证）：后台
+    新授模型后 TTL 窗口内 version 不变 → 永远返回旧快照 → 桥一直报
+    MODEL_NOT_ALLOWED，直到进程重启（这正是 owner 12-24 遇到的
+    deepseek-aideepseek-v4.1-flash-1214 被拒、而账本侧授权正常）。
+    """
     ov, nv = old.get("policy_version") or "", new.get("policy_version") or ""
-    if ov or nv:
-        return ov != nv
-    return old.get("revision") != new.get("revision")
+    return ov != nv or old.get("revision") != new.get("revision")
 
 
 def backend_name() -> str:
