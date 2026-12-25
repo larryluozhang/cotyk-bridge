@@ -1,3 +1,14 @@
+## [1.7.25] - 2026-12-26
+
+修复 W2B（1.7.24）在 main.py `_startup` 引用未导入的 `backend` 导致的
+`NameError: name 'backend' is not defined` —— 9102 kimi 桥启动即崩、
+launchd 无限重启（~22:40 起 mac:kimi 对 146 账本/客户端断联），
+9100/9101（仍在跑 1.7.21 旧代码）不受影响。补 `from . import backend`。
+
+- `bridge/main.py`：`_startup` 内 `if backend.is_kimi()` 前显式导入
+- 实证：146 侧 bridge-proxy `GET mac:kimi /api/v1/sessions` →
+  `ConnectError: All connection attempts failed`；本机
+  `~/.claude-bridge/logs/kimi-bridge.log` 末尾 NameError + startup failed
 ## [1.7.24] - 2026-12-25
 
 P0 Wave 2B：Claude 长驻进程 `/compact` 真实终态接入 + Codex `contextCompaction`

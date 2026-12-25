@@ -88,6 +88,7 @@ async def _startup():
     from . import native_turn_events
     native_turn_events.start()
     # Wave 2A：Kimi 原生新协议 WS 常驻订阅（后台 task 异步连接，不阻塞 startup）
+    from . import backend
     if backend.is_kimi():
         asyncio.create_task(_start_kimi_native_ws_safe())
     # 模型池缓存+runner 能力上报（pool-ledger）：配置了账本（COTYK_LEDGER_URL）
