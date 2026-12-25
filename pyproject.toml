@@ -1,6 +1,6 @@
 [project]
 name = "cotyk-bridge"
-version = "1.7.23"
+version = "1.7.24"
 description = "COTYK Host Execution Service - multi-host, multi-CLI agent execution and session control"
 requires-python = ">=3.11"
 dependencies = [
@@ -27,3 +27,7 @@ mdns = ["zeroconf>=0.130"]  # 联邦 P4：mDNS 发现广播（可选，未装则
 
 [tool.setuptools]
 packages = ["bridge", "bridge.provider"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+

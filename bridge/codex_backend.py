@@ -24,6 +24,226 @@ from .ws import hub
 rpc = CodexRpc()
 log = logging.getLogger("codex-backend")
 
+# Codex 0.167.0 app-server compact 协议（本机二进制 /usr/local/Caskroom/codex/0.167.0/bin/codex 核实）：
+# - `ThreadItemPayload` 为 #[serde(tag="type", rename_all="camelCase")] 内部标签枚举，
+#   变体 `ContextCompaction` 序列化 tag 为 `"contextCompaction"`（兼容 kebab `context-compaction`）。
+# - `struct ContextCompactionItem with 1 element`（status），状态枚举值为
+#   `in_progress` / `completed` / `failed`（亦兼容 camelCase `inProgress` / `cancelled`）。
+# - `ItemStartedNotification` / `ItemCompletedNotification` 均 4 字段：
+#   `(item, threadId, turnId, startedAtMs|completedAtMs)`；通知 method 为
+#   `item/started` / `item/completed`，`params.threadId` 标识所属线程。
+# - 通知列表中同时存在 `thread/compacted`（对应内部 `ContextCompactedEvent`）。
+_CODEX_COMPACT_TIMEOUT_S = 240.0
+_CODEX_COMPACT_GRACE_S = 0.5
+
+_COMPACT_ITEM_TYPES = frozenset({"contextCompaction", "context-compaction"})
+_COMPACT_FAIL_STATUS = frozenset({"failed", "cancelled", "canceled", "interrupted", "errored"})
+
+# thread_id -> 活跃的一次性 compact 等待器
+_compact_waiters: dict[str, "_CodexCompactWaiter"] = {}
+_compact_locks: dict[str, asyncio.Lock] = {}
+
+
+def _codex_err_text(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, dict):
+        return str(val.get("message") or val.get("reason") or val.get("detail")
+                   or val.get("title") or val.get("error") or "")
+    return str(val)
+
+
+def is_codex_compact_done_event(method: str, params: dict, thread_id: str) -> bool:
+    """集中判定「明确的 Codex 压缩完成通知」（供终态等待器与单测复用）。
+
+    仅认 `contextCompaction` item 完成或明确的 `thread/compacted` 通知；
+    普通 `turn/completed` 或 `item/completed` 其它 item 不算压缩成功证据。
+    """
+    if not isinstance(params, dict):
+        return False
+    tid = str(params.get("threadId") or params.get("thread_id") or "")
+    if thread_id and tid and tid != thread_id:
+        return False
+    item = params.get("item") if isinstance(params.get("item"), dict) else None
+    if method in ("item/completed", "item/ended", "item/updated"):
+        if item and item.get("type") in _COMPACT_ITEM_TYPES:
+            st = str(item.get("status") or item.get("state") or "completed").lower()
+            return st not in _COMPACT_FAIL_STATUS and st != "in_progress"
+        return False
+    if method in ("thread/compacted", "thread/contextCompacted", "context_compacted"):
+        return True
+    if "compacted" in method or "contextcompaction" in method.lower():
+        if method.endswith("/started") or method.endswith("/delta"):
+            return False
+        return True
+    return False
+
+
+def _is_codex_compact_item(item: dict | None) -> bool:
+    return bool(isinstance(item, dict) and item.get("type") in _COMPACT_ITEM_TYPES)
+
+
+class _CodexCompactWaiter:
+    """一次性 compact 终态等待器（一个 thread 同时最多一个活跃实例）。"""
+
+    def __init__(self, thread_id: str) -> None:
+        self.thread_id = thread_id
+        self.future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.saw_item_started = False
+        self.saw_item = False
+        self.item_done = False
+        self.turn_done = False
+        self.turn_id: str | None = None
+        self._grace_task: asyncio.Task | None = None
+
+    def _ok(self) -> None:
+        from .compact_drivers import CompactOutcome
+        if not self.future.done():
+            self.future.set_result(CompactOutcome(
+                state="succeeded", error=None,
+                result={"tokensBefore": None, "tokensAfter": None, "compactedCount": None}))
+
+    def _fail(self, message: str, code: str = "provider.compaction_failed") -> None:
+        from .compact_drivers import CompactOutcome
+        if self._grace_task is not None and not self._grace_task.done():
+            self._grace_task.cancel()
+        if not self.future.done():
+            self.future.set_result(CompactOutcome(
+                state="failed",
+                error={"code": code, "message": message or "codex compaction failed",
+                       "providerCode": None},
+                result=None))
+
+    def _cancelled(self, message: str) -> None:
+        from .compact_drivers import CompactOutcome
+        if self._grace_task is not None and not self._grace_task.done():
+            self._grace_task.cancel()
+        if not self.future.done():
+            self.future.set_result(CompactOutcome(
+                state="cancelled",
+                error={"code": "operation.cancelled", "message": message,
+                       "providerCode": None},
+                result=None))
+
+    async def _grace_finish(self, delay: float, expect_item: bool) -> None:
+        try:
+            await asyncio.sleep(delay)
+            if self.future.done():
+                return
+            if self.item_done and not self.future.done():
+                # item/completed 已到（turn 正常完成或宽限期内未报错）→ 成功
+                self._ok()
+            elif self.turn_done and self.saw_item and not self.future.done():
+                # turn/completed 已到但 contextCompaction 始终未完成 → 无法确认成功
+                if not self.future.done():
+                    from .compact_drivers import CompactOutcome
+                    self.future.set_result(CompactOutcome(
+                        state="unknown",
+                        error={"code": "compact.unconfirmed",
+                               "message": "codex turn 已结束但未收到 contextCompaction 完成通知",
+                               "providerCode": None},
+                        result=None))
+        except asyncio.CancelledError:
+            pass
+
+    def _schedule_grace(self, delay: float, expect_item: bool) -> None:
+        if self._grace_task is not None and not self._grace_task.done():
+            return
+        self._grace_task = asyncio.create_task(self._grace_finish(delay, expect_item))
+
+    def on_notification(self, method: str, params: dict) -> None:
+        if self.future.done():
+            return
+        item = params.get("item") if isinstance(params.get("item"), dict) else None
+        tid = str(params.get("threadId") or "")
+        turn_obj = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+
+        if method in ("item/started", "item/completed", "item/failed") and _is_codex_compact_item(item):
+            if tid and tid != self.thread_id:
+                return
+            self.saw_item = True
+            st = str(item.get("status") or item.get("state") or "").lower()
+            err_msg = (_codex_err_text(item.get("error"))
+                       or str(item.get("reason") or item.get("message") or ""))
+            if method == "item/started":
+                self.saw_item_started = True
+                if st in _COMPACT_FAIL_STATUS:
+                    self._fail(err_msg or f"contextCompaction status={st}")
+                return
+            if method == "item/failed" or st in _COMPACT_FAIL_STATUS:
+                if st in ("cancelled", "canceled"):
+                    self._cancelled(err_msg or "contextCompaction cancelled")
+                else:
+                    self._fail(err_msg or f"contextCompaction {method} status={st}")
+                return
+            # item/completed 且非失败
+            self.item_done = True
+            if self.turn_done:
+                self._ok()
+            else:
+                # item 已完成但 turn/completed 未到：等 turn/completed 或短宽限期确认无错
+                self._schedule_grace(_CODEX_COMPACT_GRACE_S, expect_item=False)
+            return
+
+        if is_codex_compact_done_event(method, params, self.thread_id):
+            if item and (_codex_err_text(item.get("error")) or str(item.get("status") or "").lower() in _COMPACT_FAIL_STATUS):
+                self._fail(_codex_err_text(item.get("error")) or "contextCompaction failed")
+                return
+            self.item_done = True
+            self._ok()
+            return
+
+        if method == "turn/completed":
+            # 若已有 compact item 进行中或本次 RPC 等待中，turn/completed 是重要终态/失败信号
+            t_status = str(turn_obj.get("status") or params.get("status") or "").lower()
+            t_err = _codex_err_text(turn_obj.get("error") or params.get("error"))
+            self.turn_done = True
+            if t_status in ("failed", "errored") or (t_err and t_status not in ("completed",)):
+                self._fail(t_err or f"compact turn failed ({t_status})", "provider.compaction_failed")
+                return
+            if t_status in ("cancelled", "canceled", "interrupted"):
+                self._cancelled(t_err or "compact turn cancelled/interrupted")
+                return
+            # turn 正常 completed：
+            if self.item_done:
+                self._ok()
+            elif self.saw_item_started or self.saw_item:
+                # contextCompaction item 已出现但 completed 尚未到（turn/completed 先到）：
+                # 给短窗口等 item/completed 收尾；不到则交回总超时判 unknown
+                self._schedule_grace(_CODEX_COMPACT_GRACE_S, expect_item=True)
+            # 未见任何 compact item 的裸 turn/completed 不作为压缩成功证据（继续等 item 或超时）
+            return
+
+        if method == "error":
+            if self.saw_item or self.saw_item_started or self.item_done:
+                emsg = _codex_err_text(params.get("error")) or "codex error notification"
+                self._fail(emsg)
+            return
+
+    def close(self) -> None:
+        if self._grace_task is not None and not self._grace_task.done():
+            self._grace_task.cancel()
+        if not self.future.done():
+            self.future.cancel()
+
+
+async def handle_compact_notification(method: str, params: dict) -> bool:
+    """在通知入口分发 compact 等待器；返回是否有等待器消费了该通知。"""
+    if not isinstance(params, dict):
+        return False
+    tid = str(params.get("threadId") or params.get("thread_id") or "")
+    if not tid and isinstance(params.get("turn"), dict):
+        tid = str(params["turn"].get("threadId") or params["turn"].get("thread_id") or "")
+    if not tid:
+        return False
+    waiter = _compact_waiters.get(tid)
+    if waiter is None:
+        return False
+    waiter.on_notification(method, params)
+    return False  # 不吞掉原有 translator/通知流（Codex item 类型本身不生成聊天文本帧）
+
 APPROVAL_POLICY = {"manual": "on-request", "yolo": "on-failure", "auto": "never"}
 
 # FIX-11：工人跑在 worktree 里产生的 rollout 会话（FIX-10 压测探针污染 app 普通对话区）。
@@ -634,8 +854,12 @@ async def _route_subagent_notification(method: str, tid: str, params: dict) -> b
 
 async def _on_notification(method: str, params: dict) -> None:
     tid = params.get("threadId", "")
+    if not tid and isinstance(params.get("turn"), dict):
+        tid = str(params["turn"].get("threadId") or "")
     if not tid and method == "thread/started":
         tid = str((params.get("thread") or {}).get("id") or "")
+    if tid:
+        await handle_compact_notification(method, params)
     if not tid:
         return
     if await _route_subagent_notification(method, tid, params):
@@ -928,11 +1152,45 @@ async def fork(thread_id: str) -> str | None:
         return None
 
 
-async def compact(thread_id: str) -> None:
-    try:
-        await rpc.call("thread/compact/start", {"threadId": thread_id})
-    except RuntimeError:
-        pass
+async def compact(thread_id: str, timeout: float | None = None) -> dict:
+    """发起 Codex `thread/compact/start` 并等待真实 `contextCompaction` 终态。
+
+    - 删除旧的 `except RuntimeError: pass`：RPC 连接失败/JSON-RPC error 原样抛出；
+    - 在调用 RPC 之前注册一次性 `_CodexCompactWaiter`（防通知早于 RPC 响应到达）；
+    - 只有 `contextCompaction` item 完成（或明确的 `thread/compacted`）才返回 succeeded；
+      item/turn 失败返回 failed/cancelled；总超时无终态返回 unknown（绝不默认成功）；
+    - 完成后在 finally 中清理 Future、grace task 与注册表项，防内存泄漏。
+    返回 dict：{"state": "succeeded"|"failed"|"cancelled"|"unknown", "error": ..., "result": ...}
+    """
+    timeout_s = _CODEX_COMPACT_TIMEOUT_S if timeout is None else float(timeout)
+    lock = _compact_locks.setdefault(thread_id, asyncio.Lock())
+    async with lock:
+        existing = _compact_waiters.get(thread_id)
+        if existing is not None and not existing.future.done():
+            return await asyncio.shield(existing.future)
+
+        waiter = _CodexCompactWaiter(thread_id)
+        _compact_waiters[thread_id] = waiter
+        try:
+            # 原样透传 RPC 异常（不吞错、不假成功）
+            await rpc.call("thread/compact/start", {"threadId": thread_id})
+            try:
+                return await asyncio.wait_for(waiter.future, timeout=timeout_s)
+            except asyncio.TimeoutError:
+                from .compact_drivers import CompactOutcome
+                return CompactOutcome(
+                    state="unknown",
+                    error={
+                        "code": "compact.unknown_timeout",
+                        "message": f"codex compact 超过 {timeout_s:g}s 未收到 contextCompaction 终态",
+                        "providerCode": None,
+                    },
+                    result=None)
+        finally:
+            waiter.close()
+            if _compact_waiters.get(thread_id) is waiter:
+                _compact_waiters.pop(thread_id, None)
+            _compact_locks.pop(thread_id, None)
 
 
 async def archive(thread_id: str) -> None:
