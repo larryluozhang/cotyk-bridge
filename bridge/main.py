@@ -87,6 +87,9 @@ async def _startup():
     # 把 step.end error / turn.ended failed 翻成 llm.failed / turn.upsert 下发。
     from . import native_turn_events
     native_turn_events.start()
+    # Wave 2A：Kimi 原生新协议 WS 常驻订阅（后台 task 异步连接，不阻塞 startup）
+    if backend.is_kimi():
+        asyncio.create_task(_start_kimi_native_ws_safe())
     # 模型池缓存+runner 能力上报（pool-ledger）：配置了账本（COTYK_LEDGER_URL）
     # 才启动后台线程（60s 刷新 + 启动/每日能力上报）；未配置零行为变化
     from . import model_pool_cache
@@ -111,12 +114,23 @@ async def _recover_operations():
         logging.getLogger("uvicorn").exception("compact operation recovery failed")
 
 
+async def _start_kimi_native_ws_safe():
+    try:
+        from . import kimi_native_ws
+        kimi_native_ws.start()
+    except Exception:
+        import logging
+        logging.getLogger("uvicorn").warning(
+            "kimi native ws start failed; compact falls back to wire",
+            exc_info=True)
+
+
 def _recover_one_compact(record: dict):
-    """Wave 1 过渡恢复：native 按 wire offset0 续读；其余无证据返回 None。"""
+    """桥启动恢复：native 结合 WS 缓存与 wire offset0 续读；其余无证据返回 None。"""
     meta = record.get("meta") or {}
     if meta.get("driver") == "kimi-native":
         from . import compact_drivers
-        return compact_drivers.recover_native_compact(record)
+        return compact_drivers.recover_kimi_native_compact(record)
     return None
 
 
@@ -128,6 +142,13 @@ async def _shutdown():
     await kimi_native_watcher.stop()
     from . import native_turn_events
     await native_turn_events.stop()
+    try:
+        from . import kimi_native_ws
+        await kimi_native_ws.stop()
+    except Exception:
+        import logging
+        logging.getLogger("uvicorn").warning(
+            "kimi native ws stop failed", exc_info=True)
     advertiser.stop()
 
 

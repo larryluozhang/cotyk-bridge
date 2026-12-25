@@ -329,3 +329,202 @@ def start() -> asyncio.Task | None:
 
 async def stop() -> None:
     await watcher.stop()
+
+
+def _compaction_cancel_parts(ev: dict) -> tuple[str, str | None]:
+    """从 full_compaction.cancel 提取 (message, providerCode)。"""
+    err = ev.get("error")
+    message = ""
+    provider_code = None
+    if isinstance(err, dict):
+        message = str(err.get("message") or err.get("msg") or "").strip()
+        cause = err.get("cause")
+        cause_code = cause.get("code") if isinstance(cause, dict) else None
+        provider_code = (cause_code or err.get("providerCode")
+                         or err.get("code") or err.get("name") or None)
+    elif isinstance(err, str):
+        message = err.strip()
+    elif err is not None and not isinstance(err, (bool, int, float)):
+        message = str(err).strip()
+    return message, provider_code
+
+
+def _compaction_token_stats(ev: dict) -> dict:
+    """从 complete 或 context.apply_compaction 提取 camelCase token 统计。"""
+    merged = ev.get("result") if isinstance(ev.get("result"), dict) else ev
+    return {
+        "tokensBefore": merged.get("tokensBefore",
+                                   merged.get("tokens_before")),
+        "tokensAfter": merged.get("tokensAfter",
+                                  merged.get("tokens_after")),
+        "compactedCount": merged.get("compactedCount",
+                                     merged.get("compacted_count")),
+    }
+
+
+def read_compaction_window(wire_path, start_offset: int = 0,
+                           start_inode: int | None = None) -> dict:
+    """读取 wire.jsonl 从 start_offset 起的完整行（以换行结尾）。
+
+    返回 {"records": list[dict], "inconsistent": bool, "next_offset": int,
+    "inode": int | None, "file_size": int}。inode 不同或 file_size <
+    start_offset 时 inconsistent=True，且不返回不可信区间记录。
+    """
+    result = {
+        "records": [],
+        "inconsistent": False,
+        "next_offset": int(start_offset or 0),
+        "inode": None,
+        "file_size": 0,
+    }
+    if not wire_path:
+        result["inconsistent"] = True
+        return result
+    path = Path(wire_path)
+    try:
+        st = path.stat()
+    except OSError:
+        result["inconsistent"] = True
+        return result
+    offset = int(start_offset or 0)
+    result["inode"] = st.st_ino
+    result["file_size"] = st.st_size
+    if (start_inode is not None and st.st_ino != int(start_inode)) or st.st_size < offset:
+        result["inconsistent"] = True
+        return result
+    try:
+        with path.open("rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        result["inconsistent"] = True
+        return result
+    last_nl = data.rfind(b"\n")
+    if last_nl < 0:
+        result["next_offset"] = offset
+        return result
+    chunk = data[: last_nl + 1]
+    result["next_offset"] = offset + len(chunk)
+    records: list[dict] = []
+    for raw in chunk.splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+    result["records"] = records
+    return result
+
+
+def evaluate_compact_records(records: list[dict]) -> dict:
+    """配对 wire 区间的 full_compaction.begin → complete / cancel。
+
+    返回 {"state": ..., "error": dict|None, "result": dict|None,
+    "code": str|None, "message": str|None, "providerCode": str|None}：
+    - state: "succeeded" / "failed" / "cancelled" / "pairing_ambiguous" / None(未完)
+    - code: 失败/取消的 error.code（兼容调用方直接读顶层 code）
+    """
+    begin_count = 0
+    in_open = False
+    completed = 0
+    last_result: dict | None = None
+    apply_stats: dict | None = None
+    outcome_state: str | None = None
+    outcome_error: dict | None = None
+
+    for rec in records or []:
+        if not isinstance(rec, dict):
+            continue
+        rtype = rec.get("type")
+        if rtype == "full_compaction.begin":
+            if in_open:
+                return {
+                    "state": "pairing_ambiguous",
+                    "code": "compact.pairing_ambiguous",
+                    "error": {
+                        "code": "compact.pairing_ambiguous",
+                        "message": "wire 区间未完结再次出现 full_compaction.begin",
+                        "providerCode": None,
+                    },
+                    "result": None,
+                    "message": "wire 区间未完结再次出现 full_compaction.begin",
+                    "providerCode": None,
+                }
+            begin_count += 1
+            in_open = True
+        elif rtype == "context.apply_compaction":
+            if in_open or outcome_state == "succeeded":
+                apply_stats = _compaction_token_stats(rec)
+        elif rtype == "full_compaction.complete":
+            if in_open:
+                in_open = False
+                completed += 1
+                res = _compaction_token_stats(rec)
+                if apply_stats is not None:
+                    for k, v in apply_stats.items():
+                        if res.get(k) is None and v is not None:
+                            res[k] = v
+                last_result = res
+                outcome_state = "succeeded"
+                outcome_error = None
+            else:
+                # 未配对 begin 的 complete（如外部压缩收尾）：仍记录供兜底
+                last_result = _compaction_token_stats(rec)
+        elif rtype == "full_compaction.cancel":
+            if in_open or outcome_state is None:
+                in_open = False
+                msg, provider_code = _compaction_cancel_parts(rec)
+                if msg:
+                    outcome_state = "failed"
+                    outcome_error = {
+                        "code": "provider.compaction_failed",
+                        "message": msg,
+                        "providerCode": provider_code,
+                    }
+                else:
+                    outcome_state = "cancelled"
+                    outcome_error = {
+                        "code": "operation.cancelled",
+                        "message": "Compaction cancelled",
+                        "providerCode": None,
+                    }
+
+    if outcome_state == "succeeded":
+        res = last_result or {
+            "tokensBefore": None, "tokensAfter": None, "compactedCount": None}
+        if apply_stats is not None:
+            for k, v in apply_stats.items():
+                if res.get(k) is None and v is not None:
+                    res[k] = v
+        return {
+            "state": "succeeded",
+            "code": None,
+            "error": None,
+            "result": res,
+            "message": None,
+            "providerCode": None,
+        }
+    if outcome_state in ("failed", "cancelled"):
+        return {
+            "state": outcome_state,
+            "code": (outcome_error or {}).get("code"),
+            "error": outcome_error,
+            "result": None,
+            "message": (outcome_error or {}).get("message"),
+            "providerCode": (outcome_error or {}).get("providerCode"),
+        }
+    return {
+        "state": None,
+        "code": None,
+        "error": None,
+        "result": None,
+        "message": None,
+        "providerCode": None,
+        "begin_count": begin_count,
+        "completed_count": completed,
+        "in_open": in_open,
+    }

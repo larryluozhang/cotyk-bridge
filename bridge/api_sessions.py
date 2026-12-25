@@ -1711,6 +1711,15 @@ async def compact_session(session_id: str, request: Request = None,
     if not idem:
         idem = str(body.get("idempotencyKey") or "").strip()
 
+    if backend.is_kimi():
+        try:
+            from . import kimi_native_ws
+            if is_native_session(session_id):
+                kimi_native_ws.ensure_subscribed(session_id)
+        except Exception:
+            log.debug("kimi native ws ensure_subscribed skipped for %s",
+                      session_id, exc_info=True)
+
     from .operation_manager import op_manager
     op = await op_manager.get_or_create_compact(
         session_id, kind="compact", idempotency_key=idem or None)
