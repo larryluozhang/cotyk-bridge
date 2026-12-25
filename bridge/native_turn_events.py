@@ -338,11 +338,10 @@ def _compaction_cancel_parts(ev: dict) -> tuple[str, str | None]:
     provider_code = None
     if isinstance(err, dict):
         message = str(err.get("message") or err.get("msg") or "").strip()
-        provider_code = (err.get("code") or err.get("providerCode")
-                         or err.get("name") or None)
         cause = err.get("cause")
-        if isinstance(cause, dict):
-            provider_code = provider_code or cause.get("code")
+        cause_code = cause.get("code") if isinstance(cause, dict) else None
+        provider_code = (cause_code or err.get("providerCode")
+                         or err.get("code") or err.get("name") or None)
     elif isinstance(err, str):
         message = err.strip()
     elif err is not None and not isinstance(err, (bool, int, float)):

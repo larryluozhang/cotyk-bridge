@@ -101,9 +101,11 @@ class KimiNativeWsManager:
     """原生新协议 WS 常驻订阅与事件总线（单实例即可服务多 session）。"""
 
     def __init__(self, *, broadcast_fn: Callable | None = None,
-                 connect_fn: Callable | None = None) -> None:
+                 connect_fn: Callable | None = None,
+                 auto_connect: bool = True) -> None:
         self._broadcast_fn = broadcast_fn
         self._connect_fn = connect_fn
+        self._auto_connect = auto_connect
         self._ws: Any = None
         self._conn_cm: Any = None
         self._connected = False
@@ -301,7 +303,15 @@ class KimiNativeWsManager:
         if self._connected and self._ws is not None and sid not in self._subscribed_on_conn:
             ws = self._ws
             self._track_io(loop.create_task(self._send_subscribe_on(ws, sid)))
+        if not self._auto_connect:
+            return
         if self._task is None or self._task.done():
+            try:
+                from . import backend
+                if not backend.is_kimi() and self._connect_fn is None:
+                    return
+            except Exception:
+                pass
             self.start()
 
     async def _reconcile_loop(self) -> None:
@@ -410,6 +420,12 @@ class KimiNativeWsManager:
         q: asyncio.Queue = asyncio.Queue()
         self._subscribers.setdefault(session_id, set()).add(q)
         return q
+
+    def subscribe_compact_events(self, session_id: str) -> asyncio.Queue:
+        return self.subscribe_events(session_id)
+
+    def unsubscribe_compact_events(self, session_id: str, q: asyncio.Queue) -> None:
+        self.unsubscribe_events(session_id, q)
 
     def unsubscribe_events(self, session_id: str, q: asyncio.Queue) -> None:
         subs = self._subscribers.get(session_id)

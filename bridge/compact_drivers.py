@@ -28,6 +28,8 @@ _NATIVE_COMPACT_POLL_S = 0.5
 _KIMI_COMPACT_TIMEOUT_S = 240.0
 _KIMI_SUBMIT_UNCERTAIN_WINDOW_S = 60.0
 _COMPACT_CONVERGE_WINDOW_S = 2.0
+_CANCEL_WINDOW_S = 2.0
+_UNCERTAIN_SUBMIT_WINDOW_S = 60.0
 _CLAUDE_COMPACT_TIMEOUT_S = 180.0
 _CODEX_COMPACT_TIMEOUT_S = 180.0
 
@@ -401,15 +403,20 @@ async def run_kimi_native_compact(session_id: str, op: dict,
 
     # 3) 并发观察 WS 事件 + wire 增量
     loop = asyncio.get_running_loop()
-    timeout_s = float(_KIMI_COMPACT_TIMEOUT_S)
+    timeout_s = min(float(_KIMI_COMPACT_TIMEOUT_S),
+                    float(_NATIVE_COMPACT_OBSERVE_S))
     deadline = loop.time() + timeout_s
-    uncertain_deadline = started_at + _KIMI_SUBMIT_UNCERTAIN_WINDOW_S
-    window_s = float(_COMPACT_CONVERGE_WINDOW_S)
+    uncertain_deadline = started_at + min(
+        float(_KIMI_SUBMIT_UNCERTAIN_WINDOW_S),
+        float(_UNCERTAIN_SUBMIT_WINDOW_S))
+    window_s = min(float(_COMPACT_CONVERGE_WINDOW_S), float(_CANCEL_WINDOW_S))
 
     begin_seen = False
     begin_seen_at: float | None = None
     saw_pending_nonempty = False
     seen_agent_frame = False
+    saw_compacting_true = False
+    prev_agent_compacting: bool | None = None
     cancel_notice_at: float | None = None
     cancel_source: str | None = None
     pending_cleared_at: float | None = None
@@ -431,6 +438,7 @@ async def run_kimi_native_compact(session_id: str, op: dict,
     def _ingest_ws_event(ev: dict) -> None:
         nonlocal begin_seen, begin_seen_at, saw_pending_nonempty
         nonlocal cancel_notice_at, cancel_source, pending_cleared_at, seen_agent_frame
+        nonlocal saw_compacting_true, prev_agent_compacting
         if not isinstance(ev, dict):
             return
         recv = float(ev.get("received_at") or time.time())
@@ -450,10 +458,18 @@ async def run_kimi_native_compact(session_id: str, op: dict,
                 if not begin_seen:
                     begin_seen_at = recv
                 begin_seen = True
+                saw_compacting_true = True
+                prev_agent_compacting = True
                 pending_cleared_at = None
-            elif in_queue and not begin_seen and not pending:
-                if pending_cleared_at is None:
-                    pending_cleared_at = recv
+            else:
+                if (prev_agent_compacting is True and saw_compacting_true
+                        and cancel_notice_at is None and not ended_items):
+                    cancel_notice_at = recv
+                    cancel_source = "agent_idle"
+                prev_agent_compacting = False
+                if in_queue and not begin_seen and not pending:
+                    if pending_cleared_at is None:
+                        pending_cleared_at = recv
             return
 
         if ev_type == "item" or "item" in ev or ev.get("kind") == "compaction":
@@ -633,7 +649,7 @@ async def run_kimi_native_compact(session_id: str, op: dict,
             if wire_records:
                 wev = nte.evaluate_compact_records(wire_records)
                 wstate = wev.get("state")
-                if wstate == "succeeded" and not error_notices and not cancel_notice_at:
+                if wstate == "succeeded" and not error_notices:
                     return CompactOutcome("succeeded", result=wev.get("result"))
                 if wstate == "pairing_ambiguous" and not kimi_native_ws.is_ws_connected():
                     return CompactOutcome(
