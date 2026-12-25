@@ -95,10 +95,35 @@ async def _startup():
     # 配置落地 + claude spawn env），之后每 5 分钟一次；未配置账本零行为
     from . import cred_sync
     cred_sync.start_background()
+    # compact-operation P0（Wave 1）：桥重启恢复未终结 compact operation。
+    # 无可靠证据 → unknown（绝不假成功），accepted 未起跑 → failed(interrupted)。
+    from . import operation_manager
+    asyncio.create_task(_recover_operations())
+
+
+async def _recover_operations():
+    from . import operation_manager
+    try:
+        await operation_manager.op_manager.recover_on_startup(
+            _recover_one_compact)
+    except Exception:
+        import logging
+        logging.getLogger("uvicorn").exception("compact operation recovery failed")
+
+
+def _recover_one_compact(record: dict):
+    """Wave 1 过渡恢复：native 按 wire offset0 续读；其余无证据返回 None。"""
+    meta = record.get("meta") or {}
+    if meta.get("driver") == "kimi-native":
+        from . import compact_drivers
+        return compact_drivers.recover_native_compact(record)
+    return None
 
 
 @app.on_event("shutdown")
 async def _shutdown():
+    from . import operation_manager
+    await operation_manager.op_manager.shutdown()
     from . import kimi_native_watcher
     await kimi_native_watcher.stop()
     from . import native_turn_events

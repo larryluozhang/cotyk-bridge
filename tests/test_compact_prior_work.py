@@ -7,10 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
+from pathlib import Path
 
 import pytest
 
 from bridge import api_sessions
+from bridge import operation_manager as om_mod
+from bridge.compact_drivers import CompactOutcome
 
 
 @pytest.fixture
@@ -29,6 +33,23 @@ def quiet(monkeypatch):
     monkeypatch.setattr(audit_mod, "log_event", _Audit.log_event, raising=False)
     return events
 
+
+def _install_opmgr(monkeypatch):
+    """P0 Wave 1：隔离 operations.db，并让 native Driver 立即返回指定结果。"""
+    def _install(outcome: CompactOutcome):
+        tmp = tempfile.TemporaryDirectory()
+        mgr = om_mod.OperationManager(
+            db_path=Path(tmp.name) / "operations.db",
+            broadcast_fn=lambda sid, ops: None)
+        monkeypatch.setattr(om_mod, "op_manager", mgr)
+
+        async def _runner(session_id, op, emit):
+            return outcome
+
+        monkeypatch.setattr(
+            "bridge.compact_drivers.run_compact_for_session", _runner)
+        return tmp, mgr
+    return _install
 
 def _install_sess(monkeypatch, *, busy):
     sent = []
@@ -51,7 +72,7 @@ def _install_sess(monkeypatch, *, busy):
 
 
 class TestCompactPriorWork:
-    def test_notice_when_prior_work_active(self, quiet, monkeypatch):
+    def test_opmgr_notice_when_prior_work_active(self, quiet, monkeypatch):
         # 原生侧 activity=turn → 有活跃工作
         import bridge.kimi_native_proxy as npx
         monkeypatch.setattr(api_sessions, "is_native_session", lambda sid: True)
@@ -63,50 +84,63 @@ class TestCompactPriorWork:
                       "content": [{"type": "text", "text": "把网关重构成 A 正典路线"}]}], 1)
         monkeypatch.setattr(api_sessions, "_read_all_messages", _read)
 
-        class _OK:
-            @staticmethod
-            def run_session_action(sid, action):
-                return (200, {"code": 0, "data": {}})
-        monkeypatch.setattr(npx, "run_session_action",
-                            _OK.run_session_action, raising=False)
+        install = _install_opmgr(monkeypatch)
+        tmp, mgr = install(CompactOutcome(
+            "succeeded", result={"tokensBefore": 9, "tokensAfter": 4,
+                                 "compactedCount": 2}))
         monkeypatch.setattr(api_sessions, "backend",
                             type("B", (), {"is_codex": staticmethod(lambda: False),
                                            "is_kimi": staticmethod(lambda: True)}))
-
-        resp = asyncio.run(api_sessions.compact_session("s1"))
+        try:
+            resp = asyncio.run(api_sessions.compact_session("s1"))
+        finally:
+            asyncio.run(mgr.shutdown())
+            tmp.cleanup()
         data = resp["data"]
         assert data["prior_work_interrupted"] is True
         assert "未继续" in data["notice"]
         assert "A 正典路线" in data["prior_instruction"]
         assert quiet and quiet[0]["event"] == "session_compact_prior_work_interrupted"
 
-    def test_no_notice_when_idle(self, quiet, monkeypatch):
+    def test_opmgr_no_notice_when_idle(self, quiet, monkeypatch):
         import bridge.kimi_native_proxy as npx
         monkeypatch.setattr(api_sessions, "is_native_session", lambda sid: True)
         monkeypatch.setattr(npx, "list_session_states",
                             lambda: {"s1": {"activity": "idle"}}, raising=False)
 
-        class _OK:
-            @staticmethod
-            def run_session_action(sid, action):
-                return (200, {"code": 0, "data": {}})
-        monkeypatch.setattr(npx, "run_session_action",
-                            _OK.run_session_action, raising=False)
+        install = _install_opmgr(monkeypatch)
+        tmp, mgr = install(CompactOutcome(
+            "succeeded", result={"tokensBefore": 9, "tokensAfter": 4,
+                                 "compactedCount": 2}))
         monkeypatch.setattr(api_sessions, "backend",
                             type("B", (), {"is_codex": staticmethod(lambda: False),
                                            "is_kimi": staticmethod(lambda: True)}))
-
-        resp = asyncio.run(api_sessions.compact_session("s1"))
-        assert resp["data"] == {}
+        try:
+            resp = asyncio.run(api_sessions.compact_session("s1"))
+        finally:
+            asyncio.run(mgr.shutdown())
+            tmp.cleanup()
+        data = resp["data"]
+        # P0 归一成功 data：压缩真实完成，与旧版空 dict 不同。
+        assert data["state"] == "succeeded"
         assert quiet == []
 
-    def test_does_not_inject_continuation_prompt(self, quiet, monkeypatch):
-        """B 档语义：绝不自动注入「继续：xxx」隐式 prompt。"""
+    def test_opmgr_does_not_inject_continuation_prompt(self, quiet, monkeypatch):
+        """P0：SDK 会话不支持可靠压缩，绝不注入 /compact，也绝不静默假成功。"""
         sent = _install_sess(monkeypatch, busy=False)
         monkeypatch.setattr(api_sessions, "backend",
                             type("B", (), {"is_codex": staticmethod(lambda: False),
                                            "is_kimi": staticmethod(lambda: True)}))
+        install = _install_opmgr(monkeypatch)
+        tmp, mgr = install(CompactOutcome(
+            "failed", error={"code": "driver.capability_unsupported",
+                             "message": "旧版桥内嵌 Kimi 会话不支持可靠压缩",
+                             "providerCode": None}))
+        try:
+            resp = asyncio.run(api_sessions.compact_session("s2"))
+        finally:
+            asyncio.run(mgr.shutdown())
+            tmp.cleanup()
 
-        asyncio.run(api_sessions.compact_session("s2"))
-
-        assert sent == [[{"type": "text", "text": "/compact"}]]
+        assert sent == []
+        assert resp["code"] == 40911

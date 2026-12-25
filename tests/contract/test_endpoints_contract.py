@@ -322,53 +322,25 @@ def test_abort_nonexistent_session_is_silent_success(client):
     assert _ok(client.post("/api/v1/sessions/ghost:abort", headers=AUTH)) == {}
 
 
-# ---- :compact（app /compact 斜杠命令；2026-12-08 SDK 路径补全）----
+# ---- :compact（P0 Wave 1：OperationManager + 数字业务码，全 HTTP 200）----
 
-def test_compact_claude_empty_history_40910(client):
-    """claude 后端无档会话 → 既有 40910 空历史路径（本仓 claude 测试环境）。"""
+def test_opmgr_compact_claude_empty_history_40910(client):
+    """claude 后端无档会话 → compact.empty_history 映射 40910（HTTP 200）。"""
     body = _code(client.post("/api/v1/sessions/ghost:compact", headers=AUTH))
     assert body["code"] == 40910
+    assert isinstance(body["code"], int)
 
-
-def test_compact_kimi_busy_40911(client, monkeypatch):
-    from types import SimpleNamespace
+def test_opmgr_kimi_sdk_unsupported_40911(client, monkeypatch):
+    """bridge_owned SDK 存量会话：P0 不再走 send("/compact")，显式 40911。"""
     import bridge.backend as backend_mod
-
-    class FakeReg:
-        sessions = {"s-busy": SimpleNamespace(busy=True, _mode="auto")}
-
-        @staticmethod
-        def get(sid):
-            return FakeReg.sessions[sid]
-
-    monkeypatch.setattr(backend_mod, "registry", lambda: FakeReg())
-    monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
     import bridge.api_sessions as api_sessions_mod
-    monkeypatch.setattr(api_sessions_mod, "is_native_session",
-                        lambda sid: False)
-    body = _code(client.post("/api/v1/sessions/s-busy:compact", headers=AUTH))
-    assert body["code"] == 40911
-    assert "忙碌" in body["msg"]
-
-
-def test_compact_kimi_sdk_via_send_ok(client, monkeypatch):
-    from types import SimpleNamespace
-    import bridge.backend as backend_mod
-
-    calls = {}
-
-    class FakeHandle:
-        cfg = ("m1", "auto")
 
     class FakeSess:
         busy = False
         _mode = "auto"
-        _handle = FakeHandle()
 
-        async def send(self, content, model, plan_mode, permission_mode):
-            calls["content"] = content
-            calls["cfg"] = (model, permission_mode)
-            return "running"
+        async def send(self, *a, **kw):
+            raise AssertionError("SDK 会话绝不能走 sess.send('/compact')")
 
     class FakeReg:
         sessions = {"s-ok": FakeSess()}
@@ -379,12 +351,194 @@ def test_compact_kimi_sdk_via_send_ok(client, monkeypatch):
 
     monkeypatch.setattr(backend_mod, "registry", lambda: FakeReg())
     monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
+    monkeypatch.setattr(backend_mod, "is_codex", lambda: False)
+    monkeypatch.setattr(api_sessions_mod, "is_native_session", lambda sid: False)
+    body = _code(client.post("/api/v1/sessions/s-ok:compact", headers=AUTH))
+    assert body["code"] == 40911
+    assert isinstance(body["code"], int)
+    assert "不支持可靠压缩" in body["msg"]
+
+
+# ---- P0 Wave 1: OperationManager 契约（请求必须跨请求持久后台任务） ----
+
+from contextlib import contextmanager
+
+@contextmanager
+def _opmgr_client(tmp_path, monkeypatch):
+    """隔离 op_manager；共享一个 anyio portal，使后台 compact 任务跨 HTTP
+    请求继续运行（TestClient 每次 request 独立 portal 会取消未完成 task）。"""
+    from anyio.from_thread import start_blocking_portal
+    from bridge import operation_manager as om_mod
+    mgr = om_mod.OperationManager(
+        db_path=tmp_path / "operations.db",
+        broadcast_fn=lambda sid, ops: None)
+    monkeypatch.setattr(om_mod, "op_manager", mgr)
+    with start_blocking_portal() as portal:
+        cli = TestClient(bridge_main.app, base_url="http://127.0.0.1")
+        cli.portal = portal
+        try:
+            yield mgr, cli
+        finally:
+            try:
+                portal.call(mgr.shutdown)
+            except Exception:
+                pass
+
+
+def test_opmgr_async_compact_returns_immediately(tmp_path, monkeypatch):
+    import asyncio
+    import time
+    from bridge import compact_drivers
+
+    async def _fake_runner(session_id, op, emit):
+        await asyncio.sleep(0.05)
+        return compact_drivers.CompactOutcome(
+            "succeeded", result={"tokensBefore": 100, "tokensAfter": 40,
+                                 "compactedCount": 3})
+
+    monkeypatch.setattr(compact_drivers, "run_compact_for_session", _fake_runner)
+    with _opmgr_client(tmp_path, monkeypatch) as (_mgr, cli):
+        resp = cli.post("/api/v1/sessions/s-async:compact", headers=AUTH,
+                        json={"async": True})
+        body = _code(resp)
+        assert isinstance(body["code"], int) and body["code"] == 0
+        opid = body["data"]["operationId"]
+        assert body["data"]["kind"] == "compact"
+        assert body["data"]["sessionId"] == "s-async"
+        assert opid.startswith("op_")
+
+        deadline = time.time() + 3
+        data = None
+        while time.time() < deadline:
+            data = _ok(cli.get(
+                f"/api/v1/sessions/s-async/operations/{opid}", headers=AUTH))
+            if data["state"] == "succeeded":
+                break
+            time.sleep(0.02)
+        assert data["state"] == "succeeded", data
+        assert data["result"]["tokensAfter"] == 40
+
+
+def test_opmgr_sync_timeout_returns_40990_and_keeps_running(tmp_path, monkeypatch):
+    import asyncio
+    import time
+    from bridge import compact_drivers
     import bridge.api_sessions as api_sessions_mod
-    monkeypatch.setattr(api_sessions_mod, "is_native_session",
-                        lambda sid: False)
-    assert _ok(client.post("/api/v1/sessions/s-ok:compact", headers=AUTH)) == {}
-    assert calls["content"] == [{"type": "text", "text": "/compact"}]
-    assert calls["cfg"] == ("m1", "auto")
+
+    monkeypatch.setattr(api_sessions_mod, "_COMPACT_SYNC_WAIT_S", 0.2)
+
+    async def _slow_runner(session_id, op, emit):
+        await asyncio.sleep(0.5)
+        return compact_drivers.CompactOutcome("succeeded")
+
+    monkeypatch.setattr(compact_drivers, "run_compact_for_session", _slow_runner)
+    with _opmgr_client(tmp_path, monkeypatch) as (_mgr, cli):
+        started = time.time()
+        resp = cli.post("/api/v1/sessions/s-slow:compact", headers=AUTH)
+        elapsed = time.time() - started
+        body = _code(resp)
+        assert resp.status_code == 200
+        assert body["code"] == 40990
+        assert isinstance(body["code"], int)
+        assert 0.15 <= elapsed < 0.45, elapsed
+        opid = body["data"]["operationId"]
+
+        deadline = time.time() + 3
+        data = None
+        while time.time() < deadline:
+            data = _ok(cli.get(
+                f"/api/v1/sessions/s-slow/operations/{opid}", headers=AUTH))
+            if data["state"] == "succeeded":
+                break
+            time.sleep(0.02)
+        assert data["state"] == "succeeded", data
+
+
+def test_opmgr_sync_error_codes_http200(tmp_path, monkeypatch):
+    from bridge import compact_drivers
+    import bridge.backend as backend_mod
+    import bridge.api_sessions as api_sessions_mod
+
+    class FakeReg:
+        sessions = {}
+
+        @staticmethod
+        def get(sid):
+            class _Sess:
+                busy = False
+                _mode = "auto"
+
+                async def send(self, *a, **kw):
+                    raise AssertionError("SDK 会话不得走 send")
+            return _Sess()
+
+    monkeypatch.setattr(backend_mod, "registry", lambda: FakeReg())
+    monkeypatch.setattr(backend_mod, "is_kimi", lambda: True)
+    monkeypatch.setattr(backend_mod, "is_codex", lambda: False)
+    monkeypatch.setattr(api_sessions_mod, "is_native_session", lambda sid: False)
+
+    with _opmgr_client(tmp_path, monkeypatch) as (_mgr, cli):
+        # SDK bridge_owned → 40911
+        resp = cli.post("/api/v1/sessions/s-sdk:compact", headers=AUTH)
+        body = _code(resp)
+        assert resp.status_code == 200 and body["code"] == 40911
+        assert isinstance(body["code"], int)
+        assert body["data"]["sessionId"] == "s-sdk"
+
+        # native 失败：真实 provider 原因 → 40991
+        async def _rate_limited(session_id, op, emit):
+            return compact_drivers.CompactOutcome(
+                "failed",
+                {"code": "provider.compaction_failed",
+                 "message": "APIProviderRateLimitError: 429 rate limited",
+                 "providerCode": "provider.rate_limit"})
+
+        monkeypatch.setattr(compact_drivers, "run_compact_for_session",
+                            _rate_limited)
+        resp = cli.post("/api/v1/sessions/s-rate:compact", headers=AUTH)
+        body = _code(resp)
+        assert resp.status_code == 200 and body["code"] == 40991
+        assert "APIProviderRateLimitError" in body["msg"]
+
+        # 空历史 → 40910（桥既有约定）
+        async def _no_work(session_id, op, emit):
+            return compact_drivers.CompactOutcome(
+                "failed",
+                {"code": "compact.no_work",
+                 "message": "No messages to compact", "providerCode": None})
+
+        monkeypatch.setattr(compact_drivers, "run_compact_for_session",
+                            _no_work)
+        resp = cli.post("/api/v1/sessions/s-empty:compact", headers=AUTH)
+        body = _code(resp)
+        assert resp.status_code == 200 and body["code"] == 40910
+        assert isinstance(body["code"], int)
+
+
+def test_opmgr_operation_lookup_is_session_scoped(tmp_path, monkeypatch):
+    from bridge import compact_drivers
+
+    async def _fake(session_id, op, emit):
+        return compact_drivers.CompactOutcome(
+            "failed", {"code": "compact.no_work",
+                       "message": "No messages to compact", "providerCode": None})
+
+    monkeypatch.setattr(compact_drivers, "run_compact_for_session", _fake)
+    with _opmgr_client(tmp_path, monkeypatch) as (_mgr, cli):
+        body = _code(cli.post("/api/v1/sessions/s-look:compact",
+                              headers=AUTH))
+        opid = body["data"]["operationId"]
+        data = _ok(cli.get(f"/api/v1/sessions/s-look/operations/{opid}",
+                           headers=AUTH))
+        assert data["operationId"] == opid
+        assert data["state"] == "failed"
+        missing = _code(cli.get(
+            f"/api/v1/sessions/other/operations/{opid}", headers=AUTH))
+        assert missing["code"] == 40404
+        ghost = _code(cli.get(
+            "/api/v1/sessions/s-look/operations/op_missing", headers=AUTH))
+        assert ghost["code"] == 40404
+
 
 def test_workspaces_create_registers_dir(client, tmp_path):
     """POST /workspaces 登记主机目录：列表并入（session_count 可为 0），非法路径 40000。"""
