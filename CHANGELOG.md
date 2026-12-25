@@ -1,3 +1,33 @@
+## [1.7.22] - 2026-12-25
+
+P0 Wave 1：桥 Compact Operation 基础设施（operation_manager / compact_drivers /
+api_sessions / ws）。旧客户端原样可用；不再凭 HTTP 200 判压缩成功。
+
+- 新增 `bridge/operation_manager.py`：SQLite `operations`/`session_seq`（跨重启
+  持久化）、严格状态机（accepted→queued→running→终态；终态不跳回 running；
+  `unknown` 仅凭可靠取证改判终态）、同 session compact 幂等/单飞（Idempotency-Key
+  严格幂等；活跃复用；unknown 未解决时复用且不启动新任务）、terminal_future、
+  后台 task 包装与异常兜底 `operation.internal_error`、启动恢复
+  `recover_on_startup`。
+- 新增 `bridge/compact_drivers.py`：统一 `run_compact_for_session` 分派。Kimi
+  native 用 wire.jsonl 增量观察 `full_compaction.begin→complete/cancel` 得真实终态
+  （cancel 提取 error.message/providerCode；240s 无证据 → unknown）；Kimi SDK
+  `bridge_owned` 显式 `driver.capability_unsupported`（不再假成功）；Claude/Codex
+  过渡实现（wait_for + returncode 检查，Wave 2 替换为长驻栅栏/item 终态）。
+- `bridge/api_sessions.py`：`:compact` 支持 `Prefer: respond-async` / body
+  `{"async":true}` / `Idempotency-Key`；旧客户端 25s `asyncio.shield` 窗口
+  （超时 HTTP 200 + 40990，后台不取消）；失败统一 HTTP 200 + 数字业务码
+  （40910 空历史、40911 不支持、40912 忙碌/冲突、40913 外部占用、
+  40991 失败、40992 unknown）。新增
+  `GET /sessions/{id}/operations/{opid}`（会话归属校验，40404）。
+- `bridge/ws.py`：`broadcast_session_ops` 为每 op 分配持久化递增 `sequence` 并走
+  `transcript.ops` 管道；`transcript.reset` 后补发未终结 operation +
+  session.status/context.usage 快照（不改原 reset 字段）。
+- `bridge/main.py`：startup 恢复未终结 operation（wire offset0 续读；无证据 →
+  unknown），shutdown 干净取消后台 task。
+- 测试：`test_opmgr_*` 覆盖状态机/幂等/unknown 拦截/异步立即返回/25s 超时后台
+  续跑/数字错误码/sequence 与 v2 帧形/native wire 观察器。
+
 ## [1.7.21] - 2026-12-25
 
 **FIX-NATIVE-SUBAGENT-BROADCAST：子代理 watcher 同源 never-awaited 丢事件。**

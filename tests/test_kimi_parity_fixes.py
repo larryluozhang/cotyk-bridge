@@ -138,18 +138,33 @@ class ForkCompactTest(unittest.TestCase):
         self.assertIn("不支持 fork", res["msg"])
 
     def test_compact_busy_rejected(self):
-        """SDK 会话 busy → 40911 提示稍后再压（2026-12-08 SDK 路径补全：
-        不再一律「不支持 compact」；未激活会话走 registry.get 惰性恢复）。"""
+        """P0：bridge_owned SDK 会话不再走 send，直接 40911（driver 不支持）。"""
         from types import SimpleNamespace
         old_registry = self._backend.registry
+        old_is_native = api_sessions.is_native_session
         self._backend.registry = lambda: SimpleNamespace(
             get=lambda sid: SimpleNamespace(busy=True, _mode="auto"))
+        api_sessions.is_native_session = lambda sid: False
+
+        async def _run():
+            from bridge import operation_manager as om_mod
+            origin = om_mod.op_manager
+            om_mod.op_manager = om_mod.OperationManager(
+                db_path=Path(tempfile.mkdtemp()) / "ops.db",
+                broadcast_fn=lambda sid, ops: None)
+            try:
+                return await api_sessions.compact_session("s1")
+            finally:
+                await om_mod.op_manager.shutdown()
+                om_mod.op_manager = origin
+
         try:
-            res = asyncio.run(api_sessions.compact_session("s1"))
+            res = asyncio.run(_run())
         finally:
             self._backend.registry = old_registry
+            api_sessions.is_native_session = old_is_native
         self.assertEqual(res["code"], 40911)
-        self.assertIn("忙碌", res["msg"])
+        self.assertIn("不支持", res["msg"])
 
 
 class GetMessagesNoArchiveTest(unittest.TestCase):
@@ -206,6 +221,228 @@ class GetMessagesNoArchiveTest(unittest.TestCase):
         resp = asyncio.run(api_sessions.get_session("abc-123"))
         self.assertEqual(resp["data"]["usage"]["context_tokens"], 9028)
 
+
+
+class OperationManagerUnitTest(unittest.TestCase):
+    """P0 Wave 1：OperationManager 状态机 / 幂等 / WS 帧形。"""
+
+    def _mgr(self, runner=None, broadcast=None):
+        from bridge import operation_manager as om_mod
+        import tempfile
+        calls = []
+
+        from bridge.compact_drivers import CompactOutcome
+
+        async def _default_runner(session_id, op, emit):
+            calls.append(session_id)
+            await asyncio.sleep(0.01)
+            return CompactOutcome(
+                "succeeded", result={"tokensBefore": 10, "tokensAfter": 3})
+
+        db = Path(tempfile.mkdtemp()) / "operations.db"
+        mgr = om_mod.OperationManager(
+            db_path=db, broadcast_fn=broadcast or (lambda sid, ops: None),
+            runner=runner or _default_runner)
+        mgr._calls = calls
+        return mgr
+
+    def test_opmgr_state_machine_transitions(self):
+        mgr = self._mgr()
+        try:
+            op = mgr.create_operation("s-state", meta={"driver": "x"})
+
+            async def _run():
+                oid = op["operation_id"]
+                await mgr.update_state(oid, "queued")
+                await mgr.update_state(oid, "running")
+                done = await mgr.update_state(
+                    oid, "succeeded", result={"tokensAfter": 1})
+                self.assertEqual(done["state"], "succeeded")
+                # 终态不得跳回 running
+                with self.assertRaises(ValueError):
+                    await mgr.update_state(oid, "running")
+                # queued 不能直接 succeeded（必须经 running）
+                op2 = mgr.create_operation("s-state-2")
+                await mgr.update_state(op2["operation_id"], "queued")
+                with self.assertRaises(ValueError):
+                    await mgr.update_state(op2["operation_id"], "succeeded")
+                # unknown 只能改判终态，不能回 running
+                op3 = mgr.create_operation("s-state-3")
+                await mgr.update_state(op3["operation_id"], "queued")
+                await mgr.update_state(op3["operation_id"], "unknown")
+                with self.assertRaises(ValueError):
+                    await mgr.update_state(op3["operation_id"], "running")
+                fixed = await mgr.update_state(op3["operation_id"], "failed")
+                self.assertEqual(fixed["state"], "failed")
+        finally:
+            asyncio.run(mgr.shutdown())
+
+    def test_opmgr_idempotency_and_active_reuse(self):
+        mgr = self._mgr()
+        try:
+            async def _run():
+                # 同 session 无 key 活跃复用：底层任务只跑一次
+                a = await mgr.get_or_create_compact("s-idem")
+                b = await mgr.get_or_create_compact("s-idem")
+                self.assertEqual(a["operation_id"], b["operation_id"])
+                await asyncio.wait_for(
+                    mgr.get_terminal_future(a["operation_id"]), timeout=3)
+                self.assertEqual(len(mgr._calls), 1)
+                # 同 idempotency key 严格幂等（即使已成功）
+                c = await mgr.get_or_create_compact("s-idem-2", idempotency_key="k1")
+                await asyncio.wait_for(
+                    mgr.get_terminal_future(c["operation_id"]), timeout=3)
+                d = await mgr.get_or_create_compact("s-idem-2", idempotency_key="k1")
+                self.assertEqual(c["operation_id"], d["operation_id"])
+                self.assertEqual(d["state"], "succeeded")
+                self.assertEqual(len(mgr._calls), 2)
+                # unknown 未解决：复用且绝不启动新任务
+                e = mgr.create_operation("s-unknown")
+                await mgr.update_state(e["operation_id"], "queued")
+                await mgr.update_state(e["operation_id"], "unknown")
+                f = await mgr.get_or_create_compact("s-unknown")
+                self.assertEqual(f["operation_id"], e["operation_id"])
+                self.assertEqual(f["state"], "unknown")
+                self.assertEqual(len(mgr._calls), 2)
+            asyncio.run(_run())
+        finally:
+            asyncio.run(mgr.shutdown())
+
+    def test_opmgr_sequence_and_ws_ops_envelope(self):
+        from bridge import ws as ws_mod
+        from bridge import operation_manager as om_mod
+        mgr = self._mgr()
+        origin = om_mod.op_manager
+        om_mod.op_manager = mgr
+        sent = []
+
+        class FakeWs:
+            async def send_text(self, payload):
+                sent.append(json.loads(payload))
+
+        sid = "s-ws-seq"
+        sub = ws_mod.Sub(FakeWs(), "v2")
+        ws_mod.hub.subs[sid].append(sub)
+        try:
+            async def _run():
+                await ws_mod.hub.broadcast_session_ops(sid, [
+                    {"op": "operation.updated", "operationId": "op_a",
+                     "sessionId": sid, "kind": "compact", "state": "queued",
+                     "createdAt": "t0", "updatedAt": "t1", "error": None,
+                     "result": None},
+                ])
+                await ws_mod.hub.broadcast_session_ops(sid, [
+                    {"op": "operation.updated", "operationId": "op_a",
+                     "sessionId": sid, "kind": "compact", "state": "running",
+                     "createdAt": "t0", "updatedAt": "t2", "error": None,
+                     "result": None},
+                ])
+                await asyncio.sleep(0)
+            asyncio.run(_run())
+            self.assertTrue(sent)
+            frames = [f for f in sent if f.get("type") == "transcript.ops"]
+            self.assertEqual(len(frames), 2)
+            op0 = frames[0]["payload"]["ops"][0]
+            op1 = frames[1]["payload"]["ops"][0]
+            self.assertEqual(op0["op"], "operation.updated")
+            self.assertEqual(op0["operationId"], "op_a")
+            self.assertEqual(op0["sessionId"], sid)
+            self.assertLess(op0["sequence"], op1["sequence"])
+            self.assertIsInstance(op0["sequence"], int)
+            self.assertIn("createdAt", op0)
+            self.assertIn("updatedAt", op0)
+        finally:
+            ws_mod.hub.subs[sid].remove(sub)
+            om_mod.op_manager = origin
+            asyncio.run(mgr.shutdown())
+
+
+class CompactDriverWireObserverTest(unittest.TestCase):
+    """Kimi native 过渡终态观察器：只凭本次 wire 区间的
+    full_compaction.begin→complete/cancel 判终态（绝不假成功）。"""
+
+    def _run(self, events, tmp, cancel_exc=None):
+        import bridge.compact_drivers as cd
+
+        wire = tmp / "wire.jsonl"
+        wire.write_text("", encoding="utf-8")
+
+        def _fake_action(session_id, action):
+            if cancel_exc is not None:
+                raise cancel_exc
+            with wire.open("a", encoding="utf-8") as f:
+                for ev in events:
+                    f.write(json.dumps(ev) + "\n")
+            return 0, {"code": 0}
+
+        import bridge.kimi_native_proxy as knp
+        old_action = knp.run_session_action
+        old_wire = cd._wire_path_for
+        old_poll = cd._NATIVE_COMPACT_POLL_S
+        knp.run_session_action = _fake_action
+        cd._wire_path_for = lambda sid: wire
+        cd._NATIVE_COMPACT_POLL_S = 0.01
+
+        async def _emit(kind, payload):
+            return None
+
+        try:
+            return asyncio.run(cd.run_kimi_native_compact("s-wire", {}, _emit))
+        finally:
+            knp.run_session_action = old_action
+            cd._wire_path_for = old_wire
+            cd._NATIVE_COMPACT_POLL_S = old_poll
+
+    def test_opmgr_native_wire_success_and_cancel(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            ok = self._run([
+                {"type": "full_compaction.begin", "source": "manual"},
+                {"type": "full_compaction.complete",
+                 "result": {"tokensBefore": 9, "tokensAfter": 4,
+                            "compactedCount": 2}},
+            ], tmp)
+            self.assertEqual(ok.state, "succeeded")
+            self.assertEqual(ok.result["tokensAfter"], 4)
+
+            bad = self._run([
+                {"type": "full_compaction.begin", "source": "manual"},
+                {"type": "full_compaction.cancel",
+                 "error": {"code": "compaction.failed",
+                           "message": "APIProviderRateLimitError: 429",
+                           "cause": {"code": "provider.rate_limit"}}},
+            ], tmp)
+            self.assertEqual(bad.state, "failed")
+            self.assertIn("APIProviderRateLimitError", bad.error["message"])
+            self.assertEqual(bad.error["providerCode"], "provider.rate_limit")
+
+            # cancel 无 error → cancelled（不是 failed）
+            cancelled = self._run([
+                {"type": "full_compaction.begin"},
+                {"type": "full_compaction.cancel"},
+            ], tmp)
+            self.assertEqual(cancelled.state, "cancelled")
+
+    def test_opmgr_native_unsupported_sdk(self):
+        import bridge.compact_drivers as cd
+        import bridge.backend as backend_mod
+        import bridge.api_sessions as api_sessions_mod
+        old_kimi, old_codex = backend_mod.is_kimi, backend_mod.is_codex
+        old_native = api_sessions_mod.is_native_session
+        backend_mod.is_kimi = lambda: True
+        backend_mod.is_codex = lambda: False
+        api_sessions_mod.is_native_session = lambda sid: False
+
+        async def _emit(kind, payload):
+            return None
+
+        try:
+            out = asyncio.run(cd.run_compact_for_session("s-sdk", {}, _emit))
+        finally:
+            backend_mod.is_kimi, backend_mod.is_codex = old_kimi, old_codex
+            api_sessions_mod.is_native_session = old_native
+        self.assertEqual(out.state, "failed")
+        self.assertEqual(out.error["code"], "driver.capability_unsupported")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

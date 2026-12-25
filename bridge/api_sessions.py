@@ -9,7 +9,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Body, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import backend, jsonl_store, session_meta
@@ -1574,60 +1574,175 @@ def _compact_notice(session_id: str, prior: str) -> dict:
             "notice": notice}
 
 
-@router.post("/sessions/{session_id}:compact")
-async def compact_session(session_id: str):
-    """以一次性 headless 进程跑 /compact。
+# 旧客户端同步等待窗口（测试可 monkeypatch 缩短）
+_COMPACT_SYNC_WAIT_S = 25.0
 
-    CMP-UX-20260808-2（B 档产品语义）：压缩是独立 turn，压缩后不自动续接
-    被打断的工作。压缩前若有活跃工作，响应 data 带 `prior_work_interrupted`
-    + `notice`，由客户端显式提示用户重新指示——不再静默中断。
+# P0 合同纠偏后：40910=空历史/无事可压；40912=会话忙碌/压缩冲突；
+# 40911=Driver 不支持；40913=外部占用；40990=超时；40991=失败；40992=unknown
+_COMPACT_CODE_UNSUPPORTED = 40911
+_COMPACT_CODE_NO_WORK = 40910
+_COMPACT_CODE_OCCUPIED = 40913
+_COMPACT_CODE_CONFLICT = 40912
+_COMPACT_CODE_PENDING = 40990
+_COMPACT_CODE_FAILED = 40991
+_COMPACT_CODE_UNKNOWN = 40992
+
+
+def _compact_failed_code(error: dict | None) -> int:
+    """CompactOutcome.error → 数字业务码（严格整数）。"""
+    code = str((error or {}).get("code") or "")
+    msg = str((error or {}).get("message") or "")
+    low = msg.lower()
+    if code == "driver.capability_unsupported":
+        return _COMPACT_CODE_UNSUPPORTED
+    if (code in ("compact.no_work", "compact.empty_history")
+            or "no messages to compact" in low
+            or "not enough messages to compact" in low):
+        return _COMPACT_CODE_NO_WORK
+    if (code in ("compact.conflict", "session.busy")
+            or "a compaction is already running" in low):
+        return _COMPACT_CODE_CONFLICT
+    if code == "session.occupied" or "session.occupied" in low:
+        return _COMPACT_CODE_OCCUPIED
+    return _COMPACT_CODE_FAILED
+
+
+def _compact_base_data(op: dict) -> dict:
+    return {
+        "operationId": op["operation_id"],
+        "kind": op["kind"],
+        "state": op["state"],
+        "sessionId": op["session_id"],
+    }
+
+
+def _compact_success_data(op: dict, prior: str) -> dict:
+    data = _compact_base_data(op)
+    result = op.get("result") or {}
+    for key in ("tokensBefore", "tokensAfter", "compactedCount"):
+        if result.get(key) is not None:
+            data[key] = result[key]
+    if prior:
+        data.update(_compact_notice(op["session_id"], prior))
+    return data
+
+
+def _compact_terminal_response(op: dict, prior: str) -> dict:
+    state = op["state"]
+    if state == "succeeded":
+        return envelope(_compact_success_data(op, prior))
+    if state == "cancelled":
+        err_msg = ((op.get("error") or {}).get("message")
+                   or "操作被取消，未产生压缩结果")
+        return envelope(_compact_base_data(op), code=_COMPACT_CODE_FAILED,
+                        msg="压缩已取消：" + err_msg)
+    if state == "unknown":
+        return envelope(_compact_base_data(op), code=_COMPACT_CODE_UNKNOWN,
+                        msg="压缩结果暂无法确认，请检查会话状态")
+    # failed（含兜底未知终态）
+    error = op.get("error") or {}
+    return envelope(_compact_base_data(op),
+                    code=_compact_failed_code(error),
+                    msg=str(error.get("message") or "压缩失败"))
+
+
+async def _compact_sync_wait(op: dict) -> dict:
+    """旧客户端：shield 等待终态；HTTP 超时绝不取消后台 compact task。
+
+    等到的 Future 结果为“已终结”快照（终态或 unknown）；unknown 由
+    `_compact_terminal_response` 映射 40992，不再二次等待。
     """
-    import asyncio
-    from .claude_proc import CLAUDE_BIN
-    prior = await _compact_prior_work(session_id)
-    if backend.is_codex():
-        await backend.compact(session_id)
-        return envelope(_compact_notice(session_id, prior) if prior else {})
-    if backend.is_kimi():
-        # NATIVE-ACTIONS 2026-12-07：native 会话转发原生 :compact（实测
-        # 原生支持，wire 落 full_compaction.begin/complete 痕迹——owner
-        # 实测 /compact 不可用的根治）。
-        if is_native_session(session_id):
-            from . import kimi_native_proxy
-            _parsed, err = await _native_action_call(
-                session_id, "compact",
-                lambda: kimi_native_proxy.run_session_action(
-                    session_id, "compact"))
-            if err is not None:
-                return err
-            return envelope(_compact_notice(session_id, prior) if prior else {})
-        # SDK 会话（bridge_owned）：把 "/compact" 走标准 prompt 路径送入
-        # soul（2026-12-08——此前显式 40911「不支持」，app /compact 全被
-        # 拒）。soul.run 内部对斜杠命令有原生分发且 wire 上下文齐备；
-        # 直连 compact_context 会报 "Wire is expected to be set"（实测）。
-        sess = _registry().get(session_id)
-        if getattr(sess, "busy", False):
-            return envelope({}, code=40911, msg="会话忙碌中，稍后再 /compact")
+    from .operation_manager import op_manager
+    fut = op_manager.get_terminal_future(op["operation_id"])
+    final = op
+    if fut is not None:
+        if fut.done():
+            try:
+                final = await fut
+            except Exception:
+                final = op_manager.get_operation(op["operation_id"]) or op
+        else:
+            try:
+                final = await asyncio.wait_for(asyncio.shield(fut),
+                                               timeout=_COMPACT_SYNC_WAIT_S)
+            except asyncio.TimeoutError:
+                cur = op_manager.get_operation(op["operation_id"]) or op
+                return envelope(
+                    _compact_base_data(cur), code=_COMPACT_CODE_PENDING,
+                    msg=(f"压缩已受理，正在后台执行，完成后请留意会话状态"
+                         f"（操作ID: {cur['operation_id']}）"))
+            except Exception as exc:  # noqa: BLE001
+                log.exception("compact sync wait failed for %s",
+                              op["operation_id"])
+                cur = op_manager.get_operation(op["operation_id"]) or op
+                return envelope(_compact_base_data(cur),
+                                code=_COMPACT_CODE_FAILED,
+                                msg=str(exc) or "压缩失败")
+    # 以数据库最新状态为准（Future 可能携带旧 unknown → 终态改判）
+    latest = op_manager.get_operation(final["operation_id"]) or final
+    prior = ""
+    if latest["state"] == "succeeded":
         try:
-            cfg = getattr(sess._handle, "cfg", None) or (
-                "", getattr(sess, "_mode", None) or "auto")
-            status = await sess.send(
-                [{"type": "text", "text": "/compact"}],
-                cfg[0], False, cfg[1])
-        except Exception as e:
-            return envelope({}, code=50001, msg=f"compact 失败:{e}")
-        if status not in ("running", "queued"):
-            return envelope({}, code=50001, msg=f"compact 未受理:{status}")
-        return envelope(_compact_notice(session_id, prior) if prior else {})
-    if not jsonl_store.find_session_file(session_id):
-        return envelope({}, code=40910, msg="空历史无法 compact")
-    from .cred_sync import spawn_cli_env
-    proc = await asyncio.create_subprocess_exec(
-        CLAUDE_BIN, "-p", "/compact", "--resume", session_id,
-        env=spawn_cli_env(),
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-    await proc.wait()
-    return envelope(_compact_notice(session_id, prior) if prior else {})
+            prior = await _compact_prior_work(latest["session_id"])
+        except Exception:
+            prior = ""
+    return _compact_terminal_response(latest, prior)
+
+
+@router.post("/sessions/{session_id}:compact")
+async def compact_session(session_id: str, request: Request = None,
+                          body: dict = Body(default=None)):
+    """压缩上下文（P0 Wave 1：OperationManager + CompactDriver）。
+
+    - `Prefer: respond-async` 或 body `{"async": true}` → 立即返回 operationId
+    - 旧客户端：25s 同步窗口 + asyncio.shield（超时返回 HTTP 200/40990）
+    - 业务失败统一 HTTP 200 + 数字 code（40910/40911/40912/40913/40990/
+      40991/40992），绝不假成功
+    """
+    if not isinstance(body, dict):
+        body = {}
+    prefer = ""
+    if request is not None:
+        prefer = request.headers.get("Prefer", "") or ""
+    async_req = ("respond-async" in prefer.lower()) or (body.get("async") is True)
+    idem = ""
+    if request is not None:
+        idem = (request.headers.get("Idempotency-Key", "") or "").strip()
+    if not idem:
+        idem = str(body.get("idempotencyKey") or "").strip()
+
+    from .operation_manager import op_manager
+    op = await op_manager.get_or_create_compact(
+        session_id, kind="compact", idempotency_key=idem or None)
+
+    if async_req:
+        return envelope(_compact_base_data(op))
+
+    if op["state"] in ("unknown", "succeeded", "failed", "cancelled"):
+        prior = ""
+        if op["state"] == "succeeded":
+            try:
+                prior = await _compact_prior_work(session_id)
+            except Exception:
+                prior = ""
+        return _compact_terminal_response(op, prior)
+
+    return await _compact_sync_wait(op)
+
+
+@router.get("/sessions/{session_id}/operations/{operation_id}")
+async def get_session_operation(session_id: str, operation_id: str):
+    """Operation 查询（账本代理白名单内：/api/v1/sessions/...）。"""
+    from .operation_manager import op_manager
+    op = op_manager.get_operation(operation_id)
+    if op is None or op["session_id"] != session_id:
+        return envelope({}, code=40404, msg="操作不存在")
+    data = _compact_base_data(op)
+    data["error"] = op.get("error")
+    data["result"] = op.get("result")
+    data["createdAt"] = op.get("created_at")
+    data["updatedAt"] = op.get("updated_at")
+    return envelope(data)
 
 
 @router.post("/sessions/{session_id}:archive")
