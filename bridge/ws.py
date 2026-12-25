@@ -293,6 +293,7 @@ async def ws_endpoint(ws: WebSocket):
                 subs.append(sub)
                 await ws.send_text(json.dumps(
                     {"type": "ack", "id": msg.get("id"), "code": 0}))
+                _ensure_native_subscribed(session_id)
                 await _send_reset(ws, session_id)
             elif mtype == "subscribe_v3":
                 session_id = (msg.get("payload") or {}).get("session_id", "")
@@ -325,6 +326,7 @@ async def _handle_subscribe_v3(ws: WebSocket, sub: Sub, session_id: str,
             return
         replay = events
         replay_from = int(after_seq)
+    _ensure_native_subscribed(session_id)
     sub.cursor = log.high_watermark
     sub.live = False  # 回放期间广播只进 outbox（无竞态窗口）
     await ws.send_text(json.dumps(
@@ -403,6 +405,12 @@ async def _send_operation_snapshot(ws: WebSocket, session_id: str) -> None:
     ops = list(snap.get("operations") or [])
     for key in ("status", "usage"):
         item = snap.get(key)
+        if item is None and key == "usage":
+            try:
+                from . import kimi_native_ws
+                item = kimi_native_ws.get_cached_usage(session_id)
+            except Exception:
+                item = None
         if item:
             ops.append(dict(item))
     if not ops:
@@ -422,5 +430,16 @@ async def _send_operation_snapshot(ws: WebSocket, session_id: str) -> None:
         await ws.send_text(json.dumps(
             {"type": "transcript.ops", "payload": {"ops": ops}},
             ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def _ensure_native_subscribed(session_id: str) -> None:
+    try:
+        from . import backend as _b
+        if not _b.is_kimi():
+            return
+        from . import kimi_native_ws
+        kimi_native_ws.ensure_subscribed(session_id)
     except Exception:
         pass

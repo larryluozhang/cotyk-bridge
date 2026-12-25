@@ -25,6 +25,9 @@ log = logging.getLogger("uvicorn")
 # 测试可 monkeypatch 的节奏参数
 _NATIVE_COMPACT_OBSERVE_S = 240.0
 _NATIVE_COMPACT_POLL_S = 0.5
+_KIMI_COMPACT_TIMEOUT_S = 240.0
+_KIMI_SUBMIT_UNCERTAIN_WINDOW_S = 60.0
+_COMPACT_CONVERGE_WINDOW_S = 2.0
 _CLAUDE_COMPACT_TIMEOUT_S = 180.0
 _CODEX_COMPACT_TIMEOUT_S = 180.0
 
@@ -145,88 +148,676 @@ def _native_error_outcome(exc: Exception) -> CompactOutcome:
     from . import kimi_native_proxy
     parsed = (getattr(exc, "parsed", None) or {}) if isinstance(
         exc, kimi_native_proxy.NativeProxyError) else {}
-    msg = str(parsed.get("msg") or getattr(exc, "detail", "") or exc)
+    if not isinstance(parsed, dict):
+        parsed = {}
+    msg = str(parsed.get("msg") or parsed.get("message")
+              or getattr(exc, "detail", "") or exc or "")
+    code = parsed.get("code")
+    return _native_reject_outcome(code, msg, exc)
+
+
+def _native_reject_outcome(code, msg: str, exc: Exception | None = None) -> CompactOutcome:
+    msg = str(msg or "")
     low = msg.lower()
+    if "no messages to compact" in low or "not enough messages to compact" in low:
+        return CompactOutcome("failed", _error("compact.no_work", msg))
     if "already running" in low or "compaction is already" in low:
         return CompactOutcome("failed", _error("compact.conflict", msg))
-    if "no messages" in low or "not enough" in low:
-        return CompactOutcome("failed", _error("compact.no_work", msg))
-    if "session.occupied" in low or "in use by another client" in low:
+    if (code in (40931, 40932) or "session.occupied" in low
+            or "occupied" in low or "in use by another client" in low):
         return CompactOutcome("failed", _error("session.occupied", msg))
-    if isinstance(exc, kimi_native_proxy.NativeProxyError) and exc.status is None:
-        return CompactOutcome("failed", _error(
-            "provider.compaction_failed", f"原生服务不可达：{msg}"))
-    return CompactOutcome("failed", _error("provider.compaction_failed", msg))
+    if code == 40901:
+        return CompactOutcome("failed", _error("session.busy", msg))
+    if code == 40910 and "no messages" in low:
+        return CompactOutcome("failed", _error("compact.no_work", msg))
+    return CompactOutcome(
+        "failed",
+        _error("provider.compaction_failed", msg or "compact rejected"))
 
 
-async def run_kimi_native_compact(session_id: str, op: dict, emit) -> CompactOutcome:
-    """Wave 1 过渡终态：wire.jsonl offset 增量观察 full_compaction.*。"""
-    from . import kimi_native_proxy
+def _item_from_event(ev: dict) -> dict | None:
+    if not isinstance(ev, dict):
+        return None
+    it = ev.get("item")
+    if isinstance(it, dict):
+        return it
+    if ev.get("kind") == "compaction" or (ev.get("type") == "system" and ev.get("kind")):
+        return ev
+    return None
+
+
+def _item_error_parts(it: dict) -> tuple[str, str | None]:
+    err = it.get("error")
+    msg = ""
+    pcode = None
+    if isinstance(err, dict):
+        msg = str(err.get("message") or err.get("msg") or "").strip()
+        pcode = err.get("code") or err.get("providerCode") or None
+        if not pcode and isinstance(err.get("cause"), dict):
+            pcode = err["cause"].get("code")
+    elif isinstance(err, str):
+        msg = err.strip()
+    if not msg:
+        msg = str(it.get("outcome") or "compaction failed")
+    return msg, (str(pcode) if pcode else None)
+
+
+def _parse_ts(value) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        v = float(value)
+        return v / 1000.0 if v > 1e11 else v
+    if isinstance(value, str) and value.strip():
+        from datetime import datetime, timezone
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _collect_turn_item_ids(turns) -> set[str]:
+    ids: set[str] = set()
+    if isinstance(turns, dict):
+        turns = turns.get("turns") or []
+    if not isinstance(turns, list):
+        return ids
+    for t in turns:
+        if not isinstance(t, dict):
+            continue
+        items = t.get("items")
+        if items is None and t.get("kind") == "compaction":
+            items = [t]
+        for it in items or []:
+            if isinstance(it, dict) and it.get("kind") == "compaction":
+                iid = it.get("item_id") or it.get("id")
+                if iid:
+                    ids.add(str(iid))
+    return ids
+
+
+async def _set_compact_progress(op: dict, state: str, emit, meta: dict) -> None:
+    op_id = op.get("operation_id") if isinstance(op, dict) else None
+    cur_state = op.get("state") if isinstance(op, dict) else None
+    updated = False
+    if op_id:
+        try:
+            from . import operation_manager
+            mgr = operation_manager.op_manager
+            cur = mgr.get_operation(op_id) or {}
+            cur_state = cur.get("state", cur_state)
+            await mgr.update_state(op_id, state, meta_patch=dict(meta))
+            updated = True
+        except Exception:
+            updated = False
+    if isinstance(op, dict) and not updated:
+        op["meta"] = {**(op.get("meta") or {}), **meta}
+    if not updated and op_id:
+        try:
+            from . import operation_manager
+            mgr = operation_manager.op_manager
+            if mgr.get_operation(op_id) is not None:
+                await mgr.patch_meta(op_id, {**meta, "nativeState": state})
+                updated = True
+        except Exception:
+            pass
+    if emit is not None and (not updated or state == "queued"):
+        await _emit_meta(emit, dict(meta) if updated else {**meta, "nativeState": state})
+
+
+async def run_kimi_native_compact(session_id: str, op: dict,
+                                  emit=None) -> CompactOutcome:
+    """Kimi native 压缩终态 Driver：WS 结构化事件为主 + wire.jsonl 增量兜底。
+
+    保持 W1 三参数签名 ``(session_id, op, emit)``（emit 可空）。
+    """
+    from . import kimi_native_proxy, kimi_native_ws
+    from . import native_turn_events as nte
+
+    op = op if isinstance(op, dict) else {}
+    op_meta = op.get("meta") if isinstance(op.get("meta"), dict) else {}
+
+    try:
+        kimi_native_ws.ensure_subscribed(session_id)
+    except Exception:
+        log.debug("ensure_subscribed failed for %s", session_id, exc_info=True)
+
+    # 1) 基线：WS 缓存 + list_turns + wire (inode, offset0)
+    baseline_ids: set[str] = set()
+    try:
+        for it in kimi_native_ws.get_cached_compaction_items(session_id) or []:
+            iid = it.get("item_id") or it.get("id") if isinstance(it, dict) else None
+            if iid:
+                baseline_ids.add(str(iid))
+    except Exception:
+        pass
+    try:
+        turns = await asyncio.wait_for(
+            asyncio.to_thread(kimi_native_proxy.list_turns, session_id),
+            timeout=3.0)
+        baseline_ids.update(_collect_turn_item_ids(turns))
+    except Exception:
+        log.debug("list_turns baseline unavailable for %s", session_id)
+
     wire = _wire_path_for(session_id)
     stat = _wire_stat(wire) if wire else None
     inode, offset0 = stat if stat else (None, 0)
-    await _emit_meta(emit, {
+    started_at = time.time()
+    wire_offset = offset0
+
+    base_meta = {
         "driver": "kimi-native",
         "wire_path": str(wire) if wire else None,
         "wire_inode": inode,
         "offset0": offset0,
-        "startedAt": time.time(),
-    })
+        "startedAt": started_at,
+        "baseline_item_ids": sorted(baseline_ids),
+    }
+    await _emit_meta(emit, base_meta)
+
+    # 先订阅事件队列再发起压缩，避免提交与订阅之间漏帧
+    q = None
     try:
-        await asyncio.to_thread(
-            kimi_native_proxy.run_session_action, session_id, "compact")
-    except Exception as exc:  # NativeProxyError / 网络 / 超时
-        return _native_error_outcome(exc)
+        q = kimi_native_ws.subscribe_compact_events(session_id)
+    except Exception:
+        q = None
 
-    if wire is None:
-        return CompactOutcome(
-            "unknown",
-            _error("driver.compact_unconfirmed",
-                   "未找到会话 wire.jsonl，无法确认压缩终态"))
+    async def _cleanup_queue() -> None:
+        if q is not None:
+            try:
+                kimi_native_ws.unsubscribe_compact_events(session_id, q)
+            except Exception:
+                pass
 
-    offset = offset0
-    deadline = asyncio.get_running_loop().time() + _NATIVE_COMPACT_OBSERVE_S
-    seen_begin = False
-    while True:
-        _evs, offset = _read_new_lines(wire, offset)
-        for ev in _evs:
-            etype = ev.get("type")
-            if etype == "full_compaction.begin":
-                if seen_begin:
+    # 2) 发起压缩
+    prompt_id = op.get("operation_id") or op_meta.get("operation_id")
+    payload: dict = {}
+    if prompt_id:
+        payload["prompt_id"] = str(prompt_id)
+    instruction = op_meta.get("instruction") or op.get("instruction")
+    if isinstance(instruction, str) and instruction.strip():
+        payload["instruction"] = instruction
+
+    submit_uncertain = False
+    in_queue = False
+    native_prompt_id = None
+    try:
+        if payload:
+            try:
+                res = await asyncio.to_thread(
+                    kimi_native_proxy.run_session_action,
+                    session_id, "compact", payload)
+            except TypeError:
+                res = await asyncio.to_thread(
+                    kimi_native_proxy.run_session_action,
+                    session_id, "compact")
+        else:
+            res = await asyncio.to_thread(
+                kimi_native_proxy.run_session_action, session_id, "compact")
+        parsed = res[1] if isinstance(res, tuple) and len(res) > 1 else (
+            res if isinstance(res, dict) else {})
+        if not isinstance(parsed, dict):
+            parsed = {}
+        code = parsed.get("code", 0)
+        if code not in (0, None):
+            msg = str(parsed.get("msg") or parsed.get("message") or "")
+            return _native_reject_outcome(code, msg)
+        data = parsed.get("data") if isinstance(parsed.get("data"), dict) else {}
+        native_prompt_id = data.get("prompt_id")
+        if data.get("accepted_as") == "queue":
+            in_queue = True
+            target_state = "queued"
+            meta_patch = {
+                "in_queue": True,
+                "native_prompt_id": native_prompt_id,
+                "accepted_as": "queue",
+            }
+        else:
+            target_state = "running"
+            meta_patch = {
+                "in_queue": False,
+                "native_prompt_id": native_prompt_id,
+                "accepted_as": data.get("accepted_as") or "compact",
+            }
+        await _set_compact_progress(op, target_state, emit, meta_patch)
+    except Exception as exc:  # noqa: BLE001
+        from . import kimi_native_proxy as knp
+        parsed = getattr(exc, "parsed", None) if isinstance(
+            exc, knp.NativeProxyError) else None
+        if isinstance(exc, knp.NativeProxyError) and exc.status is None and not (
+                isinstance(parsed, dict) and parsed.get("code") not in (0, None)):
+            submit_uncertain = True
+            await _emit_meta(emit, {"submit_uncertain": True, "in_queue": False})
+        elif isinstance(parsed, dict) and parsed:
+            msg = str(parsed.get("msg") or getattr(exc, "detail", "") or exc)
+            return _native_reject_outcome(parsed.get("code"), msg, exc)
+        elif isinstance(exc, knp.NativeProxyError):
+            return _native_error_outcome(exc)
+        else:
+            msg = str(exc or "compact submit failed")
+            return CompactOutcome("failed", _error("provider.compaction_failed", msg))
+
+    # 3) 并发观察 WS 事件 + wire 增量
+    loop = asyncio.get_running_loop()
+    timeout_s = float(_KIMI_COMPACT_TIMEOUT_S)
+    deadline = loop.time() + timeout_s
+    uncertain_deadline = started_at + _KIMI_SUBMIT_UNCERTAIN_WINDOW_S
+    window_s = float(_COMPACT_CONVERGE_WINDOW_S)
+
+    begin_seen = False
+    begin_seen_at: float | None = None
+    saw_pending_nonempty = False
+    seen_agent_frame = False
+    cancel_notice_at: float | None = None
+    cancel_source: str | None = None
+    pending_cleared_at: float | None = None
+    wire_inconsistent = False
+    ended_items: dict[str, tuple[dict, float]] = {}
+    new_running_ids: set[str] = set()
+    error_notices: list[tuple[float, dict]] = []
+
+    def _item_is_new(it: dict, from_snapshot: bool, ev_recv: float) -> bool:
+        iid = it.get("item_id") or it.get("id")
+        if iid is not None and str(iid) in baseline_ids:
+            return False
+        if from_snapshot:
+            cts = _parse_ts(it.get("created_at"))
+            if cts is not None and cts < started_at - 5.0:
+                return False
+        return True
+
+    def _ingest_ws_event(ev: dict) -> None:
+        nonlocal begin_seen, begin_seen_at, saw_pending_nonempty
+        nonlocal cancel_notice_at, cancel_source, pending_cleared_at, seen_agent_frame
+        if not isinstance(ev, dict):
+            return
+        recv = float(ev.get("received_at") or time.time())
+        if recv < started_at - 0.2:
+            return
+        ev_type = ev.get("event_type")
+        if ev_type == "agent" or ev.get("type") == "agent":
+            seen_agent_frame = True
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else ev
+            compacting = bool(data.get("compacting", ev.get("compacting", False)))
+            pending = data.get("pending_compaction",
+                               ev.get("pending_compaction"))
+            if isinstance(pending, dict) and pending:
+                saw_pending_nonempty = True
+                pending_cleared_at = None
+            if compacting:
+                if not begin_seen:
+                    begin_seen_at = recv
+                begin_seen = True
+                pending_cleared_at = None
+            elif in_queue and not begin_seen and not pending:
+                if pending_cleared_at is None:
+                    pending_cleared_at = recv
+            return
+
+        if ev_type == "item" or "item" in ev or ev.get("kind") == "compaction":
+            it = _item_from_event(ev)
+            if not it or it.get("kind") != "compaction":
+                return
+            from_snap = bool(ev.get("from_snapshot"))
+            if not _item_is_new(it, from_snap, recv):
+                return
+            iid = str(it.get("item_id") or it.get("id") or f"_anon_{id(it)}")
+            status = it.get("status")
+            outcome = it.get("outcome")
+            if status == "running" or (not outcome and status != "ended"):
+                new_running_ids.add(iid)
+                if not begin_seen:
+                    begin_seen_at = recv
+                begin_seen = True
+                return
+            if status == "ended" or outcome:
+                ended_items[iid] = (it, recv)
+            return
+
+        if ev_type == "notice" or "notice" in ev:
+            notice = ev.get("notice") if isinstance(ev.get("notice"), dict) else ev
+            ncode = notice.get("code")
+            level = notice.get("level")
+            if ncode == "compaction.cancelled":
+                if cancel_notice_at is None:
+                    cancel_notice_at = recv
+                    cancel_source = "notice"
+            elif level == "error":
+                title = str(notice.get("title") or notice.get("detail") or "").strip()
+                if title:
+                    error_notices.append((recv, notice))
+            return
+
+    def _drain_queue() -> None:
+        if q is None:
+            return
+        while True:
+            try:
+                ev = q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            except Exception:
+                break
+            _ingest_ws_event(ev)
+
+    # 若订阅前已有基线后立刻到达的缓存事件（极少见），只补 WS 缓存的 agent 状态
+    try:
+        _ingest_ws_event_now = kimi_native_ws.get_agent_state(session_id)
+        # 不直接用缓存 compacting=False 推断排队取消，只缓存 pending/compacting True 证据
+        if isinstance(_ingest_ws_event_now, dict) and _ingest_ws_event_now.get("compacting"):
+            begin_seen = True
+            begin_seen_at = started_at
+    except Exception:
+        pass
+
+    wire_records: list[dict] = []
+    last_wire_poll = 0.0
+
+    def _poll_wire() -> None:
+        nonlocal wire_offset, wire_inconsistent, begin_seen, begin_seen_at
+        nonlocal cancel_notice_at, cancel_source
+        nonlocal last_wire_poll
+        if wire is None:
+            last_wire_poll = loop.time()
+            return
+        win = nte.read_compaction_window(wire, wire_offset, inode)
+        wire_offset = int(win.get("next_offset") or wire_offset)
+        if win.get("inconsistent"):
+            wire_inconsistent = True
+            return
+        recs = win.get("records") or []
+        if recs:
+            wire_records.extend(recs)
+            for r in recs:
+                rt = r.get("type")
+                if rt == "full_compaction.begin":
+                    if not begin_seen:
+                        begin_seen_at = time.time()
+                    begin_seen = True
+            # 增量 wire 直接评估「本次新增片段」配对
+            ev = nte.evaluate_compact_records(wire_records)
+            if ev.get("state") == "failed":
+                # wire 带 error 的 cancel 是明确失败证据（立即存为 error_notices 供统一裁决）
+                err = ev.get("error") or {}
+                error_notices.append((
+                    time.time(),
+                    {"level": "error", "title": err.get("message") or "",
+                     "code": err.get("providerCode") or "compaction.failed",
+                     "_from_wire": True}))
+            elif ev.get("state") == "cancelled":
+                if cancel_notice_at is None:
+                    cancel_notice_at = time.time()
+                    cancel_source = "wire"
+
+    def _find_failed_evidence() -> CompactOutcome | None:
+        # 优先取 failed/interrupted item 的 error.message（最干净）
+        for iid, (it, rtime) in list(ended_items.items()):
+            outcome = it.get("outcome")
+            if outcome in ("failed", "interrupted") or (it.get("error") and outcome != "completed"):
+                msg, pcode = _item_error_parts(it)
+                if not pcode:
+                    for rtime2, n in error_notices:
+                        if abs(rtime2 - rtime) <= window_s and n.get("code"):
+                            pcode = str(n.get("code"))
+                            break
+                return CompactOutcome("failed", _error("provider.compaction_failed", msg, pcode))
+        if error_notices:
+            # 优先非 compaction.cancelled 的真实 error notice
+            cand = [n for _, n in error_notices if n.get("code") != "compaction.cancelled"]
+            use = cand[-1] if cand else error_notices[-1][1]
+            title = str(use.get("title") or use.get("detail") or "compaction failed")
+            pcode = use.get("code")
+            return CompactOutcome(
+                "failed",
+                _error("provider.compaction_failed", title,
+                       str(pcode) if pcode else None))
+        return None
+
+    def _check_cancel_window(now: float) -> CompactOutcome | None:
+        nonlocal pending_cleared_at
+        if cancel_notice_at is not None and (now - cancel_notice_at) >= window_s:
+            msg = ("压缩已取消" if cancel_source != "wire" else "Compaction cancelled")
+            return CompactOutcome("cancelled", _error("operation.cancelled", msg))
+        if (in_queue and not begin_seen and pending_cleared_at is not None
+                and (now - pending_cleared_at) >= window_s):
+            return CompactOutcome(
+                "cancelled",
+                _error("operation.cancelled", "排队中的压缩已取消或被自动压缩合并跳过"))
+        return None
+
+    try:
+        # 先用基线后已到达但尚未消费的队列事件初始化
+        _drain_queue()
+        while True:
+            _drain_queue()
+            now_wall = time.time()
+            now_loop = loop.time()
+
+            # 1) 成功：基线外新 ended item outcome=completed（立即裁决）
+            completed_items = [
+                (it, t) for _, (it, t) in ended_items.items()
+                if it.get("outcome") == "completed"
+                and not (it.get("status") and it.get("status") != "ended")
+            ]
+            distinct_new_ids = set(ended_items.keys())
+            if len(distinct_new_ids) >= 2 and len(completed_items) >= 1:
+                outcomes = {(it.get("outcome") or "") for it, _ in
+                            (ended_items[k] for k in distinct_new_ids)}
+                if len(outcomes) > 1:
                     return CompactOutcome(
                         "unknown",
-                        _error("driver.compact_unconfirmed",
-                               "wire 区间出现第二个 full_compaction.begin，无法配对"))
-                seen_begin = True
-            elif etype == "full_compaction.complete":
-                if not seen_begin:
-                    continue
-                return CompactOutcome("succeeded", result=_compaction_result(ev))
-            elif etype == "full_compaction.cancel":
-                if not seen_begin:
-                    continue
-                return _cancel_outcome(ev)
-        # inode 变化或文件被截断 → 无法续读，诚实 unknown
-        cur = _wire_stat(wire)
-        if cur is not None:
-            cur_inode, cur_size = cur
-            if inode is not None and cur_inode != inode:
+                        _error("compact.pairing_ambiguous",
+                               "同一观察窗口出现多个不同新压缩结果，无法确认归属"))
+            if completed_items:
+                # 若也有同时到达的明确 error notice / failed item（前序残留过滤后），先检查
+                completed_items.sort(key=lambda x: x[1])
+                it = completed_items[-1][0]
+                if it.get("tokens_after") is not None and isinstance(
+                        it.get("tokens_after"), int) and it["tokens_after"] > 0:
+                    await _emit_meta(emit, {"contextTokens": it["tokens_after"]})
+                return CompactOutcome("succeeded", result={
+                    "tokensBefore": it.get("tokens_before"),
+                    "tokensAfter": it.get("tokens_after"),
+                    "compactedCount": it.get("compacted_count"),
+                })
+
+            # 2) 失败：failed item / error notice / wire cancel error
+            fail = _find_failed_evidence()
+            if fail is not None:
+                # 若是孤立的 error notice 且刚到达不足极短窗口，立即判 failed（error 证据已明确）
+                return fail
+
+            # 3) wire 评估（兜底成功 / 歧义）
+            if wire_records:
+                wev = nte.evaluate_compact_records(wire_records)
+                wstate = wev.get("state")
+                if wstate == "succeeded" and not error_notices and not cancel_notice_at:
+                    return CompactOutcome("succeeded", result=wev.get("result"))
+                if wstate == "pairing_ambiguous" and not kimi_native_ws.is_ws_connected():
+                    return CompactOutcome(
+                        "unknown",
+                        wev.get("error") or _error(
+                            "compact.pairing_ambiguous", "wire 压缩配对歧义"))
+
+            # 4) 取消汇聚窗口（2.0s 无 error 才判 cancelled）
+            c_out = _check_cancel_window(now_wall)
+            if c_out is not None:
+                return c_out
+
+            # 5) wire 不一致且 WS 不可用 → unknown
+            if wire_inconsistent and not kimi_native_ws.is_ws_connected():
                 return CompactOutcome(
                     "unknown",
-                    _error("driver.compact_unconfirmed",
-                           "wire.jsonl inode 变化，无法续读压缩区间"))
-            if cur_size < offset:
+                    _error("compact.pairing_ambiguous",
+                           "wire.jsonl inode 变化或被截断，且原生 WS 不可用，无法确认终态"))
+
+            # 6) submit 网络不确定 60s 无任何 begin/compacting/item 证据 → unknown
+            if submit_uncertain and not begin_seen and not ended_items and now_wall >= uncertain_deadline:
                 return CompactOutcome(
                     "unknown",
-                    _error("driver.compact_unconfirmed",
-                           "wire.jsonl 被截断，无法续读压缩区间"))
-        now = asyncio.get_running_loop().time()
-        if now >= deadline:
+                    _error("compact.unknown_timeout",
+                           "原生压缩提交超时且 60s 内未观察到压缩开始证据"))
+
+            # 7) 总超时
+            if now_loop >= deadline:
+                return CompactOutcome(
+                    "unknown",
+                    _error("compact.unknown_timeout",
+                           "压缩终态在观察窗口内未出现（超时）"))
+
+            # 定期读取 wire 增量
+            poll_interval = min(_NATIVE_COMPACT_POLL_S, 0.5)
+            if now_loop - last_wire_poll >= poll_interval:
+                _poll_wire()
+                last_wire_poll = now_loop
+
+            # 睡眠至下次需要唤醒的时刻（事件到达可提前唤醒）
+            sleep_s = max(0.01, min(poll_interval, deadline - loop.time()))
+            if cancel_notice_at is not None:
+                rem_w = window_s - (time.time() - cancel_notice_at)
+                sleep_s = min(sleep_s, max(0.01, rem_w))
+            if pending_cleared_at is not None and not begin_seen:
+                rem_p = window_s - (time.time() - pending_cleared_at)
+                sleep_s = min(sleep_s, max(0.01, rem_p))
+            if submit_uncertain and not begin_seen:
+                rem_u = uncertain_deadline - time.time()
+                sleep_s = min(sleep_s, max(0.01, rem_u))
+
+            if q is not None:
+                getter = asyncio.create_task(q.get())
+                try:
+                    done, pending = await asyncio.wait(
+                        {getter}, timeout=sleep_s,
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if getter in done:
+                        try:
+                            ev = getter.result()
+                            _ingest_ws_event(ev)
+                            _drain_queue()
+                        except Exception:
+                            pass
+                    else:
+                        getter.cancel()
+                        try:
+                            await getter
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                finally:
+                    if not getter.done():
+                        getter.cancel()
+            else:
+                await asyncio.sleep(sleep_s)
+    finally:
+        await _cleanup_queue()
+
+
+async def recover_kimi_native_compact_async(record: dict) -> CompactOutcome:
+    return recover_kimi_native_compact(record)
+
+
+def recover_kimi_native_compact(record: dict) -> CompactOutcome:
+    """桥重启恢复 native compact：WS 缓存/snapshot item + wire offset0 增量取证。
+
+    仅在可确证 completed/failed 时改判对应终态；其余保守 unknown
+    （accepted 未起跑且无证据 → failed(operation.interrupted)），绝不假成功。
+    """
+    from . import native_turn_events as nte, kimi_native_ws
+    record = record if isinstance(record, dict) else {}
+    meta = record.get("meta") if isinstance(record.get("meta"), dict) else {}
+    cur_state = record.get("state") or "running"
+
+    baseline_ids = set(str(x) for x in (meta.get("baseline_item_ids") or []))
+    started_at = float(meta.get("startedAt") or meta.get("started_at") or 0.0)
+    sid = record.get("session_id") or record.get("sessionId") or ""
+
+    # 1) WS 已缓存的 compaction item（turns 快照/增量 item）
+    new_items: list[dict] = []
+    if sid:
+        try:
+            for it in kimi_native_ws.get_cached_compaction_items(sid):
+                iid = str(it.get("item_id") or it.get("id") or "")
+                if not iid or iid in baseline_ids:
+                    continue
+                cts = _parse_ts(it.get("created_at"))
+                if started_at and cts is not None and cts < started_at - 5.0:
+                    continue
+                new_items.append(it)
+        except Exception:
+            pass
+        try:
+            for ev in kimi_native_ws.get_recent_events(sid):
+                if ev.get("event_type") == "item" and float(
+                        ev.get("received_at") or 0) >= started_at - 5.0:
+                    it = _item_from_event(ev)
+                    if not it or it.get("kind") != "compaction":
+                        continue
+                    iid = str(it.get("item_id") or it.get("id") or "")
+                    if iid and iid in baseline_ids:
+                        continue
+                    cts = _parse_ts(it.get("created_at"))
+                    if started_at and cts is not None and cts < started_at - 5.0:
+                        continue
+                    new_items.append(it)
+        except Exception:
+            pass
+
+    ended_new: dict[str, dict] = {}
+    for idx, it in enumerate(new_items):
+        if it.get("status") == "ended" or it.get("outcome"):
+            key = str(it.get("item_id") or it.get("id") or f"idx_{idx}")
+            ended_new[key] = it
+
+    outcomes = {(it.get("outcome") or "") for it in ended_new.values()}
+    if len(ended_new) >= 2 and len(outcomes) > 1:
+        return CompactOutcome(
+            "unknown",
+            _error("compact.pairing_ambiguous",
+                   "桥重启恢复：发现多个归属不明的新压缩结果，未盲选"))
+
+    for it in ended_new.values():
+        if it.get("outcome") == "completed":
+            return CompactOutcome("succeeded", result={
+                "tokensBefore": it.get("tokens_before"),
+                "tokensAfter": it.get("tokens_after"),
+                "compactedCount": it.get("compacted_count"),
+            })
+        if it.get("outcome") in ("failed", "interrupted") or it.get("error"):
+            msg, pcode = _item_error_parts(it)
             return CompactOutcome(
-                "unknown",
-                _error("driver.compact_unconfirmed",
-                       "压缩终态在观察窗口内未出现"))
-        await asyncio.sleep(_NATIVE_COMPACT_POLL_S)
+                "failed", _error("provider.compaction_failed", msg, pcode))
+
+    # 2) wire 增量配对恢复
+    wire_path = meta.get("wire_path")
+    if wire_path and Path(wire_path).is_file():
+        try:
+            offset0 = int(meta.get("offset0") or 0)
+        except (TypeError, ValueError):
+            offset0 = 0
+        inode = meta.get("wire_inode")
+        win = nte.read_compaction_window(wire_path, offset0, inode)
+        if not win.get("inconsistent"):
+            ev = nte.evaluate_compact_records(win.get("records") or [])
+            if ev.get("state") == "succeeded":
+                return CompactOutcome("succeeded", result=ev.get("result"))
+            if ev.get("state") == "failed":
+                return CompactOutcome("failed", ev.get("error"))
+            if ev.get("state") == "cancelled":
+                return CompactOutcome("cancelled", ev.get("error"))
+
+    # 3) 无确证终态：诚实 unknown（running/queued），accepted 交回 interrupted 语义
+    st = kimi_native_ws.get_agent_state(sid) if sid else None
+    hint = "桥重启后未找到可靠终态证据"
+    if isinstance(st, dict) and st.get("compacting") is False:
+        hint += "（当前 compacting=false，可能已被外部取消或压缩在重启前结束）"
+    if cur_state == "accepted":
+        return CompactOutcome(
+            "failed",
+            _error("operation.interrupted", "桥重启，操作未能开始执行"))
+    return CompactOutcome(
+        "unknown",
+        _error("compact.unknown_timeout", hint))
 
 
 # ---------- Kimi SDK（bridge_owned） ----------
@@ -322,38 +913,5 @@ async def run_compact_for_session(session_id: str, op: dict, emit) -> CompactOut
 
 
 def recover_native_compact(record: dict) -> CompactOutcome | None:
-    """桥重启后的 Wire-1 过渡恢复：从持久化 offset0/inode 续读本次区间。
-
-    只在能确定配对终态时给出结论；无法确证 → None（OperationManager 会
-    将 queued/running 标为 unknown），绝不盲选最近一次 complete。
-    """
-    meta = record.get("meta") or {}
-    wire_path = meta.get("wire_path")
-    if not wire_path:
-        return None
-    wire = Path(wire_path)
-    if not wire.is_file():
-        return None
-    stat = _wire_stat(wire)
-    if stat is None:
-        return None
-    inode, _size = stat
-    if meta.get("wire_inode") is not None and inode != meta["wire_inode"]:
-        return None
-    try:
-        offset = int(meta.get("offset0") or 0)
-    except (TypeError, ValueError):
-        return None
-    events, _ = _read_new_lines(wire, offset)
-    seen_begin = False
-    for ev in events:
-        etype = ev.get("type")
-        if etype == "full_compaction.begin":
-            if seen_begin:
-                return None
-            seen_begin = True
-        elif etype == "full_compaction.complete" and seen_begin:
-            return CompactOutcome("succeeded", result=_compaction_result(ev))
-        elif etype == "full_compaction.cancel" and seen_begin:
-            return _cancel_outcome(ev)
-    return None
+    """兼容 W1 名称：桥重启恢复 native compact（WS 缓存 + wire 增量）。"""
+    return recover_kimi_native_compact(record)

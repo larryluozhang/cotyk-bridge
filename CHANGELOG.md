@@ -1,3 +1,36 @@
+## [1.7.23] - 2026-12-25
+
+P0 Wave 2A Rev2：Kimi 原生新协议 WS 常驻订阅、`context.usage`/`meta.merge` 用量推送，
+以及 Kimi native compact「WS 结构化事件为主 + wire 增量兜底」真实终态 Driver。
+
+- 新增 `bridge/kimi_native_ws.py`：复用 `kimi_native_proxy.base_url()`/`_load_token()`
+  推导 `ws(s)://.../api/v1/ws`，`websockets` 缺包优雅降级（仅 warning，退回 wire 兜底），
+  握手兼容 `additional_headers`/`extra_headers`；新协议 `subscribe`（唯一 `request_id`，
+  `response code!=0` 记 warning）、`ping`→`pong`、断线指数退避重连（2s~30s 带抖动）并重订阅。
+  按需订阅 `ensure_subscribed(session_id)` 与 `start()`/`stop()` 后台任务生命周期。
+  `context` 帧双发平铺 `context.usage`（未知/非正值给 `None`）与旧版兼容
+  `meta.merge`（`meta.agent.contextTokens`/`maxContextTokens`，仅有效正值，二者皆无则不发）；
+  `agent` 帧更新缓存并仅在 `compacting` 翻转时发 `session.status`；解析 `item`/
+  `item.started`/`item.ended`/`turns`/`turn` 的 `kind:"compaction"` item 与
+  `notice`（`compaction.cancelled` 与 `level:error`）进入每 session 事件总线（多订阅者
+  广播队列 + 最近 100 条历史缓存）。
+- `bridge/native_turn_events.py`：新增 `read_compaction_window`（按 inode/offset0 读完整行，
+  标记 `inconsistent`）与 `evaluate_compact_records`（配对 begin→complete/cancel、
+  第二 begin 判 `pairing_ambiguous`、合并 `context.apply_compaction` token 统计）。
+- `bridge/compact_drivers.py`：`run_kimi_native_compact(session_id, op, emit)`（保持三参数
+  签名）升级为 WS 事件 + wire 增量并发观察：记录基线 item_ids/inode/offset0 到 meta；
+  透传 `prompt_id=operation_id`（仅 meta 指定时带 `instruction`）；区分同步拒绝码
+  `compact.no_work`(40910)/`compact.conflict`(40912)/`session.occupied`(40913)/
+  `session.busy`(40912)；提交网络异常（status=None）进入 60s 不确定观察窗口；
+  2.11 `accepted_as=="queue"` 监听 `pending_compaction` 清空且 2s 未开压判 `cancelled`；
+  成功凭基线外新 item `outcome=="completed"`（映射 camelCase token 字段，允许 token 反增），
+  `compaction.cancelled` warning 后 2.0s 汇聚窗口内见 error notice / failed item /
+  wire error 判 `failed`，否则判 `cancelled`；新增 `recover_kimi_native_compact` 恢复函数。
+- `bridge/main.py` / `bridge/api_sessions.py` / `bridge/ws.py`：startup 仅 `backend.is_kimi()`
+  时后台启动原生 WS（异常只记日志），shutdown 干净 `stop()`；`:compact` 与 transcript
+  WS 订阅按需触发 `ensure_subscribed`；reset 快照补发缓存 `context.usage`；启动恢复接入
+  `recover_kimi_native_compact`。
+
 ## [1.7.22] - 2026-12-25
 
 P0 Wave 1：桥 Compact Operation 基础设施（operation_manager / compact_drivers /
