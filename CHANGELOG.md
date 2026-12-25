@@ -1,3 +1,49 @@
+## [1.7.24] - 2026-12-25
+
+P0 Wave 2B：Claude 长驻进程 `/compact` 真实终态接入 + Codex `contextCompaction`
+item 终态接入，替换 W1 过渡桩（不再另起一次性 `claude -p /compact`，不再吞 Codex 异常）。
+
+- `bridge/claude_proc.py`：
+  - 新增 `ClaudeCompactCollector`（严格由唯一 `_reader` 协程调用 `feed(ev)`，绝不另读
+    `proc.stdout`）：`result` 仅作栅栏，失败证据（`compact_result=="failed"` /
+    `compact_error` / `is_error=True` / `subtype` error 前缀）优先于成功证据；
+    成功证据仅认 `compact_result in ("success","succeeded")` 或 `compact_boundary`
+    （兼容 `system.subtype` 与顶层 `type` 两种布局），禁止用 `num_turns` 兜底；
+    无成功证据判 `failed`（`compact.unconfirmed`），历史不足判 `compact.no_work`；
+    其它所有事件（`init`/`assistant`/`user` 等）全部隔离消费，不产 `frame.upsert`/
+    `turn.upsert`、不污染 `translator.turn_open`。
+  - `ClaudeSession` 普通 prompt 与 compact 共用 `self.queue` FIFO + `_pump_next`
+    严格串行派发（Prompt A → Compact → Prompt B 顺序执行，不插队）；compact 期间
+    `operation_busy=True`（`busy = turn_busy or operation_busy`）并广播
+    `work.changed`；同一时刻同 session compact 单飞复用 Future；下一命令写入 stdin
+    后原子解绑 collector，避免新旧事件串流。
+  - compact 总超时默认 180s（`_CLAUDE_COMPACT_TIMEOUT_S` 可 monkeypatch）；超时、
+    进程在 `result` 栅栏前退出均判 `unknown`（`compact.unknown_timeout`）并回收长驻
+    进程（`terminate` → 5s → `kill`，清理 `self.proc=None`），回收完成前后续 prompt
+    排队等待，恢复后经 `--resume` 在新长驻进程拉起。
+- `bridge/compact_drivers.py`：
+  - `run_claude_compact` 通过 `backend.registry()`（与 `api_sessions` 同一注册表入口）
+    获取 `ClaudeSession` 并调用 `sess.run_compact()`，复用原进程与原实例；无活跃进程
+    且无磁盘 jsonl 的会话返回 `compact.empty_history`（HTTP 40910）。
+  - `run_codex_compact` 调用 `codex_backend.compact` 并等待 `contextCompaction` 终态；
+    RPC 异常经 `_exc_to_compact_error` 分类映射（`session.occupied`→40913、
+    `compact.conflict`/`session.busy`→40912、`compact.no_work`→40910、其余失败→
+    `provider.compaction_failed`→40991），超时/unknown→40992。
+- `bridge/codex_backend.py`：
+  - `compact(thread_id, timeout=None)` 删除 `except RuntimeError: pass`，RPC 错误原样
+    抛出；调用 `thread/compact/start` 前注册一次性 `_CodexCompactWaiter`，在
+    `_on_notification` 统一入口拦截分发。
+  - 核实 Codex 0.167.0 二进制协议：`ThreadItemPayload` 内部标签 `contextCompaction`
+    （兼容 `context-compaction`），`ContextCompactionItem.status` 取值为
+    `in_progress/completed/failed`，通知字段 `{item, threadId, turnId, ...}`，另有
+    `thread/compacted` 通知；兼容 `item/completed` 与 `turn/completed` 任意先后顺序及
+    0.5s 宽限期；item/turn 失败→`failed`、取消→`cancelled`、无终态超时（240s）→
+    `unknown`；集中判定函数 `is_codex_compact_done_event`；finally 清理 Future、
+    grace task 与注册项防泄漏。
+- 测试与版本：新增 `tests/test_compact_clc.py`（25 个 `test_clc_` 隔离单测，覆盖上述
+  全部路径与 HTTP 200 数字 code 信封）；`pyproject.toml` 增加 pytest `pythonpath=["."]`
+  确保测试导入当前工作区代码；版本升级至 `1.7.24`。
+
 ## [1.7.23] - 2026-12-25
 
 P0 Wave 2A Rev2：Kimi 原生新协议 WS 常驻订阅、`context.usage`/`meta.merge` 用量推送，

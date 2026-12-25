@@ -5,9 +5,9 @@
   轮询 wire 增量，凭 full_compaction.begin 后的 complete/cancel 判终态。
   240s 无终态证据 → unknown（绝不假成功）。
 - Kimi SDK（bridge_owned）：P0 不执行，返回 driver.capability_unsupported。
-- Claude：延续既有一次性 `claude -p /compact`，但 wait_for 完整收集并检查
-  returncode（Wave 2 换成原长驻进程栅栏）。
-- Codex：延续 backend.compact，wait_for 包裹（Wave 2 换成 item 终态）。
+- Claude：在原长驻 `ClaudeSession` 进程内按 FIFO 发 `/compact`，单 reader 分发到
+  ClaudeCompactCollector，凭 compact_result/compact_boundary + result 栅栏判终态。
+- Codex：调 `thread/compact/start`（不吞异常）并等待 `contextCompaction` item 真实终态。
 
 三个 run_* 入口独立可替换（测试 monkeypatch 用）。
 """
@@ -31,7 +31,7 @@ _COMPACT_CONVERGE_WINDOW_S = 2.0
 _CANCEL_WINDOW_S = 2.0
 _UNCERTAIN_SUBMIT_WINDOW_S = 60.0
 _CLAUDE_COMPACT_TIMEOUT_S = 180.0
-_CODEX_COMPACT_TIMEOUT_S = 180.0
+_CODEX_COMPACT_TIMEOUT_S = 240.0
 
 
 @dataclass
@@ -39,6 +39,21 @@ class CompactOutcome:
     state: str
     error: dict | None = None
     result: dict | None = None
+
+    def __getitem__(self, key: str):
+        if key == "state":
+            return self.state
+        if key == "error":
+            return self.error
+        if key == "result":
+            return self.result
+        raise KeyError(key)
+
+    def get(self, key: str, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
 
 
 async def _emit_meta(emit, patch: dict) -> None:
@@ -844,75 +859,133 @@ def _sdk_unsupported() -> CompactOutcome:
                "旧版桥内嵌 Kimi 会话不支持可靠压缩，请新建会话或迁移到原生会话"))
 
 
-# ---------- Claude ----------
-async def run_claude_compact(session_id: str, op: dict, emit) -> CompactOutcome:
-    from . import jsonl_store
-    try:
-        has_history = bool(await asyncio.to_thread(
-            jsonl_store.find_session_file, session_id))
-    except Exception:
-        has_history = False
-    if not has_history:
-        return CompactOutcome(
-            "failed", _error("compact.empty_history", "空历史无法 compact"))
+def _exc_to_compact_error(exc: Exception) -> dict:
+    """将 Driver 抛出的异常映射为结构化 error.code（保留占用/忙碌/不支持语义）。"""
+    msg = str(exc) or repr(exc)
+    low = msg.lower()
+    if "driver.capability_unsupported" in low:
+        return _error("driver.capability_unsupported", msg)
+    if "session.occupied" in low or "40931" in low:
+        return _error("session.occupied", msg)
+    if ("compact.conflict" in low or "session.busy" in low
+            or "a compaction is already running" in low
+            or "already has an active turn" in low):
+        return _error("compact.conflict", msg)
+    if "not enough messages to compact" in low or "no messages to compact" in low:
+        return _error("compact.no_work", msg)
+    return _error("provider.compaction_failed", msg)
 
-    from .claude_proc import CLAUDE_BIN
-    from .cred_sync import spawn_cli_env
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            CLAUDE_BIN, "-p", "/compact", "--resume", session_id,
-            env=spawn_cli_env(),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE)
-    except Exception as exc:
-        return CompactOutcome(
-            "failed",
-            _error("provider.compaction_failed", f"claude 启动失败：{exc}"))
-    try:
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=_CLAUDE_COMPACT_TIMEOUT_S)
-    except asyncio.TimeoutError:
+
+# ---------- Claude ----------
+async def run_claude_compact(session_id: str, op: dict, emit=None) -> CompactOutcome:
+    """在原长驻 `ClaudeSession` 进程内执行 `/compact`（严格单 reader + FIFO）。
+
+    复用 `backend.registry()`（与 `api_sessions._registry()` 同一入口）拿到会话实例，
+    确保 compact 后用户接着发 prompt 使用的也是同一个进程/实例。
+    """
+    from . import backend, jsonl_store
+
+    reg = backend.registry()
+    existing_sess = (getattr(reg, "sessions", {}) or {}).get(session_id)
+    has_live_proc = (existing_sess is not None
+                     and getattr(existing_sess, "proc", None) is not None)
+    if not has_live_proc:
         try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        try:
-            await proc.wait()
+            has_history = bool(await asyncio.to_thread(
+                jsonl_store.find_session_file, session_id))
         except Exception:
-            pass
+            has_history = False
+        if not has_history:
+            return CompactOutcome(
+                "failed", _error("compact.empty_history", "空历史无法 compact"))
+
+    sess = reg.get(session_id)
+    if sess is None:
+        return CompactOutcome(
+            "failed", _error("compact.conflict", "会话不可用，无法执行 /compact"))
+
+    from . import claude_proc as _cp
+    timeout_s = _CLAUDE_COMPACT_TIMEOUT_S
+    if (timeout_s == 180.0
+            and getattr(_cp, "_CLAUDE_COMPACT_TIMEOUT_S", 180.0) != 180.0):
+        timeout_s = _cp._CLAUDE_COMPACT_TIMEOUT_S
+
+    try:
+        out = await sess.run_compact(timeout=timeout_s)
+    except asyncio.TimeoutError:
         return CompactOutcome(
             "unknown",
-            _error("driver.compact_unconfirmed",
-                   "claude /compact 超时，终态未确认"))
-    if proc.returncode != 0:
-        detail = (stderr or b"").decode("utf-8", errors="replace").strip()
-        if not detail:
-            detail = (stdout or b"").decode("utf-8", errors="replace").strip()
-        msg = f"claude /compact 退出码 {proc.returncode}"
-        if detail:
-            msg = f"{msg}: {detail[-500:]}"
-        if "Not enough messages" in msg or "No messages to compact" in msg:
-            return CompactOutcome("failed", _error("compact.no_work", msg))
+            _error("compact.unknown_timeout", "claude /compact 超时，终态未确认"))
+    except Exception as exc:  # noqa: BLE001
+        return CompactOutcome("failed", _exc_to_compact_error(exc))
+
+    if isinstance(out, CompactOutcome):
+        return out
+    state = getattr(out, "state", None)
+    if state not in ("succeeded", "failed", "cancelled", "unknown"):
         return CompactOutcome(
-            "failed", _error("provider.compaction_failed", msg))
-    return CompactOutcome("succeeded")
+            "unknown",
+            _error("compact.unknown_timeout", "claude /compact 未返回可识别的终态"))
+    return CompactOutcome(
+        state=state,
+        error=getattr(out, "error", None),
+        result=getattr(out, "result", None),
+    )
 
 
 # ---------- Codex ----------
-async def run_codex_compact(session_id: str, op: dict, emit) -> CompactOutcome:
-    from . import backend
+async def run_codex_compact(session_id: str, op: dict, emit=None) -> CompactOutcome:
+    """调 Codex `thread/compact/start` 并等待 `contextCompaction` 真实终态。
+
+    - RPC RuntimeError / 连接错误 → `failed` / `provider.compaction_failed`（HTTP 40991）；
+    - `contextCompaction` item 完成 → `succeeded`；
+    - 超时无明确终态 → `unknown`（HTTP 40992），绝不默认成功。
+    """
+    from . import codex_backend
+
+    timeout_s = _CODEX_COMPACT_TIMEOUT_S
+    if (timeout_s == 240.0
+            and getattr(codex_backend, "_CODEX_COMPACT_TIMEOUT_S", 240.0) != 240.0):
+        timeout_s = codex_backend._CODEX_COMPACT_TIMEOUT_S
+
+    async def _invoke():
+        try:
+            return await codex_backend.compact(session_id, timeout=timeout_s)
+        except TypeError as exc:
+            if "timeout" not in str(exc):
+                raise
+            return await codex_backend.compact(session_id)
+
     try:
-        await asyncio.wait_for(backend.compact(session_id),
-                               timeout=_CODEX_COMPACT_TIMEOUT_S)
+        out = await asyncio.wait_for(_invoke(), timeout=timeout_s + 2.0)
     except asyncio.TimeoutError:
         return CompactOutcome(
             "unknown",
-            _error("driver.compact_unconfirmed",
-                   "codex thread/compact/start 超时，终态未确认"))
-    except Exception as exc:
+            _error("compact.unknown_timeout",
+                   "codex compact 超时未收到 contextCompaction 终态"))
+    except Exception as exc:  # noqa: BLE001
+        return CompactOutcome("failed", _exc_to_compact_error(exc))
+
+    if isinstance(out, CompactOutcome):
+        return out
+    if isinstance(out, dict):
+        state = out.get("state")
+        if state in ("succeeded", "failed", "cancelled", "unknown"):
+            err = out.get("error")
+            if state == "unknown":
+                return CompactOutcome("unknown", err or _error(
+                    "compact.unknown_timeout", "codex 压缩终态未确认"))
+            return CompactOutcome(state=state, error=err, result=out.get("result"))
+    if out is None:
+        return CompactOutcome("succeeded")
+    state = getattr(out, "state", None)
+    if state in ("succeeded", "failed", "cancelled", "unknown"):
         return CompactOutcome(
-            "failed", _error("provider.compaction_failed", str(exc) or repr(exc)))
-    return CompactOutcome("succeeded")
+            state=state,
+            error=getattr(out, "error", None),
+            result=getattr(out, "result", None))
+    return CompactOutcome(
+        "unknown", _error("compact.unknown_timeout", "codex compact 返回未知结果"))
 
 
 # ---------- 统一分派 ----------
