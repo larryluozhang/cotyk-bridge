@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .base import ProviderDriver, TurnResult
 from .claude_stream_json import _cancel_registry
+from .kimi_sdk import KimiSdkDriver
 
 
 class KimiAcpDriver(ProviderDriver):
@@ -54,5 +55,38 @@ class KimiAcpDriver(ProviderDriver):
         from .. import compact_drivers
 
         return compact_drivers._sdk_unsupported(), None
+
+    async def read_messages(self, session_id: str, body: dict) -> TurnResult:
+        return await KimiSdkDriver().read_messages(session_id, body)
+
+    def list_approvals(self, session_id: str, status: str) -> list[dict] | None:
+        return KimiSdkDriver().list_approvals(session_id, status)
+
+    def respond_approval(self, session_id: str, approval_id: str, body: dict) -> bool:
+        return KimiSdkDriver().respond_approval(session_id, approval_id, body)
+
+    def list_questions(self, session_id: str, status: str) -> list[dict] | None:
+        return KimiSdkDriver().list_questions(session_id, status)
+
+    def respond_question(self, session_id: str, question_id: str, body: dict) -> bool:
+        return KimiSdkDriver().respond_question(session_id, question_id, body)
+
+    async def read_turns(self, session_id: str, params: dict) -> TurnResult:
+        return await KimiSdkDriver().read_turns(session_id, params)
+
+    async def read_subagent_turns(self, session_id: str, agent_id: str,
+                                  params: dict) -> TurnResult:
+        return await KimiSdkDriver().read_subagent_turns(
+            session_id, agent_id, params)
+
+    def list_interactions(self, session_id: str, status: str) -> list[dict]:
+        return KimiSdkDriver().list_interactions(session_id, status)
+
+    def respond_interaction(
+        self, session_id: str, interaction_id: str, body: dict
+    ) -> TurnResult:
+        return KimiSdkDriver().respond_interaction(
+            session_id, interaction_id, body
+        )
 
 

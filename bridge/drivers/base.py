@@ -44,6 +44,10 @@ class ProviderDriver(abc.ABC):
     async def read_turns(self, session_id: str, params: dict) -> TurnResult:
         return TurnResult(ok=False, code=40500, msg="not implemented")
 
+    async def read_subagent_turns(self, session_id: str, agent_id: str,
+                                  params: dict) -> TurnResult:
+        return TurnResult(ok=False, code=40500, msg="not implemented")
+
     async def list_interactions(self, session_id: str, status: str) -> list[dict]:
         return []
 

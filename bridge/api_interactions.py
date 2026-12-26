@@ -17,6 +17,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 from . import backend
+from .drivers.base import TurnResult
 from .config import envelope
 
 router = APIRouter(prefix="/api/v1/sessions")
@@ -38,35 +39,23 @@ def _clean(entry: dict, keys=_INTERNAL_KEYS) -> dict:
     return {k: v for k, v in entry.items() if k not in keys}
 
 
-# ---------- interactions：pending 审批+问答合并视图 ----------
+def _driver(session_id: str):
+    from . import driver_router
+    try:
+        return driver_router.get_driver(session_id)
+    except Exception:
+        return None
 
-def _canon(session_id: str) -> str:
-    from .api_sessions import _canon_sid
-    return _canon_sid(session_id)
+
+def _driver_id(session_id: str) -> str:
+    from . import driver_router
+    try:
+        return driver_router.resolve_driver_id(session_id)
+    except Exception:
+        return ""
 
 
-@router.get("/{session_id}/interactions")
-def list_interactions(session_id: str, status: str = Query("")):
-    if status != "pending":
-        return envelope({"items": []})
-    session_id = _canon(session_id)
-    sess = _registry().sessions.get(session_id)
-    if not sess:
-        # HOTFIX 2026-11-28：native 会话的 pending interactions 由原生服务
-        # 持有——registry 无档时透传原生（此前恒空，native 审批/问答卡在
-        # app 完全不可见、无法选择，owner 75a4a89e 实证）。
-        if backend.is_kimi():
-            from . import kimi_native_proxy as _knp
-            items = []
-            for it in _knp.list_interactions(session_id):
-                items.append({
-                    "interaction_id": it.get("interaction_id", ""),
-                    "kind": it.get("kind", "approval"),
-                    "request": it.get("request") or {},
-                    "created_at": it.get("created_at", ""),
-                })
-            return envelope({"items": items})
-        return envelope({"items": []})
+def _registry_interactions(sess) -> list[dict]:
     items = []
     for e in getattr(sess, "pending_approvals", {}).values():
         items.append({
@@ -82,34 +71,85 @@ def list_interactions(session_id: str, status: str = Query("")):
             "request": {"questions": e.get("questions", [])},
             "created_at": e.get("created_at", ""),
         })
-    return envelope({"items": items})
+    return items
 
 
-@router.post("/{session_id}/interactions/{interaction_id}")
-def respond_interaction(session_id: str, interaction_id: str, body: dict):
-    """2.7.0 统一响应入口：body 带 kind（approval/question），
-    按 id 实际归属分派（kind 缺失时兜底）。"""
-    session_id = _canon(session_id)
+def _respond_registry_interaction(session_id: str, interaction_id: str,
+                                  body: dict) -> dict:
     sess = _registry().sessions.get(session_id)
     pending_q = getattr(sess, "pending_questions", {}) if sess else {}
     pending_a = getattr(sess, "pending_approvals", {}) if sess else {}
     if interaction_id in pending_q:
-        ok = sess.decide_question(interaction_id, (body or {}).get("answers") or {})
+        ok = bool(sess.decide_question(
+            interaction_id, (body or {}).get("answers") or {}))
     elif interaction_id in pending_a:
-        ok = sess.decide_approval(interaction_id,
-                                  (body or {}).get("decision") == "approved")
-    elif backend.is_kimi() and not sess:
-        # native 会话：应答透传原生（body 与原生 2.7.0 同构：kind+decision/answers）
-        from . import kimi_native_proxy as _knp
-        _st, _resp = _knp.respond_interaction(session_id, interaction_id,
-                                              body or {})
-        ok = _st == 200 and (_resp.get("code") in (0, None))
-    elif (body or {}).get("kind") == "question":
-        ok = False
+        ok = bool(sess.decide_approval(
+            interaction_id, (body or {}).get("decision") == "approved"))
     else:
         ok = False
     return envelope({}, code=0 if ok else 40404,
                     msg="" if ok else "interaction 不存在或已处理")
+
+
+def _list_native_interactions(session_id: str, status: str) -> list[dict]:
+    if status != "pending":
+        return []
+    from . import kimi_native_proxy
+    return [{
+        "interaction_id": item.get("interaction_id", ""),
+        "kind": item.get("kind", "approval"),
+        "request": item.get("request") or {},
+        "created_at": item.get("created_at", ""),
+    } for item in kimi_native_proxy.list_interactions(session_id)]
+
+
+def _respond_native_interaction(session_id: str, interaction_id: str,
+                                body: dict) -> TurnResult:
+    from . import kimi_native_proxy
+    status, response = kimi_native_proxy.respond_interaction(
+        session_id, interaction_id, body or {})
+    ok = status == 200 and (response.get("code") in (0, None))
+    return TurnResult(ok=ok, data={}, code=0 if ok else 40404,
+                      msg="" if ok else "interaction 不存在或已处理")
+
+
+# ---------- interactions：pending 审批+问答合并视图 ----------
+
+def _canon(session_id: str) -> str:
+    from .api_sessions import _canon_sid
+    return _canon_sid(session_id)
+
+
+@router.get("/{session_id}/interactions")
+def list_interactions(session_id: str, status: str = Query("")):
+    if status != "pending":
+        return envelope({"items": []})
+    session_id = _canon(session_id)
+    driver = _driver(session_id)
+    if driver is not None:
+        try:
+            items = driver.list_interactions(session_id, status)
+            return envelope({"items": items})
+        except Exception:
+            pass
+    sess = _registry().sessions.get(session_id)
+    return envelope({"items": _registry_interactions(sess) if sess else []})
+
+
+@router.post("/{session_id}/interactions/{interaction_id}")
+def respond_interaction(session_id: str, interaction_id: str, body: dict):
+    session_id = _canon(session_id)
+    driver = _driver(session_id)
+    if driver is not None:
+        try:
+            result = driver.respond_interaction(session_id, interaction_id, body)
+            if result is not None:
+                if result.data:
+                    return envelope(result.data, code=result.code, msg=result.msg)
+                return envelope({}, code=result.code, msg=result.msg)
+        except Exception:
+            pass
+    return _respond_registry_interaction(session_id, interaction_id, body)
 
 
 # ---------- turns：按 user→assistant 往返聚合 ----------
@@ -191,39 +231,43 @@ def aggregate_turns(items: list[dict]) -> list[dict]:
 
 
 async def _read_history(session_id: str) -> list[dict]:
-    """get_messages 同款三后端分派，全量读取（不分页）。"""
-    if backend.is_codex():
-        items, _ = await backend.read_messages(session_id, _READ_LIMIT, None)
+    """按会话归属读取全量历史；保留此薄壳供既有调用与 monkeypatch。"""
+    driver = _driver(session_id)
+    if driver is not None:
+        try:
+            result = await driver.read_turns(session_id, {"limit": _READ_LIMIT})
+            if result.data:
+                return list(result.data.get("items") or [])
+        except Exception:
+            pass
+    return await _read_history_legacy(session_id)
+
+
+async def _read_history_legacy(session_id: str) -> list[dict]:
+    driver_id = _driver_id(session_id)
+    if driver_id == "codex-app-server":
+        from . import codex_backend
+        items, _ = await codex_backend.read_messages(session_id, _READ_LIMIT, None)
         return items
-    if backend.is_kimi():
-        # HOTFIX 2026-11-28：native 档案走 wire_canonical 增量缓存快路径——
-        # 旧链 kimi_messages 每次全量重扫（109MB 主控会话 turns 端点
-        # 10-15s/次实证，app 进对话转圈半分钟）；与 get_messages 同源缓存，
-        # 同一解析器记录结构完全一致，稳态毫秒级。to_thread 防阻塞事件循环。
+    if driver_id in ("kimi-native", "kimi-sdk-legacy", "kimi-acp-legacy"):
         from . import wire_canonical as _wc
         _dir = _wc.find_session_dir(session_id)
         _wire = _dir / "agents" / "main" / "wire.jsonl" if _dir else None
         if _wire is not None and _wire.is_file():
             records = await asyncio.to_thread(
                 _wc.parse_native_wire_cached, _wire)
-            return records[::-1]  # 旧→新 反转=最新在前（read_messages 同款语义）
+            return records[::-1]
         sess = _registry().get(session_id)
         if hasattr(sess, "read_messages"):
             items, _ = await sess.read_messages(_READ_LIMIT, "")
-            if not items:
-                # KimiSdkRegistry.get 惰性恢复——cwd 哈希错位时恢复出空壳，
-                # read_messages 恒空（beelink 实证）；真转录在 context.jsonl
-                from . import kimi_sdk_backend as _ksb
-                recs = _ksb.read_sdk_context(session_id)
-                if recs:
-                    return recs[::-1]  # 旧→新 反转=最新在前
-        else:
-            from . import kimi_sdk_backend as _ksb
-            recs = _ksb.read_sdk_context(session_id)
-            if recs is not None:
-                return recs[::-1]
-            from . import kimi_messages
-            items, _ = kimi_messages.read_messages(session_id, _READ_LIMIT, "")
+            if items:
+                return items
+        from . import kimi_sdk_backend as _ksb
+        recs = _ksb.read_sdk_context(session_id)
+        if recs is not None:
+            return recs[::-1]
+        from . import kimi_messages
+        items, _ = kimi_messages.read_messages(session_id, _READ_LIMIT, "")
         return items
     from . import jsonl_store
     items, _ = jsonl_store.read_messages(session_id, _READ_LIMIT, None)
@@ -271,18 +315,7 @@ async def get_turns_agents(session_id: str, page_size: int = Query(_PAGE_DEFAULT
 async def get_agent_turns(session_id: str, agent_id: str,
                           page_size: int = Query(50, ge=1),
                           before_ordinal: int = Query(0, ge=0)):
-    """只读子代理 turns：与原生 kimi-web 点开会话子代理卡片同路径。
-
-    - agent_id == "main"：直接委托 get_turns（行为与 /agents/main/turns 一致）。
-    - codex 会话：经 app-server thread/items/list（或 rollout jsonl 回退）
-      读取子 thread 转录，聚合 + 同款分页。
-    - claude 会话：直读 ~/.claude/projects/<slug>/<sid>/subagents/agent-<aid>.jsonl。
-    - native 会话且原生服务可达：转发原生 agents/{agent_id}/turns；原生
-      不可达时回落本地 wire 直读（native 子代理在 agents/<aid>/wire.jsonl）。
-    - kimi 桥/SDK 会话：直读 <session_dir>/subagents/<aid>/wire.jsonl（无 wire
-      回退 context.jsonl），聚合 + 同款分页；turn 标 agent_id/readonly=True。
-    所有后端无转录时统一返回 code=40404。
-    """
+    """只读子代理 turns：按会话 Driver 读取对应子代理转录。"""
     from . import kimi_sdk_backend as _ksb
     if agent_id == "main":
         return await get_turns(session_id, page_size, before_ordinal)
@@ -292,7 +325,36 @@ async def get_agent_turns(session_id: str, agent_id: str,
             content=envelope({}, code=40001, msg="非法的 agent_id"))
 
     session_id = _canon(session_id)
-    if backend.is_codex():
+    driver = _driver(session_id)
+    if driver is not None:
+        try:
+            result = await driver.read_subagent_turns(
+                session_id, agent_id,
+                {"page_size": page_size, "before_ordinal": before_ordinal})
+        except Exception:
+            result = None
+        if result is not None:
+            if result.http_status != 200 or result.code:
+                return envelope(result.data, code=result.code, msg=result.msg)
+            if "records" in result.data:
+                records = result.data.get("records") or []
+                meta = result.data.get("meta")
+                turns = aggregate_turns(records[::-1])
+            else:
+                turns = result.data.get("turns") or []
+                meta = result.data.get("meta")
+            for turn in turns:
+                if isinstance(turn, dict):
+                    turn.setdefault("agent_id", agent_id)
+                    turn["readonly"] = True
+            page, has_more = _paginate_turns(turns, page_size, before_ordinal)
+            out = {"turns": page, "has_more": has_more}
+            if meta:
+                out["meta"] = meta
+            return envelope(out)
+
+    driver_id = _driver_id(session_id)
+    if driver_id == "codex-app-server":
         from . import codex_backend as _cb
         from . import codex_subagents as _cs
         sess = _cb.registry.sessions.get(session_id)
@@ -309,7 +371,7 @@ async def get_agent_turns(session_id: str, agent_id: str,
         page, has_more = _paginate_turns(turns, page_size, before_ordinal)
         return envelope({"turns": page, "has_more": has_more, "meta": meta})
 
-    if not backend.is_kimi():
+    if driver_id == "claude-stream-json":
         from . import claude_subagents as _csa
         result = await asyncio.to_thread(
             _csa.read_subagent_records, session_id, agent_id)
@@ -323,16 +385,13 @@ async def get_agent_turns(session_id: str, agent_id: str,
         page, has_more = _paginate_turns(turns, page_size, before_ordinal)
         return envelope({"turns": page, "has_more": has_more, "meta": meta})
 
-    from . import api_sessions
-    if api_sessions.is_native_session(session_id):
+    if driver_id == "kimi-native":
         from . import kimi_native_proxy as _knp
         try:
             data = await asyncio.to_thread(
                 _knp.list_agent_turns, session_id, agent_id,
                 page_size, before_ordinal)
         except _knp.NativeProxyError as e:
-            # 原生不可达 → 尝试本地子代理 wire 直读兜底；原生明确返回
-            # HTTP 错误（如 40401 子代理不存在）则如实透传，不掩盖。
             if e.status is not None:
                 parsed = getattr(e, "parsed", None) or {}
                 code = parsed.get("code")
@@ -357,7 +416,7 @@ async def get_agent_turns(session_id: str, agent_id: str,
     if result is None:
         return envelope({}, code=40404, msg="子代理转录不存在")
     _sdir, records, meta = result
-    turns = aggregate_turns(records[::-1])  # 旧→新 反转为最新在前
+    turns = aggregate_turns(records[::-1])
     for t in turns:
         t["agent_id"] = agent_id
         t["readonly"] = True

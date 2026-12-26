@@ -36,7 +36,38 @@ from .drivers.base import TurnResult
 def _registry():
     return backend.registry()
 
+
+def _process_driver_id(session_id: str) -> str:
+    """Legacy fallback for sessions without persisted meta.
+
+    Product traffic normally resolves from per-session meta; this helper keeps
+    old direct-call tests and unregistered legacy ids aligned with the process
+    backend without spreading backend checks into endpoint bodies.
+    """
+    from . import driver_router
+    if session_meta.exists(session_id):
+        return driver_router.resolve_driver_id(session_id)
+    try:
+        if backend.is_codex():
+            return driver_router.CODEX_APP_SERVER
+        if backend.is_kimi():
+            if is_native_session(session_id):
+                return driver_router.KIMI_NATIVE
+            return driver_router.KIMI_SDK_LEGACY
+    except Exception:
+        pass
+    return driver_router.resolve_driver_id(session_id)
+
 router = APIRouter(prefix="/api/v1")
+
+# Legacy process-level compatibility is deliberately confined to aggregates and
+# id normalization. Per-session detail/read/write paths resolve from meta driver.
+_LEGACY_AGGREGATE_EXEMPT = {
+    "_canon_sid",
+    "search",
+    "list_sessions",
+    "_process_driver_id",
+}
 
 async def _native_model_availability_gate(model: str):
     """native 发送/创建前模型可用性校验（2026-12-21 502 根治）。
@@ -95,7 +126,9 @@ def _canon_sid(session_id: str) -> str:
     _route_native_prompt 判成非 native → 落 SDK 空壳（200 但消息进黑洞，
     owner 实证）。凡裸 id 能匹配到 native 档案目录即归一到正典 id。
     """
-    if backend.is_kimi() and not session_id.startswith(("session_", "ses_")):
+    from . import driver_router
+    if (driver_router.process_backend_name() == "kimi"
+            and not session_id.startswith(("session_", "ses_"))):
         # 桥 SDK 会话的注册表键就是裸 id，且其档案目录（sdk-share 符号链接
         # 进 ~/.kimi-code/sessions）会被下面的目录判据误中——先查注册表，
         # 在册即桥属裸 id，勿转正（beelink 待审批卡消失实证：转正后
@@ -484,13 +517,18 @@ async def list_sessions(
                 **_last_run_fields(meta),
             })
         items.sort(key=lambda x: x["updated_at"], reverse=True)
+        from . import driver_router
+        for item in items:
+            item["driver"] = driver_router.resolve_driver_id(item["id"])
         return envelope({"items": items[:page_size], "total": len(items)})
     if backend.is_codex():
         items = await backend.list_sessions(
             page_size, include_archive, archived_only, deleted_only)
         # codex_backend 按 meta 构造列表但不带运行方式字段——与详情端点同口径补齐
+        from . import driver_router
         for it in items:
             it.update(_last_run_fields(session_meta.get(it["id"])))
+            it["driver"] = driver_router.resolve_driver_id(it["id"])
         return envelope({"items": items, "total": len(items)})
     if backend.is_kimi():
         # kimi（ACP 子进程会话）无 jsonl：从桥侧 session_meta 全量列。
@@ -520,6 +558,9 @@ async def list_sessions(
                 **_last_run_fields(m),
             })
         items.sort(key=lambda x: x["updated_at"], reverse=True)
+        from . import driver_router
+        for item in items:
+            item["driver"] = driver_router.resolve_driver_id(item["id"])
         return envelope({"items": items[:page_size], "total": len(items)})
     items = []
     for s in jsonl_store.list_sessions():
@@ -575,6 +616,9 @@ async def list_sessions(
                 **_last_run_fields(m),
             }
         )
+    from . import driver_router
+    for item in items:
+        item["driver"] = driver_router.resolve_driver_id(item["id"])
     items = items[:page_size]
     return envelope({"items": items, "total": len(items)})
 
@@ -608,9 +652,11 @@ def _adopt_native_created(native: dict, *, cwd: str,
         model=model or "",
         plan_mode=bool(plan_mode),
     )
-    driver_router.bind_new_session_driver(
-        new_id, driver_router.KIMI_NATIVE
-    )
+    try:
+        driver_router.bind_new_session_driver(new_id, driver_router.KIMI_NATIVE)
+    except Exception:
+        logging.getLogger("uvicorn").warning(
+            "driver bind failed for %s; meta inference will retry", new_id)
     return envelope({
         "id": new_id,
         "title": effective_title,
@@ -768,14 +814,16 @@ async def create_session(body: dict):
         return envelope({}, code=40001,
                         msg=f"driver not registered: {requested_driver}")
     create_driver_id = ""
-    if requested_driver:
-        # 显式 driver 选择只允许本桥所属 harness；跨 harness 明确拒绝
-        # （避免把 Kimi 会话冻结绑成 claude-stream-json，反之亦然）。
-        try:
-            create_driver_id = driver_router.default_create_driver_id(body)
-        except ValueError as e:
-            return envelope({}, code=40001, msg=str(e))
-    if backend.is_codex():
+    try:
+        # 未显式选 driver 时也解析默认值；SDK/worktree 分支按实建路径
+        # allow_native=False，避免原生兜底前误绑。
+        create_driver_id = driver_router.default_create_driver_id(body)
+        if not requested_driver and (dispatch_id or want_worktree):
+            create_driver_id = driver_router.default_create_driver_id(
+                body, allow_native=False)
+    except ValueError as e:
+        return envelope({}, code=40001, msg=str(e))
+    if create_driver_id == driver_router.CODEX_APP_SERVER:
         if want_worktree:
             # codex 同样走 session_meta：先建 worktree，把 worktree 路径作为会话 cwd。
             # 注意 codex 后端自建 tid（id 不是请求方的），worktree meta 需从临时 sid 迁到 tid
@@ -804,8 +852,11 @@ async def create_session(body: dict):
                 permission_mode=(body.get("metadata") or {}).get("permission_mode")
                 or "manual",
             )
-            driver_router.bind_new_session_driver(
-                tid, driver_router.default_create_driver_id(body))
+            try:
+                driver_router.bind_new_session_driver(tid, create_driver_id)
+            except Exception:
+                logging.getLogger("uvicorn").warning(
+                    "driver bind failed for %s; meta inference will retry", tid)
             (session_meta.SESSIONS_META_DIR / f"{tmp_sid}.json").unlink(missing_ok=True)
             return envelope(res)
         # codex 非 worktree 建会话（返工续现场等 plain 路径）：元数据必须落库——
@@ -826,8 +877,11 @@ async def create_session(body: dict):
                 title=md.get("title") or "",
                 permission_mode=md.get("permission_mode") or "manual",
             )
-            driver_router.bind_new_session_driver(
-                tid, driver_router.default_create_driver_id(body))
+            try:
+                driver_router.bind_new_session_driver(tid, create_driver_id)
+            except Exception:
+                logging.getLogger("uvicorn").warning(
+                    "driver bind failed for %s; meta inference will retry", tid)
         return envelope(res)
     workspace_id = body.get("workspace_id") or (
         jsonl_store.workspace_id_of(cwd) if cwd else ""
@@ -842,8 +896,10 @@ async def create_session(body: dict):
     # NATIVE-FIRST-CREATE（方案 A，owner 2026-12-18）：仅用户手动新建
     # （无 dispatch_id 且非 worktree）优先走原生 :58627；派工 worker 与
     # worktree 会话保持 SDK 路径（看门狗 / turn_end_audit / worktree 生命周期）。
-    if (backend.is_kimi() and not dispatch_id and not want_worktree
-            and create_driver_id in ("", driver_router.KIMI_NATIVE)):
+    if (create_driver_id in (driver_router.KIMI_NATIVE, driver_router.KIMI_SDK_LEGACY,
+                             driver_router.KIMI_ACP_LEGACY)
+            and not dispatch_id and not want_worktree
+            and create_driver_id == driver_router.KIMI_NATIVE):
         native_resp, fallback_sdk = await _try_create_native_kimi_session(
             body, cwd=cwd, workspace_id=workspace_id, dispatch_id=dispatch_id,
             owner_agent_id=md.get("owner_agent_id") or "",
@@ -886,7 +942,11 @@ async def create_session(body: dict):
         # 防止调度器放权会话被 app 的 manual 默认重建（每步确认事故）
         permission_mode=(body.get("metadata") or {}).get("permission_mode") or "manual",
     )
-    driver_router.bind_new_session_driver(sid, create_driver_id)
+    try:
+        driver_router.bind_new_session_driver(sid, create_driver_id)
+    except Exception:
+        logging.getLogger("uvicorn").warning(
+            "driver bind failed for %s; meta inference will retry", sid)
     return envelope(
         {
             "id": sid,
@@ -957,8 +1017,14 @@ async def get_session(session_id: str):
     # 不回落进程身份：共享 meta 池下"查不到归属"必须如实报未知，
     # 否则 codex 桥会把无标记的 claude 会话说成自己的（2026-11-17 二次事故）
     owned = meta_backend
-    if backend.is_codex():
-        tokens, limit = await backend.session_usage(session_id)
+    from . import driver_router
+    driver_id = _process_driver_id(session_id)
+    if driver_id == driver_router.CODEX_APP_SERVER:
+        try:
+            tokens, limit = await backend.session_usage(session_id)
+        except Exception:
+            from . import codex_backend as _cb_usage
+            tokens, limit = await _cb_usage.session_usage(session_id)
         # updated_at：codex rollout 转录档 mtime 折算（activity 真源）。2026-12-07
         # allocator-hang 根因：此前该分支不返回 updated_at，调度器 _session_activity_at
         # 只剩 worktree files mtime 兜底，读多写少任务被 attempt_silent 误杀。
@@ -977,16 +1043,18 @@ async def get_session(session_id: str):
                     _rollout_path.stat().st_mtime, timezone.utc).isoformat()
             except Exception:
                 _upd = None
-        from . import driver_router
+        from . import capabilities
         return envelope({"id": session_id, "backend": owned,
-                         "driver": driver_router.resolve_driver_id(session_id),
+                         "driver": driver_id,
+                         "capabilities": capabilities.capabilities_for(session_id)["capabilities"],
                          "busy": _registry().busy(session_id),
                          "updated_at": _upd,
                          "usage": {"context_tokens": tokens,
                                    "context_limit": limit},
                          **_last_run_fields(meta)})
     tokens, limit = jsonl_store.session_usage(session_id)
-    if backend.is_kimi() and not tokens:
+    if driver_id in (driver_router.KIMI_NATIVE, driver_router.KIMI_SDK_LEGACY,
+                     driver_router.KIMI_ACP_LEGACY) and not tokens:
         # kimi SDK 会话不落 claude 转录——context_tokens 真源是 SDK
         # context.jsonl 的 _usage 簿记（X1 实证：曾恒 0 被误判零产出）
         from . import kimi_sdk_backend as _ksb
@@ -998,7 +1066,7 @@ async def get_session(session_id: str):
     # lease_expired 异常根因）。claude 走统一注册表，与列表端点同源。
     # NATIVE-BUSY 2026-11-27：kimi native 会话忙闲以原生服务为准（同列表端点）。
     native_busy = False
-    if backend.is_kimi():
+    if driver_id == driver_router.KIMI_NATIVE:
         from . import kimi_native_proxy as _knp
         try:
             _st = (await asyncio.to_thread(_knp.list_session_states)).get(session_id) or {}
@@ -1006,10 +1074,11 @@ async def get_session(session_id: str):
             native_busy = bool(_act) and _act != "idle"
         except Exception:
             native_busy = False
-    from . import driver_router
+    from . import capabilities
     return envelope(
         {"id": session_id, "backend": owned,
-         "driver": driver_router.resolve_driver_id(session_id),
+         "driver": driver_id,
+         "capabilities": capabilities.capabilities_for(session_id)["capabilities"],
          "busy": _registry().busy(session_id) or native_busy,
          "usage": {"context_tokens": tokens, "context_limit": limit},
          **_last_run_fields(meta)}
@@ -1022,10 +1091,30 @@ async def get_messages(
     page_size: int = Query(100),
     before_id: str | None = Query(None),
 ):
-    if backend.is_codex():
-        items, raw = await backend.read_messages(session_id, page_size, before_id)
+    from . import driver_router
+    try:
+        driver = driver_router.get_driver(session_id)
+        result = await driver.read_messages(
+            session_id, {"page_size": page_size, "before_id": before_id})
+        return envelope(result.data)
+    except Exception:
+        return await _read_messages_legacy(session_id, page_size, before_id)
+
+
+async def _read_messages_legacy(
+    session_id: str,
+    page_size: int = 100,
+    before_id: str | None = None,
+):
+    from . import driver_router
+    driver_id = _process_driver_id(session_id)
+    if driver_id == driver_router.CODEX_APP_SERVER:
+        from . import codex_backend
+        items, raw = await codex_backend.read_messages(
+            session_id, page_size, before_id)
         return envelope({"items": items, "raw_count": raw})
-    if backend.is_kimi():
+    if driver_id in (driver_router.KIMI_NATIVE, driver_router.KIMI_SDK_LEGACY,
+                     driver_router.KIMI_ACP_LEGACY):
         # HOTFIX 2026-11-25：native 档案在 ~/.kimi-code 的会话走 canonical
         # 快路径——旧链 KimiSdkSession.read_messages→sdk_history 每次全量
         # 解析 102MB wire（11-14s/请求，事件循环全阻塞，app"经常卡死"实证）。
@@ -1076,6 +1165,40 @@ async def get_messages(
     items, raw = jsonl_store.read_messages(session_id, page_size, before_id)
     return envelope({"items": items, "raw_count": raw})
 
+
+
+async def _read_native_messages(session_id: str, body: dict) -> TurnResult:
+    page_size = int((body or {}).get("page_size") or 100)
+    before_id = (body or {}).get("before_id")
+    from . import wire_canonical as _wc
+    session_dir = _wc.find_session_dir(session_id)
+    wire = session_dir / "agents" / "main" / "wire.jsonl" if session_dir else None
+    if wire is not None and wire.is_file():
+        def _page_sync():
+            records = _wc.parse_native_wire_cached(wire)
+            return _wc.read_page(records, page_size=page_size, before_id=before_id)
+        try:
+            items, total = await asyncio.to_thread(_page_sync)
+            return TurnResult(data={"items": items, "raw_count": total})
+        except Exception:
+            pass
+    sess = _registry().get(session_id)
+    if hasattr(sess, "read_messages"):
+        items, raw = await sess.read_messages(page_size, before_id)
+        if items:
+            return TurnResult(data={"items": items, "raw_count": raw})
+    from . import kimi_sdk_backend as _ksb
+    recs = _ksb.read_sdk_context(session_id)
+    if recs is not None:
+        page, total = _wc.read_page(recs, page_size=page_size, before_id=before_id)
+        return TurnResult(data={"items": page, "raw_count": total})
+    from . import kimi_messages
+    items, raw = kimi_messages.read_messages(session_id, page_size, before_id)
+    return TurnResult(data={"items": items, "raw_count": raw})
+
+
+async def _read_kimi_messages(session_id: str, body: dict) -> TurnResult:
+    return await _read_native_messages(session_id, body)
 
 # ---------- native-active-lock-01（2026-12-05 owner 立项）：活跃锁检测 ----------
 
@@ -1594,7 +1717,8 @@ async def _compact_prior_work(session_id: str) -> str:
     本函数只负责取证，产品语义取 B 档（显式提示，不注入隐式续跑 prompt）。
     """
     busy = False
-    if backend.is_kimi() and is_native_session(session_id):
+    from . import driver_router
+    if _process_driver_id(session_id) == driver_router.KIMI_NATIVE:
         from . import kimi_native_proxy
         try:
             st = await asyncio.to_thread(kimi_native_proxy.list_session_states)
@@ -1810,10 +1934,12 @@ async def get_session_operation(session_id: str, operation_id: str):
 
 @router.post("/sessions/{session_id}:archive")
 async def archive_session(session_id: str):
-    if backend.is_codex():
+    from . import driver_router
+    driver_id = driver_router.resolve_driver_id(session_id)
+    if driver_id == driver_router.CODEX_APP_SERVER:
         await backend.archive(session_id)
         return envelope({})
-    if backend.is_kimi() and is_native_session(session_id):
+    if driver_id == driver_router.KIMI_NATIVE:
         # NATIVE-ACTIONS 2026-12-07：native 归档转发原生 :archive（修复前
         # 只写桥 meta——桥列表消失但原生/CLI 侧仍活跃，半生效）；meta 同步
         # 置位（桥列表以 meta 为驱动），两侧一致才报成功，原生失败即报错。
@@ -1838,8 +1964,10 @@ def delete_session(session_id: str):
     NATIVE-ACTIONS 2026-12-07：原生 :delete 实测为**硬删除**（会话立即
     40401，/sessions:restore 救不回），与桥软删除语义不同构——刻意不
     转发，native 会话删除仅落桥 meta（原生档案保留，:restore 可恢复）。"""
+    from . import driver_router
     known = session_meta.exists(session_id)
-    if not known and not backend.is_codex():
+    if (not known
+            and driver_router.resolve_driver_id(session_id) != driver_router.CODEX_APP_SERVER):
         known = bool(jsonl_store.find_session_file(session_id))
     if not known:
         return envelope({}, code=40404, msg="会话不存在")
@@ -1857,8 +1985,9 @@ async def restore_session(session_id: str):
     if not session_meta.exists(session_id):
         return envelope({}, code=40404, msg="会话不存在")
     m = session_meta.get(session_id)
-    if (backend.is_kimi() and not m.get("deleted")
-            and is_native_session(session_id)):
+    from . import driver_router
+    if (driver_router.resolve_driver_id(session_id) == driver_router.KIMI_NATIVE
+            and not m.get("deleted")):
         from . import kimi_native_proxy
         _parsed, err = await _native_action_call(
             session_id, "restore",
@@ -1888,7 +2017,8 @@ def list_prompts(session_id: str, status: str = Query("")):
     # turn"（CLI/cron/他端发起）：active 恒 null 时 app 端 busy 永假，
     # 打开的对话按空闲间隔慢刷，回复"看不到、切对话回来才有"（owner 实证）；
     # 且 app 的 busy→闲判定会把列表带入的 busy 误清（徽章闪"空闲"）。
-    if backend.is_kimi():
+    from . import driver_router
+    if driver_router.resolve_driver_id(session_id) == driver_router.KIMI_NATIVE:
         from . import kimi_native_proxy as _knp
         try:
             code, parsed = _knp.get_prompts(session_id)
@@ -2029,10 +2159,26 @@ def _is_real_user_msg(m: dict) -> bool:
 
 
 async def _read_all_messages(session_id: str) -> tuple[list[dict], int]:
-    """三后端适配层：取会话全量消息（统一 items 形态，最新在前）。"""
-    if backend.is_codex():
-        return await backend.read_messages(session_id, 10 ** 6, None)
-    if backend.is_kimi():
+    """按会话 Driver 读取全量消息，保留统一 ``(items, raw_count)`` 形态。"""
+    from . import driver_router
+    try:
+        driver = driver_router.get_driver(session_id)
+        result = await driver.read_messages(session_id, {"page_size": 10 ** 6})
+        items = list(result.data.get("items") or [])
+        raw = result.data.get("raw_count", len(items))
+        return items, int(raw or 0)
+    except Exception:
+        return await _read_all_messages_legacy(session_id)
+
+
+async def _read_all_messages_legacy(session_id: str) -> tuple[list[dict], int]:
+    from . import driver_router
+    driver_id = _process_driver_id(session_id)
+    if driver_id == driver_router.CODEX_APP_SERVER:
+        from . import codex_backend
+        return await codex_backend.read_messages(session_id, 10 ** 6, None)
+    if driver_id in (driver_router.KIMI_NATIVE, driver_router.KIMI_SDK_LEGACY,
+                     driver_router.KIMI_ACP_LEGACY):
         sess = _registry().get(session_id)
         if hasattr(sess, "read_messages"):
             return await sess.read_messages(10 ** 6, None)

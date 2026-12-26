@@ -1111,18 +1111,20 @@ async def list_models() -> list[dict]:
 
 async def list_workspaces() -> list[dict]:
     from collections import Counter
+    from . import workspace_scope
     await rpc.start()
     res = await rpc.call("thread/list", {"limit": 200})
     counter: Counter = Counter()
+    # 调度器派生的机器会话（owner_agent_id 标记）不进 cwd 桶，归虚拟工作区；
+    # 任务 worktree 路径同样归并（meta 跨桥不可见时的兜底）
+    agent_n = 0
     for t in res.get("data", []):
-        # 调度器派生的机器会话（owner_agent_id 标记）不进 cwd 桶，归虚拟工作区
         if session_meta.get(t["id"]).get("owner_agent_id"):
             continue
         cwd = (t.get("cwd") or session_meta.get(t["id"])["cwd"])
-        if cwd:
+        if cwd and not workspace_scope.is_task_worktree(cwd):
             counter[cwd] += 1
     # meta 全扫兜底：owner 会话（含 jsonl 缺失的后端如 kimi）也聚合到虚拟工作区
-    agent_n = 0
     seen_ids = {t["id"] for t in res.get("data", [])}
     for f in session_meta.SESSIONS_META_DIR.glob("*.json"):
         if f.stem in seen_ids:

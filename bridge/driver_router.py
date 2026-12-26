@@ -150,7 +150,10 @@ def _legacy_process_driver_id(session_id: str) -> str:
 
 
 def get_driver(session_id: str) -> ProviderDriver:
-    driver_id = resolve_driver_id(session_id)
+    return get_driver_by_id(resolve_driver_id(session_id))
+
+
+def get_driver_by_id(driver_id: str) -> ProviderDriver:
     try:
         driver_class = get_driver_class(driver_id)
     except KeyError:
@@ -163,6 +166,11 @@ def _process_backend_name() -> str:
 
     name = str(getattr(backend, "BACKEND", "")).strip().lower()
     return name if name in ("kimi", "codex") else "claude"
+
+
+def process_backend_name() -> str:
+    """Public read-only process backend hint for legacy compatibility shells."""
+    return _process_backend_name()
 
 
 def _driver_provider(driver_id: str) -> str:
