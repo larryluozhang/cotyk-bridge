@@ -1,4 +1,62 @@
+## [1.7.30] - 2026-12-26
+
+W2-A 第二次返工（owner 亲验 4 处缺陷增量修复，保留 driver_router / 5 Driver 架构）：
+
+- `_turn_result` 假成功信封：委托 `drivers/_compat.result_from_response`，正确解析
+  Starlette `JSONResponse.body`（此前只看 `.content`，模型池拒绝 40001、adopt_legacy
+  50001 等错误被吞成 `code=0,msg=ok`）。消除两套重复实现。
+- 显式 `driver="kimi-native"` 叠加 `dispatch_id`/`worktree` 时不再冻结错绑：
+  该组合只能走 SDK/worktree 实体路径，现在明确拒绝 HTTP 400 + code=40001；
+  SDK/worktree 实建路径的默认 driver 解析改为 `allow_native=False`，绝不出
+  「SDK 会话 meta 绑 kimi-native」。
+- 未注册 `body["driver"]` 现抛 `ValueError`，`create_session` 统一映射
+  code 40001（规格书 §2.3），不再静默回落进程默认 driver。
+- Claude / Codex Driver 的 `steer` 改 `queued_hint=False`，恢复非 kimi 原有
+  响应语义（仅 kimi 系 Driver 回落 `_steer_registry` 保留 queued hint）。
+
+`tests/test_driver_isolation.py` 新增对应 4 点回归。
+
+## [1.7.29] - 2026-12-26
+
+W2-A 返工（owner 亲验 3+1 处缺陷增量修复，架构不变）：
+
+- 新建会话不再硬绑 `claude-stream-json`：删除三处 `default_driver_id` 硬编码，
+  改由 `default_create_driver_id(body)` 按本桥真实后端解析；Kimi SDK/
+  worktree 创建路径显式 `allow_native=False` 绑 `kimi-sdk-legacy`，避免
+  普通客户端在 Kimi 桥新建的会话被冻结绑成 `claude-stream-json` 造成
+  compact/driver 归属全错。
+- 存量无 `backend`/`origin` 标记的 Kimi 会话不再误判为 `claude-stream-json`：
+  `driver_router` 先查原生/wire 证据，再按 `SESSIONS_META_DIR` 所在桥目录
+  （`~/.kimi-bridge` vs `~/.claude-bridge`）判定归属，Kimi 桥目录兜底
+  `kimi-sdk-legacy`。
+- `POST /sessions/{id}:compact` 恢复统一 `OperationManager` 契约：删除
+  `KIMI_NATIVE` 直调 `driver.compact_action` 绕过端点，native 会话同样走
+  `op_manager.get_or_create_compact` → `run_compact_for_session` →
+  `driver.compact`，同步 25s 窗口 / 异步 operationId / 幂等语义不变。
+- `default_create_driver_id` 对显式 `body["driver"]` 校验 harness 归属，
+  跨 harness 请求抛 `ValueError`，`create_session` 映射 HTTP 400 + code
+  40001，严禁静默跨 harness 绑定；未知值保持原回落行为。
+
+`tests/test_driver_isolation.py` 新增：跨 harness 建会话拒绝、Kimi 桥
+默认 SDK 绑定、无标存量 Kimi meta 归属、native compact 走
+OperationManager 回归。
+
 ## [1.7.27] - 2026-12-26
+
+## [1.7.28] - 2026-12-26
+
+收编主力 Driver 实现并把 prompts / steer / cancel / undo / fork / compact
+切到按会话归属分派（原分支内 `1.7.27` 交付并入 main 后按合同规则递增至 `1.7.28`），
+保留 main 已合入的 codex `willRetry` 不误终结 turn 修复（原 `1.7.27` 变更详见下节）。
+
+收编主力 Driver 实现并把 prompts / steer / cancel / undo / fork / compact
+切到按会话归属分派：新增 `kimi-native`、`kimi-sdk-legacy`、
+`kimi-acp-legacy`、`claude-stream-json`、`codex-app-server` 五个 Driver
+并注册；`run_compact_for_session` 改为委托 `get_driver(session_id).compact`
+（ACP/SDK 显式 capability_unsupported，不再误走 Claude compact）；原生
+helper 保留为薄转发点以兼容既有 monkeypatch；`GET /sessions/{id}` 返回
+`driver` 字段。新增 `tests/test_driver_isolation.py` 覆盖同进程跨 Driver
+compact 分派、存量 meta 默认归属与 compact 业务码契约。
 
 修复 codex 桥把 `error` 通知带 `willRetry=True`（codex 当前 turn 内自动重试）
 误当 turn 终结的 bug：桥此前不看 `willRetry`，一律 `turn_open=False` +

@@ -29,6 +29,7 @@ def _jsonl_active_after_delete(scan: dict, meta: dict) -> bool:
         return mtime > deleted_at
     return (time.time() - mtime) < _WEEK
 from .config import envelope
+from .drivers.base import TurnResult
 
 # 注意：必须在进程启动后解析（launchd kickstart 后 BRIDGE_BACKEND 才确定），
 # 不能在 import 期固化 registry 引用
@@ -589,6 +590,8 @@ def _adopt_native_created(native: dict, *, cwd: str,
     native_root = str(native.get("workspace_root") or native.get("cwd") or cwd)
     effective_title = (native.get("title") or title or "")
     eff_mode = permission_mode or "manual"
+    from . import driver_router
+
     session_meta.update(
         new_id,
         workspace_id=workspace_id,
@@ -604,6 +607,9 @@ def _adopt_native_created(native: dict, *, cwd: str,
         permission_mode=eff_mode,
         model=model or "",
         plan_mode=bool(plan_mode),
+    )
+    driver_router.bind_new_session_driver(
+        new_id, driver_router.KIMI_NATIVE
     )
     return envelope({
         "id": new_id,
@@ -747,12 +753,28 @@ async def _try_create_native_kimi_session(
 
 @router.post("/sessions")
 async def create_session(body: dict):
+    from . import driver_router
+
     md = body.get("metadata") or {}
     cwd = md.get("cwd") or ""
     want_worktree = bool(md.get("worktree"))
     dispatch_id = md.get("dispatch_id") or ""
     if want_worktree and not cwd:
         return envelope({}, code=40001, msg="worktree 模式必须提供 cwd")
+    requested_driver = str(body.get("driver") or "").strip()
+    if requested_driver and requested_driver not in driver_router.KNOWN_DRIVER_IDS:
+        # 规格书 §2.3：未在 DRIVERS 注册的显式 driver 返回 400 code=40001，
+        # 不得静默回落进程默认 driver。
+        return envelope({}, code=40001,
+                        msg=f"driver not registered: {requested_driver}")
+    create_driver_id = ""
+    if requested_driver:
+        # 显式 driver 选择只允许本桥所属 harness；跨 harness 明确拒绝
+        # （避免把 Kimi 会话冻结绑成 claude-stream-json，反之亦然）。
+        try:
+            create_driver_id = driver_router.default_create_driver_id(body)
+        except ValueError as e:
+            return envelope({}, code=40001, msg=str(e))
     if backend.is_codex():
         if want_worktree:
             # codex 同样走 session_meta：先建 worktree，把 worktree 路径作为会话 cwd。
@@ -782,6 +804,8 @@ async def create_session(body: dict):
                 permission_mode=(body.get("metadata") or {}).get("permission_mode")
                 or "manual",
             )
+            driver_router.bind_new_session_driver(
+                tid, driver_router.default_create_driver_id(body))
             (session_meta.SESSIONS_META_DIR / f"{tmp_sid}.json").unlink(missing_ok=True)
             return envelope(res)
         # codex 非 worktree 建会话（返工续现场等 plain 路径）：元数据必须落库——
@@ -802,14 +826,24 @@ async def create_session(body: dict):
                 title=md.get("title") or "",
                 permission_mode=md.get("permission_mode") or "manual",
             )
+            driver_router.bind_new_session_driver(
+                tid, driver_router.default_create_driver_id(body))
         return envelope(res)
     workspace_id = body.get("workspace_id") or (
         jsonl_store.workspace_id_of(cwd) if cwd else ""
     )
+    # 实际创建路径与绑定 Driver 必须一致：显式 kimi-native 仅用于原生创建；
+    # 派工(dispatch_id)/worktree 只能走 SDK → 明确拒绝，绝不冻结错绑。
+    if (create_driver_id == driver_router.KIMI_NATIVE
+            and (dispatch_id or want_worktree)):
+        return envelope({}, code=40001,
+                        msg="kimi-native 不支持派工(dispatch_id)/worktree 创建，"
+                            "请改用 kimi-sdk-legacy")
     # NATIVE-FIRST-CREATE（方案 A，owner 2026-12-18）：仅用户手动新建
     # （无 dispatch_id 且非 worktree）优先走原生 :58627；派工 worker 与
     # worktree 会话保持 SDK 路径（看门狗 / turn_end_audit / worktree 生命周期）。
-    if backend.is_kimi() and not dispatch_id and not want_worktree:
+    if (backend.is_kimi() and not dispatch_id and not want_worktree
+            and create_driver_id in ("", driver_router.KIMI_NATIVE)):
         native_resp, fallback_sdk = await _try_create_native_kimi_session(
             body, cwd=cwd, workspace_id=workspace_id, dispatch_id=dispatch_id,
             owner_agent_id=md.get("owner_agent_id") or "",
@@ -817,6 +851,17 @@ async def create_session(body: dict):
             permission_mode=md.get("permission_mode") or "")
         if not fallback_sdk:
             return native_resp
+        # 原生请求未发出才回落 SDK：此时会话归属是 SDK，不能绑 kimi-native。
+        if create_driver_id == driver_router.KIMI_NATIVE:
+            create_driver_id = driver_router.KIMI_SDK_LEGACY
+    if not create_driver_id:
+        # 走到 SDK/worktree 实建路径：按 SDK 归属解析，绝不用 allow_native
+        # 的默认值把未走原生的会话绑成 kimi-native。
+        try:
+            create_driver_id = driver_router.default_create_driver_id(
+                body, allow_native=False)
+        except ValueError as e:
+            return envelope({}, code=40001, msg=str(e))
     sid = str(uuid.uuid4())
     if want_worktree:
         from . import worktree
@@ -841,6 +886,7 @@ async def create_session(body: dict):
         # 防止调度器放权会话被 app 的 manual 默认重建（每步确认事故）
         permission_mode=(body.get("metadata") or {}).get("permission_mode") or "manual",
     )
+    driver_router.bind_new_session_driver(sid, create_driver_id)
     return envelope(
         {
             "id": sid,
@@ -931,7 +977,9 @@ async def get_session(session_id: str):
                     _rollout_path.stat().st_mtime, timezone.utc).isoformat()
             except Exception:
                 _upd = None
+        from . import driver_router
         return envelope({"id": session_id, "backend": owned,
+                         "driver": driver_router.resolve_driver_id(session_id),
                          "busy": _registry().busy(session_id),
                          "updated_at": _upd,
                          "usage": {"context_tokens": tokens,
@@ -958,8 +1006,10 @@ async def get_session(session_id: str):
             native_busy = bool(_act) and _act != "idle"
         except Exception:
             native_busy = False
+    from . import driver_router
     return envelope(
         {"id": session_id, "backend": owned,
+         "driver": driver_router.resolve_driver_id(session_id),
          "busy": _registry().busy(session_id) or native_busy,
          "usage": {"context_tokens": tokens, "context_limit": limit},
          **_last_run_fields(meta)}
@@ -1164,6 +1214,23 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
 async def send_prompt(session_id: str, body: dict):
     """发送 prompt。busy 时入队；image 块 file_id → base64 注入。"""
     session_id = _canon_sid(session_id)
+    from . import driver_router
+    try:
+        driver = driver_router.get_driver(session_id)
+    except LookupError as e:
+        return envelope({}, code=40914, msg=str(e))
+    try:
+        result = await driver.send_prompt(session_id, body)
+    except session_meta.DriverConflictError as e:
+        return envelope({}, code=40914, msg=str(e))
+    if result.http_status != 200:
+        return JSONResponse(status_code=result.http_status,
+                            content=envelope(result.data, code=result.code,
+                                             msg=result.msg))
+    return envelope(result.data, code=result.code, msg=result.msg)
+
+
+async def _prepare_prompt_content(body: dict):
     from . import filecache
     content = []
     for b in body.get("content") or []:
@@ -1183,63 +1250,57 @@ async def send_prompt(session_id: str, body: dict):
                         "data": base64.b64encode(data).decode()}})
                 except FileNotFoundError:
                     continue
+    return content or None
+
+
+def _assert_not_native_auto_name(session_id: str) -> None:
+    m = session_meta.get(session_id)
+    if not session_meta.exists(session_id):
+        return
+    from . import kimi_native_lock as _knl
+    from . import wire_canonical as _wc
+    assert not (
+        _origin_of(m, session_id) == "native"
+        and session_id not in getattr(_registry(), "sessions", {})
+        and not m.get("last_permission_mode")
+        and (_knl.native_holder(session_id) is not None
+             or _wc.find_session_dir(session_id) is not None)
+    ), \
+        f"auto-name must not run for native session {session_id}"
+
+
+async def _send_sdk_prompt(session_id: str, body: dict):
+    """registry 路径的发送实现（claude/codex/kimi SDK）。"""
+    return await _send_registry_prompt(session_id, body)
+
+
+async def _send_registry_prompt(session_id: str, body: dict,
+                                *, content: list | None = None,
+                                legacy_kimi: bool = False):
+    """Send through the registry after caller-owned prompt preparation."""
+    session_id = _canon_sid(session_id)
+    if content is None:
+        content = await _prepare_prompt_content(body)
     if not content:
-        return envelope({"status": "error"}, code=40000, msg="empty content")
-    # kimi-native-proxy-01（2026-11-27 owner e2e 定案）：native 会话续聊
-    # 走代理转发原生服务。格式鸿沟实证：SDK 会话（context.jsonl）与
-    # native 会话（agents/main/wire.jsonl）不同构，Session.resume(native ID)
-    # 静默建 7 行空壳（零历史）。故：
-    # - origin=native（或活跃锁被 native 持有——原生持有=原生能续）→
-    #   代理转发原生服务（:58627 拥有会话与格式，续聊天经地义）；
-    # - 原生服务不可达/超时/5xx → 明确 503/409 报错，绝不回落 SDK 空壳；
-    # - origin=bridge 的 SDK 自建会话维持 SDK resume 现状不变。
-    if backend.is_kimi():
+        return TurnResult(ok=False, code=40000, msg="empty content")
+    from . import driver_router
+    if driver_router.resolve_driver_id(session_id) == driver_router.KIMI_NATIVE:
         routed = await _route_native_prompt(session_id, content, body)
         if routed is not None:
-            return routed
-    # kimi 无 ai-title 机制：首条 prompt 自动命名（claude 由 jsonl ai-title 提供），
-    # 否则桥会话永远"（未命名）"（2026-11-17 店小虾三单事故）
-    if backend.is_kimi():
-        # 防污染（2026-11-27）：仅桥自建（非 native）会话生效——native 走
-        # 代理后本不触发（上方已 return），此处加防御断言；且 title_pinned
-        # 的用户显式命名绝不被覆盖（空壳 bug 期间用户命令文本曾被写进
-        # meta 标题，数据污染前科）。
-        # 断言口径：meta 有档、判定为 native 且非"注册表在册或桥已代理过"
-        # ——即 _route_native_prompt 本应代理却漏判到达此处的会话。
-        # bridge_owned 打标（同店档案存在也合法）与全新会话（meta 无档的
-        # 新建场景）均不算 native 证据。
-        # HOTFIX 2026-11-29：桥从未代理过的存量 native 会话经桥续聊后，
-        # _route_native_prompt 代理分支已把 last_* 写进 meta（建 meta 档）
-        # 而 origin 仍空、SDK 注册表永远不在册——第二条 prompt 到达此处
-        # 被旧口径误判 native 漏判，assert 炸断续聊（本次任务实证）。
-        # last_permission_mode 非空即"桥已代理过"的铁证，豁免断言。
-        # 旧档续聊（2026-12-05）：断言收窄到有 native 证据（原生持有或
-        # ~/.kimi-code 有档案目录）的会话——ACP 时代的桥自建旧会话被
-        # origin 兜底判 native 却两处皆无档案，旧口径把它一并断言 500
-        # （mac 9102 实证），而它恰恰只能走 SDK 续聊。
+            return _turn_result(routed)
+        _assert_not_native_auto_name(session_id)
+    if legacy_kimi or driver_router.resolve_driver_id(session_id) in (
+            driver_router.KIMI_SDK_LEGACY, driver_router.KIMI_ACP_LEGACY):
         m = session_meta.get(session_id)
-        if session_meta.exists(session_id):
-            from . import kimi_native_lock as _knl
-            from . import wire_canonical as _wc
-            assert not (
-                _origin_of(m, session_id) == "native"
-                and session_id not in getattr(_registry(), "sessions", {})
-                and not m.get("last_permission_mode")
-                and (_knl.native_holder(session_id) is not None
-                     or _wc.find_session_dir(session_id) is not None)
-            ), \
-                f"auto-name must not run for native session {session_id}"
-        # 旧档续聊（2026-12-05）：ACP 时代旧会话首次续聊——迁出旧档并
-        # 把转录前置进首条 prompt（原生/SDK 两处皆无此会话的上下文）。
+        _assert_not_native_auto_name(session_id)
         from . import kimi_sdk_backend as _ksb
         try:
             _carry = await asyncio.to_thread(_ksb.adopt_legacy, session_id)
         except OSError as e:
-            return JSONResponse(
+            return _turn_result(JSONResponse(
                 status_code=500,
                 content=envelope({"status": "error"}, code=50001,
-                                 msg=f"旧会话档迁移失败：{e}"))
-        # 自动命名取用户原文（carry 前置会污染标题，同 2026-11-29 前科）
+                                 msg=f"旧会话档迁移失败：{e}")))
         _first_txt = next((b.get("text", "") for b in content
                            if b.get("type") == "text" and b.get("text")), "")
         if _carry:
@@ -1254,15 +1315,13 @@ async def send_prompt(session_id: str, body: dict):
             if first_txt:
                 session_meta.update(session_id, title=first_txt.split("\n")[0][:30])
     sess = _registry().get(session_id)
-    # prompt 显式带 > 桥 meta（app 显式设置过）> manual（SDK 会话无 CLI 侧）
     _meta = session_meta.get(session_id)
     eff_mode = body.get("permission_mode") or (
         _meta["permission_mode"] if _meta.get("permission_mode_set") else "manual")
     eff_model = body.get("model") or ""
-    # 池校验（pool-ledger）：SDK 路径拦池外显式 model（空不干预）
     deny = await _model_gate(eff_model)
     if deny is not None:
-        return deny
+        return _turn_result(deny)
     from . import kimi_sdk_backend as _ksb
     try:
         status = await sess.send(
@@ -1272,20 +1331,23 @@ async def send_prompt(session_id: str, body: dict):
             permission_mode=eff_mode,
         )
     except _ksb.NativeSessionBusyError as e:
-        # native-active-lock-01 兜底（2026-12-05）：路由漏判落入 SDK 路径
-        # 被 ensure 空壳防御拦截——明确 40913 信封透传前端，绝不建空壳
-        # 也不 500；弹出本次惰性建出的空壳注册项，不留残留。
         _native_busy_registry_cleanup(session_id)
-        return JSONResponse(
+        return _turn_result(JSONResponse(
             status_code=409,
             content=envelope({"status": "native_active"},
-                             code=NATIVE_BUSY_CODE, msg=str(e)))
-    # 受理即记录实际生效值进 session_meta（会话级运行方式真源）；
-    # claude/codex/kimi 的 send 均汇聚此端点，一处记录三端同源。
+                             code=NATIVE_BUSY_CODE, msg=str(e))))
     session_meta.update(session_id,
                         last_permission_mode=eff_mode,
                         last_model=eff_model)
-    return envelope({"status": status})
+    return TurnResult(data={"status": status})
+
+
+def _turn_result(resp) -> "TurnResult":
+    # 单一实现：委托 _compat.result_from_response，确保 JSONResponse.body
+    # （Starlette 的 .body bytes，非 .content）与 envelope dict 的
+    # code/msg/data/http_status/ok 完整透传，杜绝错误被吞成假成功信封。
+    from .drivers._compat import result_from_response
+    return result_from_response(resp)
 
 
 def is_native_session(session_id: str) -> bool:
@@ -1371,28 +1433,38 @@ async def steer_prompts(session_id: str, body: dict):
         return envelope(code=40001,
                         msg="prompt_ids must be a non-empty array of strings")
     session_id = _canon_sid(session_id)
-    if backend.is_kimi():
-        routed = await _route_native_steer(session_id, prompt_ids)
-        if routed is not None:
-            return routed
+    from . import driver_router
+    try:
+        driver = driver_router.get_driver(session_id)
+    except LookupError as e:
+        return envelope({}, code=40914, msg=str(e))
+    try:
+        result = await driver.steer(session_id, body)
+    except session_meta.DriverConflictError as e:
+        return envelope({}, code=40914, msg=str(e))
+    if result.http_status != 200:
+        return JSONResponse(status_code=result.http_status,
+                            content=envelope(result.data, code=result.code,
+                                             msg=result.msg))
+    return envelope(result.data, code=result.code, msg=result.msg)
+
+
+async def _steer_registry(session_id: str, prompt_ids: list,
+                          queued_hint: bool):
     sess = _registry().sessions.get(session_id)
     if not sess:
-        return envelope(code=40001, msg="no active turn to steer")
+        return TurnResult(ok=False, code=40001, msg="no active turn to steer")
     steered, msg = await sess.steer(prompt_ids)
     if msg:
-        # kimi 排队注入：成功也带说明（无 mid-turn，当前轮结束后自动续发），
-        # steered 非空即视为成功，回 status:queued + position 供 app 显示
-        # "排队中（当前轮结束后自动注入）"；claude/codex 契约不变
-        # （msg 仅在失败时非空）。
-        if backend.is_kimi() and steered:
+        if queued_hint and steered:
             position = next(
                 (i + 1 for i, q in enumerate(sess.queue)
                  if q.get("prompt_id") == steered[0]), 1)
-            return envelope({"steered": True, "prompt_ids": steered,
-                             "status": "queued", "position": position,
-                             "note": msg})
-        return envelope(code=40001, msg=msg)
-    return envelope({"steered": True, "prompt_ids": steered})
+            return TurnResult(data={"steered": True, "prompt_ids": steered,
+                                    "status": "queued", "position": position,
+                                    "note": msg})
+        return TurnResult(ok=False, code=40001, msg=msg)
+    return TurnResult(data={"steered": True, "prompt_ids": steered})
 
 
 async def _native_action_call(session_id: str, what: str, fn):
@@ -1441,87 +1513,76 @@ async def _native_action_call(session_id: str, what: str, fn):
 
 @router.post("/sessions/{session_id}:undo")
 async def undo_session(session_id: str, body: dict):
+    from . import driver_router
+    try:
+        driver = driver_router.get_driver(session_id)
+    except LookupError as e:
+        return envelope({}, code=40914, msg=str(e))
+    result = await driver.undo(session_id, body or {})
+    if result.http_status != 200:
+        return JSONResponse(status_code=result.http_status,
+                            content=envelope(result.data, code=result.code,
+                                             msg=result.msg))
+    return envelope(result.data, code=result.code, msg=result.msg)
+
+
+async def _undo_codex(session_id: str, body: dict) -> TurnResult:
     count = int((body or {}).get("count", 1))
-    if backend.is_codex():
-        ok, msg = await backend.undo(session_id, count)
-        return envelope({"msg": msg}, code=0 if ok else 40911, msg="" if ok else msg)
-    if backend.is_kimi():
-        # NATIVE-ACTIONS 2026-12-07：native 会话转发原生 :undo（实测原生
-        # 只收 turn_id——桥契约 count 映射为倒数第 count 个 turn；越
-        # compaction 边界等拒绝由原生 msg 透传，绝不假成功）。
-        if is_native_session(session_id):
-            from . import kimi_native_proxy
+    ok, msg = await backend.undo(session_id, count)
+    return TurnResult(ok=ok, data={"msg": msg}, code=0 if ok else 40911,
+                      msg="" if ok else msg)
 
-            def _undo():
-                turns = kimi_native_proxy.list_turns(session_id)
-                if count < 1 or count > len(turns):
-                    err = kimi_native_proxy.NativeProxyError(
-                        200, b"",
-                        f"可撤销轮数不足（原生现有 {len(turns)} 轮，"
-                        f"请求撤销 {count} 轮）")
-                    err.parsed = {"code": 40911, "msg": err.detail}  # type: ignore[attr-defined]
-                    raise err
-                turn_id = turns[-count].get("turn_id") or ""
-                return kimi_native_proxy.run_session_action(
-                    session_id, "undo", {"turn_id": turn_id})
 
-            parsed, err = await _native_action_call(session_id, "undo", _undo)
-            if err is not None:
-                return err
-            removed = ((parsed.get("data") or {}).get("removed_turn_ids")
-                       if isinstance(parsed, dict) else None) or []
-            return envelope({"msg": f"已撤销 {len(removed)} 轮"})
-        ok, msg = await backend.undo(session_id, count)
-        return envelope({"msg": msg}, code=0 if ok else 40911, msg="" if ok else msg)
+async def _undo_claude(session_id: str, body: dict) -> TurnResult:
+    count = int((body or {}).get("count", 1))
     sess = _registry().sessions.get(session_id)
     if sess:
-        await sess.stop()  # 必须先停进程再动 jsonl
+        await sess.stop()
         _registry().sessions.pop(session_id, None)
     ok, msg = jsonl_store.truncate_undo(session_id, count)
-    return envelope({"msg": msg}, code=0 if ok else 40911,
-                    msg="" if ok else msg)
+    return TurnResult(ok=ok, data={"msg": msg}, code=0 if ok else 40911,
+                      msg="" if ok else msg)
 
 
 @router.post("/sessions/{session_id}:fork")
 async def fork_session(session_id: str):
-    if backend.is_codex():
-        new_id = await backend.fork(session_id)
-        return envelope({"id": new_id, "new_session_id": new_id},
-                        code=0 if new_id else 40404,
-                        msg="" if new_id else "fork 失败")
-    if backend.is_kimi():
-        # NATIVE-ACTIONS 2026-12-07：native 会话转发原生 :fork（实测原生
-        # 支持，data 即新会话 dict）；SDK 会话保持显式拒绝（FIX-20261121-7
-        # 先例：优于落入 claude jsonl 路径的误导性 40404）。
-        if is_native_session(session_id):
-            from . import kimi_native_proxy
-            parsed, err = await _native_action_call(
-                session_id, "fork",
-                lambda: kimi_native_proxy.run_session_action(
-                    session_id, "fork"))
-            if err is not None:
-                return err
-            data = (parsed.get("data") or {}) if isinstance(parsed, dict) else {}
-            new_id = data.get("id") or ""
-            if not new_id:
-                return envelope({}, code=50201, msg="原生 fork 未返回新会话 id")
-            return envelope({"id": new_id, "new_session_id": new_id})
-        return envelope({}, code=40911, msg="kimi 会话不支持 fork")
+    from . import driver_router
+    try:
+        driver = driver_router.get_driver(session_id)
+    except LookupError as e:
+        return envelope({}, code=40914, msg=str(e))
+    result = await driver.fork(session_id, {})
+    if result.http_status != 200:
+        return JSONResponse(status_code=result.http_status,
+                            content=envelope(result.data, code=result.code,
+                                             msg=result.msg))
+    return envelope(result.data, code=result.code, msg=result.msg)
+
+
+async def _fork_codex(session_id: str) -> TurnResult:
+    new_id = await backend.fork(session_id)
+    return TurnResult(ok=bool(new_id),
+                      data={"id": new_id, "new_session_id": new_id},
+                      code=0 if new_id else 40404,
+                      msg="" if new_id else "fork 失败")
+
+
+async def _fork_claude(session_id: str) -> TurnResult:
     sess = _registry().sessions.get(session_id)
     if sess and sess.busy:
-        return envelope({}, code=40912, msg="会话忙碌中，稍后再分叉")
+        return TurnResult(ok=False, code=40912, msg="会话忙碌中，稍后再分叉")
     if sess:
         await sess.stop()
         _registry().sessions.pop(session_id, None)
     new_id = jsonl_store.fork_session(session_id)
     if not new_id:
-        return envelope({}, code=40404, msg="会话不存在")
+        return TurnResult(ok=False, code=40404, msg="会话不存在")
     old = session_meta.get(session_id)
     session_meta.update(new_id, title=old["title"], model=old["model"],
                         plan_mode=old["plan_mode"],
                         permission_mode=old["permission_mode"],
                         workspace_id=old["workspace_id"], cwd=old["cwd"])
-    return envelope({"id": new_id, "new_session_id": new_id})
+    return TurnResult(data={"id": new_id, "new_session_id": new_id})
 
 
 async def _compact_prior_work(session_id: str) -> str:
@@ -1711,15 +1772,8 @@ async def compact_session(session_id: str, request: Request = None,
     if not idem:
         idem = str(body.get("idempotencyKey") or "").strip()
 
-    if backend.is_kimi():
-        try:
-            from . import kimi_native_ws
-            if is_native_session(session_id):
-                kimi_native_ws.ensure_subscribed(session_id)
-        except Exception:
-            log.debug("kimi native ws ensure_subscribed skipped for %s",
-                      session_id, exc_info=True)
-
+    # 统一走 OperationManager → run_compact_for_session → driver.compact，
+    # native 会话不得绕过同步/异步/幂等契约直调 compact_action。
     from .operation_manager import op_manager
     op = await op_manager.get_or_create_compact(
         session_id, kind="compact", idempotency_key=idem or None)

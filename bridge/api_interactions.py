@@ -417,20 +417,21 @@ async def _cancel_native(session_id: str):
 @router.post("/{session_id}/cancel")
 @router.post("/{session_id}:cancel")
 async def cancel_turn(session_id: str):
-    # native 会话不在桥 registry（registry 只收 bridge/SDK 会话），必须先于
-    # registry 查询判定并代理转发，否则原生 turn 继续跑、桥返回假成功
-    # （修复前 /cancel 对 native 会话恒 ok:false 即此漏洞；:abort 端点
-    # api_interact.abort_session 同判定）。
-    # :cancel 是 v2.7.0 客户端「中断会话」首选端点（桌面 Api.abortSession
-    # 先 :cancel、仅 404 回退 :abort，405 直接抛错）——此前桥无此会话级
-    # 路由，Starlette 把路径按 GET /api/v1/sessions/{session_id}（路径
-    # 参数 [^/]+ 吞冒号后缀）部分匹配，方法不符回 405（2026-12-07 owner
-    # 实测「中断会话」HTTP 405 事故根因）。两个式同 handler 同语义。
-    from . import api_sessions
-    if api_sessions.is_native_session(session_id):
-        return await _cancel_native(session_id)
-    sess = _registry().sessions.get(session_id)
-    if sess and getattr(sess, "busy", False):
-        await sess.interrupt()
-        return envelope({"ok": True})
-    return envelope({"ok": False})
+    from . import api_sessions, driver_router
+
+    sid = api_sessions._canon_sid(session_id)
+    try:
+        driver = driver_router.get_driver(sid)
+    except LookupError:
+        return envelope({"ok": False})
+    if api_sessions.is_native_session(sid):
+        return await _cancel_native(sid)
+    result = await driver.cancel(sid)
+    if result.http_status != 200:
+        return JSONResponse(status_code=result.http_status,
+                            content=envelope(result.data, code=result.code,
+                                             msg=result.msg))
+    if result.data in ({"ok": True}, {"ok": False}):
+        return envelope(result.data)
+    return envelope({"ok": bool(result.ok)} if result.code == 0
+                    else {"ok": False}, code=result.code, msg=result.msg)

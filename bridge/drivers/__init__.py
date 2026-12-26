@@ -25,3 +25,23 @@ def get_driver_class(driver_id: str) -> Type[ProviderDriver]:
 
 def known_driver_ids() -> set[str]:
     return set(DRIVERS)
+
+
+def _register_builtin_drivers() -> None:
+    from .claude_stream_json import ClaudeStreamJsonDriver
+    from .codex_app_server import CodexAppServerDriver
+    from .kimi_acp import KimiAcpDriver
+    from .kimi_native import KimiNativeDriver
+    from .kimi_sdk import KimiSdkDriver
+
+    for cls in (
+        KimiNativeDriver,
+        KimiSdkDriver,
+        KimiAcpDriver,
+        ClaudeStreamJsonDriver,
+        CodexAppServerDriver,
+    ):
+        register_driver(cls)
+
+
+_register_builtin_drivers()
