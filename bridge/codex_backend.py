@@ -36,6 +36,95 @@ log = logging.getLogger("codex-backend")
 _CODEX_COMPACT_TIMEOUT_S = 240.0
 _CODEX_COMPACT_GRACE_S = 0.5
 
+_CODEX_KNOWN_NOTIFICATIONS = frozenset({
+    'error',
+    'thread/started',
+    'thread/status/changed',
+    'thread/readState/changed',
+    'thread/archived',
+    'thread/deleted',
+    'thread/unarchived',
+    'thread/closed',
+    'thread/reverted',
+    'skills/changed',
+    'thread/name/updated',
+    'thread/section/changed',
+    'thread/attachment/updated',
+    'thread/goal/updated',
+    'thread/prediction/updated',
+    'thread/goal/cleared',
+    'thread/queue/changed',
+    'project/changed',
+    'thread/project/updated',
+    'thread/environment/connected',
+    'thread/environment/disconnected',
+    'thread/settings/updated',
+    'thread/tokenUsage/updated',
+    'turn/started',
+    'hook/started',
+    'turn/completed',
+    'hook/completed',
+    'turn/diff/updated',
+    'turn/plan/updated',
+    'item/started',
+    'item/autoApprovalReview/started',
+    'item/autoApprovalReview/completed',
+    'autoApprovalReview/strictReviewRequired',
+    'item/completed',
+    'item/agentMessage/delta',
+    'item/plan/delta',
+    'command/exec/outputDelta',
+    'process/outputDelta',
+    'process/exited',
+    'item/commandExecution/outputDelta',
+    'item/commandExecution/terminalInteraction',
+    'item/fileChange/outputDelta',
+    'item/fileChange/patchUpdated',
+    'serverRequest/resolved',
+    'item/mcpToolCall/progress',
+    'mcpServer/oauthLogin/completed',
+    'mcpServer/startupStatus/updated',
+    'mcpServer/event/stream/notification',
+    'account/updated',
+    'account/gatewayOAuth/changed',
+    'account/rateLimits/updated',
+    'app/list/updated',
+    'remoteControl/status/changed',
+    'externalAgentConfig/import/progress',
+    'externalAgentConfig/import/completed',
+    'fs/changed',
+    'item/reasoning/summaryTextDelta',
+    'item/reasoning/summaryPartAdded',
+    'item/reasoning/textDelta',
+    'thread/compacted',
+    'model/rerouted',
+    'model/verification',
+    'modelProvider/authRecoveryStarted',
+    'modelProvider/authRecoveryCompleted',
+    'turn/moderationMetadata',
+    'model/safetyBuffering/updated',
+    'warning',
+    'guardianWarning',
+    'deprecationNotice',
+    'configWarning',
+    'fuzzyFileSearch/sessionUpdated',
+    'fuzzyFileSearch/sessionCompleted',
+    'thread/realtime/started',
+    'thread/realtime/itemAdded',
+    'thread/realtime/item/started',
+    'thread/realtime/item/transcript/delta',
+    'thread/realtime/item/completed',
+    'thread/realtime/transcript/delta',
+    'thread/realtime/transcript/done',
+    'thread/realtime/outputAudio/delta',
+    'thread/realtime/sdp',
+    'thread/realtime/error',
+    'thread/realtime/closed',
+    'windows/worldWritableWarning',
+    'windowsSandbox/setupCompleted',
+    'account/login/completed',
+})
+
 _COMPACT_ITEM_TYPES = frozenset({"contextCompaction", "context-compaction"})
 _COMPACT_FAIL_STATUS = frozenset({"failed", "cancelled", "canceled", "interrupted", "errored"})
 
@@ -885,6 +974,12 @@ async def _on_notification(method: str, params: dict) -> None:
                 except Exception:
                     pass
     ops, metas, turn_done = sess.translator.handle(method, params)
+    if not ops and method not in _CODEX_KNOWN_NOTIFICATIONS and not metas and not turn_done:
+        try:
+            from . import native_event_log
+            native_event_log.record_for_session(tid, f"codex:{method}", params)
+        except Exception:
+            log.debug("codex native event archive failed", exc_info=True)
     if ops:
         await hub.broadcast_ops(tid, ops)
     for m in metas:
