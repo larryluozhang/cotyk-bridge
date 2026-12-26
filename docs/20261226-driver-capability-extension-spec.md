@@ -355,7 +355,7 @@ class ExtensionSpec:
    - 只读元数据（扩展列表、参数 Schema、`minRole`）通过 **`GET /api/v1/sessions/{id}/extensions`** 暴露（GET 默认 `Role.VIEWER` 可读）；未知事件归档查询也是 GET（`Role.VIEWER` 可读）。因此不需要 `viewer` 级别的 POST Extension 命令。真只读查询类命令（如 `kimi.session.get_raw_state`）也统一标 `min_role="operator"`（查看 Harness 内部原始状态本就需要高于普通只读的信任级别）。
 3. `min_role="owner"` 的收紧规则：若 `name` 含 `delete/reset/rotate/revoke/secret` 字样，`min_role` 强制为 `"owner"`；若 `params_schema` 允许任意 shell/命令字符串字段（key 名为 `cmd/command/shell` 且 type 为 string）或 `name` 含 `exec/shell/write/rm/config` 字样，`min_role` 不得低于 `"operator"`（缺省已是 operator，防被显式改低）。
 4. **权限执行挂在现有 HTTP 鉴权链上，不改 `authz.py` 默认规则、不改 `grants.py` 的 `_BRIDGES` 常量**：
-   - 执行端点：`POST /api/v1/sessions/{session_id}/extensions/{extension_name}`（body = `params` JSON 对象）。该路径不在 `_OWNER_WRITE_PREFIXES` 里，因此 `main.py` 中间件已先执行了 401 认证检查 + `Role.OPERATOR` 角色下限检查。
+   - 执行端点：`POST /api/v1/sessions/{session_id}/extensions/{extension_name}`（`APIRouter(prefix="/api/v1/sessions")` 下写 `/{session_id}/extensions/{extension_name}`，body = `params` JSON 对象）。该路径不在 `_OWNER_WRITE_PREFIXES` 里，因此 `main.py` 中间件已先执行了 401 认证检查 + `Role.OPERATOR` 角色下限检查。
    - **中间件放行 ≠ 扩展一定放行，handler 内部必须按顺序再做这 4 道复核**（复用 `authz.actor_from_request(request)` 拿 `(actor, role)`）：
      - **(a) Extension 级角色**：`role.rank < authz.Role(spec.min_role).rank` → HTTP 403 `code=40300`（例如 `operator` 角色调 `minRole="owner"` 的命令）。
      - **(b) Capability token 的 scopes 收窄（重要安全点）**：已核实 `authz.check_permission`（223-239 行）对非 Owner 的 capability token，在非 `_OWNER_WRITE_CAPABILITIES` 路径上**只检查 `role.rank >= need.rank` 就放行，不检查 scopes**。因此 handler 必须显式检查：若 `payload = authz.capability_payload_from_request(request)` 非 None 且 `role` 非 `OWNER`，则要求 `payload.get("scopes")` 包含 `"session.extension"` **或** `"ext:" + extension_name`，否则返回 403 `code=40300`（防止只授权了会话聊天的 token 去调 Harness 扩展命令）。**普通 Bearer 桥 token（payload 为 None）与 Owner 设备 token 不受此限**。
@@ -387,7 +387,7 @@ class ExtensionSpec:
   - **推广节奏**：`provider.event` 白名单事件先只开放 1-2 个低频事件做验证（比如子代理扩展状态或 compact 原生阶段详情），不要一上来把 `subagent.*` 既有 op 再包一层 `provider.event` 重发一遍——**既有 `subagent.*` 已经通的链路保持原样**，杜绝双份卡片！
 
 - **客户端触发 Extension 命令（本期只给桌面加一个轻入口或 HTTP 能力预留）**：
-  - 为避免为「还没决定给用户看哪个按钮」去改三端 UI，本期客户端侧**只实现解析与显示 `nativeCommands` 能力声明的数据类**（不加入口按钮）； Extension 命令的真实端到端调用验证通过 `curl`/HTTP 集成测试完成（`POST /sessions/{id}/extensions/kimi.session.get_raw_state`）。
+  - 为避免为「还没决定给用户看哪个按钮」去改三端 UI，本期客户端侧**只实现解析与显示 `nativeCommands` 能力声明的数据类**（不加入口按钮）； Extension 命令的真实端到端调用验证通过 `curl`/HTTP 集成测试完成（`POST /api/v1/sessions/{id}/extensions/kimi.session.get_raw_state`）。
   - 等后面有真正用户需要的高频原生命令（例如 Claude 的某个专属工作流），再单独立 UI 任务调这个已就绪的 HTTP 端点。**这防止了「为了证明 Extension 可用而硬造一个没人点的按钮」**。
 
 ---
@@ -406,9 +406,13 @@ class ExtensionSpec:
 ## 6. 分阶段实施计划（波次、任务拆分、验收门禁、依赖关系）
 
 ### 版本与仓库纪律
-- 桥版本在 `pyproject.toml`（无 `VERSION` 文件）：每个合入桥的波次若改行为，按仓库纪律 bump patch（`1.7.25` → `1.7.26` → ...，**以合并时 `pyproject.toml` 实际版本 +1 为准**，并行分支冲突由主控合并时解）。
-- **合同门禁字段**：`"gates": ["G0", "G1"]`；交付推分支 `bridge/<wsid>`，**合同严禁写 `push origin main`**。因桥 `pyproject.toml` 每次必改，所有桥 MR 会触发 G1.5 `high`，主控按既有 `g15_delegated_approve`（附 `diff_text`）审批，不用为此反复改合同。
-- **派工同仓并行上限 2**，同改 `api_sessions.py` 的任务**必须串行（`--deps` 串链）**，严禁并行改同一文件。
+- 桥版本在 `pyproject.toml`（仓库**没有 VERSION 文件，严禁新建 VERSION**）：桥波次在 Plan 内严格串行，每个桥任务只把 `pyproject.toml` 的 `version` 升为本阶段指定值（从合并后最新 `main` 递增），并在 `CHANGELOG.md` 顶部补 `## [x.y.z] - 2026-12-26` 条目。
+- **合同门禁字段**：`contract_overrides.gates` 必须为数组 `["G0", "G1"]`；交付留在 worktree 的 `bridge/<wsid>` 分支并普通 `git commit`，**严禁 `git push` / 严禁 `git push origin main`**。
+- 所有桥 MR 因改 `pyproject.toml` 必触发 G1.5 high → 主控按 `g15_delegated_approve`（附 `diff_text`）审批，工人不用管 MR 审批。
+- **G0 纪律（实测基线核实，务必遵守）**：
+  - `tests/test_native_actions.py`（3 个旧 compact 断言）、`tests/test_native_first_create.py::test_undo_and_compact_route_to_native_for_bridge_native`、`tests/test_title_pin.py::TestLegacyCarry::test_send_carries_transcript_and_names` 在当前基线上**本来就红**——若你的改动使它们变绿属加分，但**合同 G0 命令不包含这些基线已红文件**，不得为通过 G0 去硬改这些未列入 `allowed_paths` 的旧文件；若你的改动导致 `api_sessions.py` 行为变化使它们从红变绿也不影响 G0。
+  - 新增测试一律放独立新文件（如 `tests/test_driver_router.py`、`tests/test_driver_isolation.py`、`tests/test_capabilities.py`、`tests/test_native_event_log.py`、`tests/test_extensions.py`），G0 命令用**显式文件列表 + `tests -k <本阶段前缀>`**（不用大杂烩全量 pytest，防 600s 超时假红）。
+  - 所有测试用 `tmp_path`/`monkeypatch` 隔离 `SESSIONS_META_DIR`、`CLAUDE_BRIDGE_DIR`、`DATA_DIR` 等目录与单例，**严禁读写真实 `~/.claude-bridge/sessions/`、`~/.kimi-bridge/` 或真实原生 :58627**。
 - **客户端发版**：本专项所有客户端代码只合 `main` 不跑 `release-upload.sh`、不 bump 版本（iOS 同样不动版本、不发包；iOS 代码改动按 owner 之前「ios 暂不动（发版）」的语境指不发版，若 owner 要求 iOS 代码也先不改，可把 P5C-iOS 留成不派——**本方案默认 P5 只做桌面 + 安卓，iOS 不动**）。
   - **采纳保守口径**：**iOS 完全不派工、不改代码**（owner 说过「ios 暂不动」），iOS 现有 `WSService` 对未知 `op` 本身忽略（需确认 `default` 分支安全即可，只读核实不改文件）。所以客户端波次只做 **桌面 + 安卓**。
 
@@ -511,12 +515,15 @@ class ExtensionSpec:
 ### Wave 5：客户端消费 `capabilities` + 桌面兜底渲染 `provider.event`（只合 main，不发版）
 **依赖**：W2-B `merged`（桌面/安卓消费 `capabilities`）。W5-B（桌面 `provider.event` 兜底 UI）依赖 W2-B 即可（WS 框架层支持未知 op 即可测），可与 W4 并行。iOS 不动。
 
+- **跨机 proxy 下的能力获取提醒（安卓实现注意）**：安卓走 `LedgerProxy`（HTTP 代理）时 `session.status` 来自桥的 WS 帧，若部分链路只经 HTTP 轮询，`session.status` 可能只在 WS 订阅时到达。因此安卓在会话打开后若 WS 未及时推 `session.status`，允许回落现有行为（`sessionCapabilities == null` 时不隐藏 `/compact`），**绝不因没收到 `capabilities` 而禁用功能**。可在 `ChatActivity` 现有 HTTP 会话详情返回的 `driver` 字段之外，由桥在 `GET /api/v1/sessions/{session_id}` 响应 `data` 里附带可选 `capabilities` 对象（与 `session.status.capabilities` 同构，**属于向后兼容的可选字段**）——W2-B 顺手在 `GET /sessions/{id}` 的 `data` 里加 `"capabilities"`（读取走 `capabilities_for(sid)`，桥端 test 覆盖），安卓优先在 HTTP 会话详情刷新时更新 `sessionCapabilities`，WS `session.status` 到达时即时覆盖，双通道都安全。
+
 - **任务 W5-Android（`~/kimi-mobile-app`，只改代码不升版本不发 APK）**：
   1. 新增 `SessionCapabilities.kt`：解析 `session.status` 的 `capabilities`（兼容平铺与 `payload` 包裹，取值只认 `supported/degraded/unsupported`，其他视为 `unsupported`）。
   2. 在会话 ViewModel/Activity 状态里保存 `sessionCapabilities: Map<String, String>?`（默认 `null` = 未收到过）和 `sessionCapabilitiesId: String`（切会话清空）。在现有 `onSessionStatus` 回调（`WsClient.kt:306` 已回调）里同时解析并更新它（先读 `WsClient` listener 与 `ChatActivity` 现有实现确定落点）。
   3. `/compact` 入口控制（`ChatActivity.kt` 1924 行斜杠补全列表与 1994 行执行分支）：
      - 仅当 `sessionCapabilities != null && sessionCapabilities["compact"] == "unsupported"` 时：斜杠补全列表过滤掉 `/compact`；用户手动输入 `/compact` 发送时弹 toast/系统提示「当前会话不支持压缩上下文」并 return（不入队、不调接口）。
      - 当 `sessionCapabilities == null` 或值为 `supported` / `degraded` 时：**保持现有行为完全不变**。
+     - 若 `ChatActivity` 当前实际未订阅 `WsClient.onSessionStatus` 而是经 `ConnectionManager.Listener.onSessionStatus` 收 busy（已核实 `ConnectionManager.kt:78` 签名只有 `(serverUrl, sessionId, busy)`），不要大改 ConnectionManager 全局接口签名：优先在 `ChatActivity` 拉取/刷新会话详情（HTTP `GET /api/v1/sessions/{id}`）时从返回 JSON 读取 `capabilities` 更新 `sessionCapabilities`，并在现有 `onSessionStatus` 回调处尽力挂接即可——以 G0 单测覆盖「纯函数解析 + 入口过滤/拦截逻辑」为主。允许 `allowed_paths` 含 `app/src/main/java/com/kimi/mobile/Api.kt` 与 `app/src/test/java/com/kimi/mobile/SessionCapabilitiesTest.kt`。
   4. 单测：`SessionCapabilitiesTest`（解析平铺/嵌套/未知值）+ `/compact` 可见性纯函数测试（未收到能力显示；收到 `unsupported` 隐藏且拦截；收到 `supported` 显示）。`./gradlew testDebugUnitTest` 通过。
   5. **不改 `build.gradle.kts` 版本号、不更新 `CHANGELOG.md` 发版段（可在 `CHANGELOG.md` 顶部 `[Unreleased]` 节记一行，若仓库无 Unreleased 习惯则只提交代码）**。
 
