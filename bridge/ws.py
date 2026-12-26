@@ -71,6 +71,7 @@ class Sub:
         self.cursor = 0            # v3：已确认送达的事件 seq
         self.live = True           # v3：False 时广播只进 outbox（回放未完成）
         self.outbox: list[dict] = []
+        self.status_sent: dict = {}
 
 
 class DeltaCoalescer:
@@ -345,6 +346,7 @@ async def _handle_subscribe_v3(ws: WebSocket, sub: Sub, session_id: str,
         for env in outbox:
             await ws.send_text(json.dumps(env, ensure_ascii=False))
     sub.live = True
+    await _send_session_status(ws, session_id)
 
 
 async def _pinger(ws: WebSocket) -> None:
@@ -389,6 +391,7 @@ async def _send_reset(ws: WebSocket, session_id: str) -> None:
     await ws.send_text(json.dumps({"type": "transcript.reset", "payload": payload},
                                   ensure_ascii=False))
     await _send_operation_snapshot(ws, session_id)
+    await _send_session_status(ws, session_id)
 
 
 async def _send_operation_snapshot(ws: WebSocket, session_id: str) -> None:
@@ -441,5 +444,29 @@ def _ensure_native_subscribed(session_id: str) -> None:
             return
         from . import kimi_native_ws
         kimi_native_ws.ensure_subscribed(session_id)
+    except Exception:
+        pass
+
+
+async def _send_session_status(ws: WebSocket, session_id: str) -> None:
+    """单连接订阅后补发一次 session.status，客户端立即获得能力矩阵。"""
+    try:
+        from . import capabilities, session_meta
+        from . import operation_manager
+        if not session_meta.exists(session_id) and session_id not in hub.sessions:
+            return
+        info = capabilities.capabilities_for(session_id)
+        try:
+            snapshot = operation_manager.op_manager.get_latest_session_snapshot(
+                session_id)
+            busy = bool((snapshot.get("status") or {}).get("busy"))
+        except Exception:
+            busy = False
+        op = operation_manager._status_op(session_id, busy, info["driver"])
+        manager = operation_manager.op_manager
+        op["sequence"] = manager.next_sequence(session_id)
+        await ws.send_text(json.dumps(
+            {"type": "transcript.ops", "payload": {"ops": [op]}},
+            ensure_ascii=False))
     except Exception:
         pass
