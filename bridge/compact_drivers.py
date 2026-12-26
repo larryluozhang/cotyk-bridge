@@ -997,15 +997,9 @@ async def run_codex_compact(session_id: str, op: dict, emit=None) -> CompactOutc
 
 # ---------- 统一分派 ----------
 async def run_compact_for_session(session_id: str, op: dict, emit) -> CompactOutcome:
-    from . import backend
-    if backend.is_kimi():
-        from .api_sessions import is_native_session
-        if not is_native_session(session_id):
-            return _sdk_unsupported()
-        return await run_kimi_native_compact(session_id, op, emit)
-    if backend.is_codex():
-        return await run_codex_compact(session_id, op, emit)
-    return await run_claude_compact(session_id, op, emit)
+    from . import driver_router
+
+    return await driver_router.get_driver(session_id).compact(session_id, op, emit)
 
 
 def recover_native_compact(record: dict) -> CompactOutcome | None:

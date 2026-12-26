@@ -51,7 +51,15 @@ def _is_sdk_wire(wire: Path) -> bool:
 
 
 def resolve_driver_id(session_id: str, meta: dict | None = None) -> str:
-    data = _meta(session_id, meta)
+    if meta is not None:
+        return _resolve_from_meta(session_id, meta)
+    data = session_meta.get(session_id)
+    if session_meta.exists(session_id):
+        return _resolve_from_meta(session_id, data)
+    return _legacy_process_driver_id(session_id) or CLAUDE_STREAM_JSON
+
+
+def _resolve_from_meta(session_id: str, data: dict) -> str:
     bound_driver = str(data.get("driver") or "")
     if bound_driver:
         return bound_driver
@@ -81,7 +89,38 @@ def resolve_driver_id(session_id: str, meta: dict | None = None) -> str:
         if data.get("native_id"):
             return KIMI_NATIVE
         return KIMI_SDK_LEGACY
+    if origin == "native":
+        from .api_sessions import is_native_session
+        try:
+            if is_native_session(session_id):
+                return KIMI_NATIVE
+        except Exception:
+            pass
+    if not backend and not origin:
+        from .api_sessions import is_native_session
+        try:
+            if is_native_session(session_id):
+                return KIMI_NATIVE
+        except Exception:
+            pass
+        return CLAUDE_STREAM_JSON
     return CLAUDE_STREAM_JSON
+
+def _legacy_process_driver_id(session_id: str) -> str:
+    """兼容无 meta 老调用：沿用进程 backend 判定（已打标会话绝不走此路）。"""
+    try:
+        from . import backend
+    except Exception:
+        return ""
+    try:
+        if backend.is_kimi():
+            from .api_sessions import is_native_session
+            return KIMI_NATIVE if is_native_session(session_id) else KIMI_SDK_LEGACY
+        if backend.is_codex():
+            return CODEX_APP_SERVER
+    except Exception:
+        return ""
+    return ""
 
 
 def get_driver(session_id: str) -> ProviderDriver:
@@ -93,8 +132,12 @@ def get_driver(session_id: str) -> ProviderDriver:
     return driver_class()
 
 
-def default_create_driver_id(body: dict | None = None) -> str:
+def default_create_driver_id(body: dict | None = None,
+                             *, default_driver_id: str | None = None) -> str:
     requested = str((body or {}).get("driver") or "")
+    if not requested:
+        if default_driver_id is not None:
+            return default_driver_id
     if requested in KNOWN_DRIVER_IDS and requested in known_driver_ids():
         return requested
     if requested in KNOWN_DRIVER_IDS:

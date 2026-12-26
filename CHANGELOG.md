@@ -1,3 +1,14 @@
+## [1.7.27] - 2026-12-26
+
+收编主力 Driver 实现并把 prompts / steer / cancel / undo / fork / compact
+切到按会话归属分派：新增 `kimi-native`、`kimi-sdk-legacy`、
+`kimi-acp-legacy`、`claude-stream-json`、`codex-app-server` 五个 Driver
+并注册；`run_compact_for_session` 改为委托 `get_driver(session_id).compact`
+（ACP/SDK 显式 capability_unsupported，不再误走 Claude compact）；原生
+helper 保留为薄转发点以兼容既有 monkeypatch；`GET /sessions/{id}` 返回
+`driver` 字段。新增 `tests/test_driver_isolation.py` 覆盖同进程跨 Driver
+compact 分派、存量 meta 默认归属与 compact 业务码契约。
+
 ## [1.7.26] - 2026-12-26
 
 新增 Driver 骨架与会话固定归属地基：session meta 支持 `driver` /
