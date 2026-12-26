@@ -1,3 +1,24 @@
+## [1.7.31] - 2026-12-27
+
+`GET /api/v1/workspaces` 把任务级 worktree 当成独立工作区（app 工作区下拉框
+堆出几十个三十二位十六进制名）：
+
+- 根因：`/workspaces` 靠会话 meta 的 `owner_agent_id` 判定调度器机器会话并
+  折算进「🤖 调度任务」，但 meta 按 `CLAUDE_BRIDGE_DIR` 分区。Kimi 桥扫到
+  Claude 桥的 jsonl 会话（`jsonl_store` 固定扫 `~/.claude/projects`）时本桥
+  meta 全缺失，于是每个 `<worktree 根>/<wsid>` 都成了一条独立工作区
+  （9102 实测 44 条里 30 条为 wsid，与 30 个 worktree 会话目录一一对应）。
+- 新增 `bridge/workspace_scope.py`：按路径形状判定任务 worktree（落在
+  `WORKTREE_DIR` 之下，或任一段是 32 位十六进制 wsid），与后端/provider
+  无关，不在 API 层新增 `is_kimi()/is_codex()` 分支。
+- `api_misc.list_workspaces`（claude/kimi 共用）与
+  `codex_backend.list_workspaces` 接入该判定：命中者折算进调度虚拟工作区，
+  不再单独成条。
+- 实测：`mac:kimi`(9102) 44→13 条、wsid 条目 30→0；`mac:claude`(9100)
+  31→11 条、wsid 条目 19→0。
+- `tests/test_workspace_scope.py` 覆盖 wsid 形状、worktree 根之下、普通项目
+  目录不被误判。
+
 ## [1.7.30] - 2026-12-26
 
 W2-A 第二次返工（owner 亲验 4 处缺陷增量修复，保留 driver_router / 5 Driver 架构）：
