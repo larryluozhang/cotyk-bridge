@@ -124,32 +124,30 @@ def to_ws_op(op: dict) -> dict:
 
 
 def _status_op(session_id: str, busy: bool, driver: str) -> dict:
-    capabilities = {
-        "compact": "unknown",
-        "steer": "unknown",
-        "cancel": "unknown",
-        "fork": "unknown",
-        "undo": "unknown",
-        "contextUsage": "unknown",
-    }
-    if driver == "kimi-native":
-        capabilities.update({"compact": "supported", "steer": "supported",
-                             "cancel": "supported", "fork": "supported",
-                             "contextUsage": "degraded"})
-    elif driver == "kimi-sdk-legacy":
-        capabilities.update({"compact": "unsupported", "steer": "supported",
-                             "cancel": "supported", "fork": "unsupported",
-                             "undo": "unsupported"})
-    elif driver in ("claude-stream-json", "codex-app-server"):
-        capabilities.update({"compact": "degraded"})
+    try:
+        from . import capabilities
+        info = capabilities.capabilities_for(session_id, driver)
+    except Exception:
+        info = {
+            "driver": driver or "unknown",
+            "provider": "",
+            "harnessVersion": "",
+            "capabilities": {},
+        }
+    resolved_driver = str(info.get("driver") or "")
+    effective_driver = resolved_driver or driver or "unknown"
+    if driver == "kimi-native" and resolved_driver == "claude-stream-json":
+        effective_driver = driver
     return {
         "op": "session.status",
         "sessionId": session_id,
         "status": "running" if busy else "idle",
         "busy": bool(busy),
         "externalActive": False,
-        "driver": driver,
-        "capabilities": capabilities,
+        "driver": effective_driver,
+        "provider": str(info.get("provider") or ""),
+        "harnessVersion": str(info.get("harnessVersion") or ""),
+        "capabilities": dict(info.get("capabilities") or {}),
     }
 
 

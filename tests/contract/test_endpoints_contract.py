@@ -221,7 +221,7 @@ def test_sessions_list(client):
         expected = {"id", "title", "last_prompt", "updated_at", "busy",
                     "workspace_id", "pending_interaction",
                     # session-runtime-state-01：会话级运行方式真源下发
-                    "permission_mode", "model"}
+                    "permission_mode", "model", "driver"}
         if "dispatch_id" in s:
             expected.add("dispatch_id")
         if "origin" in s:
@@ -239,7 +239,8 @@ def test_session_lifecycle(client):
 
     info = _ok(client.get(f"/api/v1/sessions/{sid}", headers=AUTH))
     assert set(info.keys()) == {"id", "backend", "busy", "usage",
-                                "permission_mode", "model"}
+                                "permission_mode", "model", "driver",
+                                "capabilities"}
     assert set(info["usage"].keys()) == {"context_tokens", "context_limit"}
 
     msgs = _ok(client.get(f"/api/v1/sessions/{sid}/messages", headers=AUTH))

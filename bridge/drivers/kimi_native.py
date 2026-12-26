@@ -107,4 +107,96 @@ class KimiNativeDriver(ProviderDriver):
             lambda: kimi_native_proxy.run_session_action(session_id, "compact"))
         return parsed, err
 
+    async def read_messages(self, session_id: str, body: dict) -> TurnResult:
+        from .. import api_sessions
+
+        return await api_sessions._read_native_messages(session_id, body)
+
+    def list_approvals(self, session_id: str, status: str) -> list[dict] | None:
+        from .. import api_interact
+        return api_interact._list_native_interactions(session_id, status, "approval")
+
+    def respond_approval(self, session_id: str, approval_id: str, body: dict) -> bool:
+        from .. import api_interact
+        return api_interact._respond_native_interaction(
+            session_id, approval_id, body, "approval")
+
+    def list_questions(self, session_id: str, status: str) -> list[dict] | None:
+        from .. import api_interact
+        return api_interact._list_native_interactions(session_id, status, "question")
+
+    def respond_question(self, session_id: str, question_id: str, body: dict) -> bool:
+        from .. import api_interact
+        return api_interact._respond_native_interaction(
+            session_id, question_id, body, "question")
+
+    @staticmethod
+    def _native_records(session_id: str) -> list[dict]:
+        from .. import wire_canonical
+
+        directory = wire_canonical.find_session_dir(session_id)
+        wire = directory / "agents" / "main" / "wire.jsonl" if directory else None
+        if wire is None or not wire.is_file():
+            return []
+        return wire_canonical.parse_native_wire_cached(wire)[::-1]
+
+    async def read_turns(self, session_id: str, params: dict) -> TurnResult:
+        import asyncio
+
+        records = await asyncio.to_thread(self._native_records, session_id)
+        return TurnResult(data={"items": records})
+
+    async def read_subagent_turns(self, session_id: str, agent_id: str,
+                                  params: dict) -> TurnResult:
+        import asyncio
+        from .. import kimi_native_proxy
+        try:
+            data = await asyncio.to_thread(
+                kimi_native_proxy.list_agent_turns, session_id, agent_id,
+                int((params or {}).get("page_size") or 50),
+                int((params or {}).get("before_ordinal") or 0))
+            return TurnResult(data={"turns": data.get("turns") or [],
+                                    "has_more": bool(data.get("has_more")),
+                                    "meta": data.get("meta")})
+        except kimi_native_proxy.NativeProxyError as exc:
+            if exc.status is not None:
+                parsed = getattr(exc, "parsed", None) or {}
+                code = parsed.get("code")
+                msg = parsed.get("msg") or parsed.get("message") or exc.detail
+                return TurnResult(ok=False,
+                                  code=code if isinstance(code, int) and code else 40404,
+                                  msg=str(msg))
+            try:
+                from .. import kimi_sdk_backend
+                local = await asyncio.to_thread(
+                    kimi_sdk_backend.read_subagent_turns,
+                    session_id, agent_id)
+                if local is not None:
+                    _sdir, records, meta = local
+                    return TurnResult(data={"records": records, "meta": meta})
+            except Exception:
+                pass
+            return TurnResult(ok=False, code=40404, msg="子代理转录不存在")
+
+    def list_interactions(self, session_id: str, status: str) -> list[dict]:
+        from .. import api_interactions
+
+        items = api_interactions._list_native_interactions(session_id, status)
+        return [{
+            "interaction_id": item.get("interaction_id", ""),
+            "kind": item.get("kind", "approval"),
+            "request": item.get("request") or {},
+            "created_at": item.get("created_at", ""),
+        } for item in items]
+
+    def respond_interaction(
+        self, session_id: str, interaction_id: str, body: dict
+    ) -> TurnResult:
+        from .. import api_interactions
+        from ._compat import result_from_response
+
+        return result_from_response(
+            api_interactions._respond_native_interaction(
+                session_id, interaction_id, body))
+
 
