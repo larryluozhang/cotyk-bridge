@@ -36,6 +36,11 @@ log = logging.getLogger("codex-backend")
 _CODEX_COMPACT_TIMEOUT_S = 240.0
 _CODEX_COMPACT_GRACE_S = 0.5
 
+_CODEX_TRANSLATED_NOTIFICATIONS = {
+    "turn/started", "item/started", "item/agentMessage/delta",
+    "item/completed", "turn/completed", "error", "thread/tokenUsage/updated",
+}
+
 _COMPACT_ITEM_TYPES = frozenset({"contextCompaction", "context-compaction"})
 _COMPACT_FAIL_STATUS = frozenset({"failed", "cancelled", "canceled", "interrupted", "errored"})
 
@@ -885,6 +890,12 @@ async def _on_notification(method: str, params: dict) -> None:
                 except Exception:
                     pass
     ops, metas, turn_done = sess.translator.handle(method, params)
+    if not ops and method not in _CODEX_TRANSLATED_NOTIFICATIONS and not metas and not turn_done:
+        try:
+            from . import native_event_log
+            native_event_log.record_for_session(tid, f"codex:{method}", params)
+        except Exception:
+            log.debug("codex native event archive failed", exc_info=True)
     if ops:
         await hub.broadcast_ops(tid, ops)
     for m in metas:

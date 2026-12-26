@@ -78,6 +78,11 @@ def map_permission_mode(permission_mode: str) -> str:
         return "auto" if claude_has_auto_mode() else "acceptEdits"
     return PERMISSION_MODE_MAP.get(permission_mode, "default")
 
+_CLAUDE_KNOWN_TYPES = {
+    "system", "assistant", "user", "result", "stream_event",
+    "control_request", "control_response", "control_cancel_request", "ping",
+}
+
 APPROVAL_TIMEOUT = 600  # 审批/问答 pending 超时自动 deny（防进程悬挂）
 
 
@@ -374,6 +379,14 @@ class ClaudeSession:
                 if collector is not None:
                     collector.feed(ev)
                     continue
+                event_type = ev.get("type")
+                if event_type not in _CLAUDE_KNOWN_TYPES:
+                    try:
+                        from . import native_event_log
+                        native_event_log.record_for_session(
+                            self.session_id, f"claude:{event_type}", ev)
+                    except Exception:
+                        log.debug("claude native event archive failed", exc_info=True)
                 ops, metas = self.translator.feed(ev)
                 if ops:
                     await self.hub.broadcast_ops(self.session_id, ops)

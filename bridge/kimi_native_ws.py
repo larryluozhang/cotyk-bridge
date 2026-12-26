@@ -604,6 +604,12 @@ class KimiNativeWsManager:
                 self._publish_event(sid, ev)
             return ops
 
+        try:
+            from . import native_event_log
+            native_event_log.record_for_session(
+                _session_id_of(d), f"kimi_ws:{ftype}", d)
+        except Exception:
+            log.debug("kimi native ws event archive failed", exc_info=True)
         return ops
 
     process_frame = handle_frame

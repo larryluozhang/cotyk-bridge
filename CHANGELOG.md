@@ -1,3 +1,18 @@
+## [1.7.33] - 2026-12-27
+
+W3-A：未知原生事件归档与只读回放。
+
+- 新增 `bridge/native_event_log.py`：独立 `native_events.db`（WAL），有界内存
+  队列 + 后台守护线程批量写 SQLite；单条 32K 截断、每会话保留最近 500 条、
+  同会话同事件类型每秒 10 条并聚合 dropped repeats、队列溢出记录 summary；
+  归档故障不阻塞或抛出到原生事件主循环。
+- Codex 未翻译通知、Claude 非已知 stream-json 类型（compact 隔离帧除外）、
+  Kimi 原生 WS 未识别 envelope 均归档，且不新增 WS 广播。
+- 新增只读 `GET /api/v1/sessions/{id}/native-events`，复用现有 authz 与标准
+  envelope；`limit` 钳制 1..500，`after_id` 支持续读。
+- 测试覆盖 roundtrip、截断、保留上限、节流聚合、异步 flush、故障隔离、
+  API 鉴权与三处探针；版本升级至 `1.7.33`。
+
 ## [1.7.32] - 2026-12-27
 
 W2-B：能力注册表、动态 `session.status`、新建会话绑定 Driver、读端点按会话归属收口。
