@@ -505,9 +505,14 @@ class OperationManager:
     # ---------- 广播 ----------
     def _driver_for(self, session_id: str) -> str:
         driver = self._driver_cache.get(session_id)
-        if driver:
-            return driver
         try:
+            from . import session_meta
+            bound = str(session_meta.get(session_id).get("driver") or "")
+            if bound and bound != driver:
+                self._driver_cache[session_id] = bound
+                return bound
+            if driver:
+                return driver
             from . import compact_drivers
             driver = compact_drivers.describe_driver(session_id)
         except Exception:

@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import json
 import os
+import fcntl
+import threading
 import time
+from contextlib import contextmanager
+from typing import Iterator
 from pathlib import Path
 
 from .config import SESSIONS_META_DIR, ensure_dirs, load_bridge_id
@@ -74,7 +78,22 @@ _DEFAULTS = {
     "last_permission_mode": "",
     # last_model：空串=未知（同上；body 未带 model 时如实记空=服务端默认）。
     "last_model": "",
+    "driver": "",
+    "driver_version": "",
 }
+
+
+class DriverConflictError(Exception):
+    def __init__(self, existing: str, requested: str):
+        self.existing = existing
+        self.requested = requested
+        super().__init__(
+            f"session driver mismatch: bound to {existing}, requested {requested}"
+        )
+
+
+_driver_locks_guard = threading.Lock()
+_driver_locks: dict[str, threading.Lock] = {}
 
 
 def _path(session_id: str) -> Path:
@@ -98,6 +117,28 @@ def exists(session_id: str) -> bool:
     return _path(session_id).exists()
 
 
+@contextmanager
+def _driver_file_lock(session_id: str) -> Iterator[None]:
+    """Serialize driver binding across threads and local bridge processes."""
+    with _driver_locks_guard:
+        process_lock = _driver_locks.setdefault(session_id, threading.Lock())
+    lock_path = SESSIONS_META_DIR / f"{session_id}.json.lock"
+    lock_path.touch(mode=0o600, exist_ok=True)
+    try:
+        lock_file = lock_path.open("a+")
+    except FileNotFoundError:
+        ensure_dirs()
+        lock_path.touch(mode=0o600, exist_ok=True)
+        lock_file = lock_path.open("a+")
+    with process_lock:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            lock_file.close()
+
+
 def list_all() -> list[dict]:
     """全量列出会话 meta（kimi 后端会话列表的事实来源：ACP 会话不落 claude jsonl）。
 
@@ -118,6 +159,12 @@ def list_all() -> list[dict]:
 
 
 def update(session_id: str, **fields) -> dict:
+    requested_driver = fields.pop("driver", "")
+    if requested_driver:
+        driver_version = fields.get("driver_version") or ""
+        bind_driver(session_id, requested_driver, driver_version)
+        if not fields:
+            return get(session_id)
     meta = get(session_id)
     for k, v in fields.items():
         if k in _DEFAULTS:
@@ -130,6 +177,28 @@ def update(session_id: str, **fields) -> dict:
     tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
     os.replace(tmp, _path(session_id))
     return meta
+
+
+def bind_driver(session_id: str, driver: str, driver_version: str = "") -> dict:
+    """First-write-freeze the session's driver ownership."""
+    driver = str(driver)
+    if not driver:
+        raise ValueError("driver must not be empty")
+    ensure_dirs()
+    with _driver_file_lock(session_id):
+        meta = get(session_id)
+        existing = str(meta.get("driver", ""))
+        if existing:
+            if existing != driver:
+                raise DriverConflictError(existing, driver)
+            return meta
+        meta["driver"] = driver
+        if driver_version:
+            meta["driver_version"] = driver_version
+        tmp = _path(session_id).with_suffix(".tmp")
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+        os.replace(tmp, _path(session_id))
+        return get(session_id)
 
 
 def seed_native_title(session_id: str, native_title: str) -> dict:

@@ -73,6 +73,13 @@ def _error(code: str, message: str, provider_code: str | None = None) -> dict:
 def describe_driver(session_id: str) -> str:
     """返回 session.status.driver 取值（kimi-native / kimi-sdk-legacy / ...）。"""
     try:
+        from . import driver_router, session_meta
+        bound = str(session_meta.get(session_id).get("driver") or "")
+        if bound:
+            return bound
+        inferred = driver_router.resolve_driver_id(session_id)
+        if inferred:
+            return inferred
         from . import backend
         if backend.is_kimi():
             from .api_sessions import is_native_session
