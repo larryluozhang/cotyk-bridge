@@ -279,14 +279,43 @@ class NativeEventLog:
             )
             self._worker.start()
 
-    def _drain_pending(self, limit: int) -> list[dict]:
-        records: list[dict] = []
-        while len(records) < limit:
+    def _signal_pending_flush_events(self) -> None:
+        while True:
             try:
-                records.append(self._queue.get_nowait())
+                item = self._queue.get_nowait()
             except queue.Empty:
-                break
-        return records
+                return
+            if self._is_flush_event(item):
+                event = item["_flush_event"]
+                event._native_event_write_ok = False
+                event.set()
+            else:
+                try:
+                    self._queue.put_nowait(item)
+                except queue.Full:
+                    return
+
+    @staticmethod
+    def _is_flush_event(item: object) -> bool:
+        return isinstance(item, dict) and "_flush_event" in item
+
+    def _flush_pending(self, pending: list[dict]) -> bool:
+        if not pending:
+            return True
+        try:
+            self._write_records(pending)
+            return True
+        except Exception:
+            log.warning("native event batch archive failed: %d records retained",
+                        len(pending), exc_info=True)
+            return False
+
+    def _write_and_signal(self, pending: list[dict], event: object) -> None:
+        ok = self._flush_pending(pending)
+        if ok:
+            pending.clear()
+        event._native_event_write_ok = ok
+        event.set()
 
     def _worker_loop(self) -> None:
         pending: list[dict] = []
@@ -296,48 +325,56 @@ class NativeEventLog:
                 item = self._queue.get(timeout=_BATCH_INTERVAL_S)
             except queue.Empty:
                 item = None
-            if isinstance(item, dict) and "_flush_event" in item:
-                if pending:
-                    try:
-                        self._write_records(pending)
-                    except Exception:
-                        log.warning("native event flush archive failed", exc_info=True)
-                    pending.clear()
-                item["_flush_event"].set()
+            if self._is_flush_event(item):
+                self._write_and_signal(pending, item["_flush_event"])
+                last_flush = time.monotonic()
                 continue
             if item is not None:
                 pending.append(item)
-                pending.extend(self._drain_pending(_BATCH_SIZE - len(pending)))
+                while len(pending) < _BATCH_SIZE:
+                    try:
+                        next_item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if self._is_flush_event(next_item):
+                        self._write_and_signal(pending, next_item["_flush_event"])
+                        break
+                    pending.append(next_item)
             self._flush_overflow_summaries()
             now = time.monotonic()
             if pending and (len(pending) >= _BATCH_SIZE
                             or now - last_flush >= _BATCH_INTERVAL_S):
-                try:
-                    self._write_records(pending)
-                except Exception:
-                    log.warning("native event batch archive failed", exc_info=True)
-                pending.clear()
+                if self._flush_pending(pending):
+                    pending.clear()
                 last_flush = now
 
         while True:
             try:
-                pending.append(self._queue.get_nowait())
+                item = self._queue.get_nowait()
             except queue.Empty:
                 break
-        if pending:
-            try:
-                self._write_records(pending)
-            except Exception:
-                log.warning("native event final archive failed", exc_info=True)
+            if self._is_flush_event(item):
+                self._write_and_signal(pending, item["_flush_event"])
+            else:
+                pending.append(item)
+        self._flush_pending(pending)
+        self._signal_pending_flush_events()
 
     def flush(self, timeout: float = 2.0) -> bool:
-        deadline = time.monotonic() + max(0.0, timeout)
+        timeout = max(0.0, timeout)
+        deadline = time.monotonic() + timeout
+        worker: threading.Thread | None = None
+        event = threading.Event()
         try:
             self._flush_overflow_summaries(force=True)
+            if self._queue.full():
+                return False
             self._ensure_worker()
-            event = threading.Event()
-            self._queue.put({"_flush_event": event}, timeout=max(0.01, timeout))
-            return event.wait(max(0.01, deadline - time.monotonic()))
+            self._queue.put({"_flush_event": event}, timeout=timeout)
+            worker = self._worker
+            if not event.wait(max(0.01, deadline - time.monotonic())):
+                return False
+            return bool(getattr(event, "_native_event_write_ok", True))
         except queue.Full:
             log.warning("native event flush queue full")
             return False

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -192,3 +193,67 @@ def _async_false(*args, **kwargs):
     async def call():
         return False
     return call()
+
+
+def test_w3_flush_sentinel_not_swallowed_in_batch(tmp_path):
+    event_log = NativeEventLog(tmp_path / "native.db")
+    records = [{
+        "session_id": "s1",
+        "driver": "codex-app-server",
+        "event_type": f"queued-{index}",
+        "payload_json": json.dumps({"index": index}, ensure_ascii=False),
+        "created_at": 100.0 + index,
+    } for index in range(10)]
+    for record in records:
+        event_log._queue.put(record)
+    sentinel = threading.Event()
+    event_log._queue.put({"_flush_event": sentinel})
+    worker = threading.Thread(target=event_log._worker_loop, daemon=True)
+    worker.start()
+    try:
+        assert sentinel.wait(1.0)
+        items = event_log.query("s1", limit=500)
+        assert [item["eventType"] for item in items] == [
+            f"queued-{index}" for index in range(10)]
+    finally:
+        event_log._stopped = True
+        worker.join(timeout=2.0)
+
+
+def test_w3_codex_known_notifications_not_archived(tmp_path, monkeypatch):
+    import asyncio
+
+    from bridge import codex_backend
+
+    calls = []
+    monkeypatch.setattr(
+        native_event_log, "record_for_session",
+        lambda sid, event_type, payload: calls.append(
+            {"sessionId": sid, "eventType": event_type, "payload": payload}))
+    monkeypatch.setattr(codex_backend, "handle_compact_notification", _async_noop)
+    monkeypatch.setattr(codex_backend, "_route_subagent_notification", _async_false)
+    codex_backend.registry.sessions.pop("codex-ignore-sid", None)
+    try:
+        known_methods = [
+            "item/commandExecution/outputDelta",
+            "item/reasoning/textDelta",
+            "turn/diff/updated",
+            "process/outputDelta",
+            "item/fileChange/outputDelta",
+        ]
+        for method in known_methods:
+            asyncio.run(codex_backend._on_notification(
+                method, {"threadId": "codex-ignore-sid",
+                         "itemId": "i1", "delta": "x"}))
+        assert calls == []
+
+        asyncio.run(codex_backend._on_notification(
+            "vendor/unknownFutureEvent",
+            {"threadId": "codex-ignore-sid", "value": 1}))
+        assert calls == [{
+            "sessionId": "codex-ignore-sid",
+            "eventType": "codex:vendor/unknownFutureEvent",
+            "payload": {"threadId": "codex-ignore-sid", "value": 1},
+        }]
+    finally:
+        codex_backend.registry.sessions.pop("codex-ignore-sid", None)
