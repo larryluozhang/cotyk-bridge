@@ -142,19 +142,65 @@ def test_w2a_prompt_and_cancel_use_session_driver(isolated_meta, monkeypatch):
     ]
 
 
-def test_w2a_unbound_legacy_meta_defaults_to_claude(isolated_meta):
-    _write_meta(isolated_meta, "s-legacy", {"backend": "", "origin": ""})
+def test_w2a_unbound_legacy_meta_defaults_to_claude(isolated_meta, monkeypatch):
+    monkeypatch.setattr(api_sessions, "is_native_session", lambda sid: False)
+    monkeypatch.setattr(driver_router, "_native_wire_path", lambda sid: None)
+    advertised = isolated_meta / ".claude-bridge" / "sessions"
+    advertised.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(session_meta, "SESSIONS_META_DIR", advertised)
+    _write_meta(advertised, "s-legacy", {"backend": "", "origin": ""})
     assert driver_router.resolve_driver_id("s-legacy") == "claude-stream-json"
 
 
-def test_w2a_create_session_binds_resolved_driver(isolated_meta, monkeypatch):
+def test_w2a_unmarked_kimi_meta_resolves_sdk(isolated_meta, monkeypatch):
+    monkeypatch.setattr(api_sessions, "is_native_session", lambda sid: False)
+    monkeypatch.setattr(driver_router, "_native_wire_path", lambda sid: None)
+    kimi_dir = isolated_meta / ".kimi-bridge" / "sessions"
+    kimi_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(session_meta, "SESSIONS_META_DIR", kimi_dir)
+    _write_meta(kimi_dir, "s-kimi-legacy", {"backend": "", "origin": ""})
+    assert driver_router.resolve_driver_id("s-kimi-legacy") == "kimi-sdk-legacy"
+
+
+def test_w2a_create_session_rejects_cross_harness_driver(isolated_meta, monkeypatch):
     monkeypatch.setattr(backend, "BACKEND", "kimi")
-    created = asyncio.run(api_sessions.create_session({
+    resp = asyncio.run(api_sessions.create_session({
         "driver": "claude-stream-json",
         "metadata": {"cwd": "", "title": "explicit"},
     }))
+    assert resp["code"] == 40001
+
+
+def test_w2a_create_session_kimi_defaults_to_sdk(isolated_meta, monkeypatch):
+    monkeypatch.setattr(backend, "BACKEND", "kimi")
+    created = asyncio.run(api_sessions.create_session({
+        "metadata": {"cwd": "", "title": "plain", "dispatch_id": "d1"},
+    }))
     sid = created["data"]["id"]
-    assert session_meta.get(sid)["driver"] == "claude-stream-json"
+    assert session_meta.get(sid)["driver"] == "kimi-sdk-legacy"
+
+
+def test_w2a_compact_native_routes_through_operation_manager(
+        isolated_meta, monkeypatch):
+    from bridge import operation_manager as om_mod
+
+    sid = "s-native-compact"
+    _write_meta(isolated_meta, sid, {"driver": "kimi-native"})
+    mgr = om_mod.OperationManager(
+        db_path=isolated_meta / f"{sid}.db",
+        broadcast_fn=lambda _sid, _ops: None)
+
+    async def _runner(_sid, _op, _emit):
+        return _ok_outcome({"tokensBefore": 10, "tokensAfter": 4})
+
+    mgr._runner = _runner
+    monkeypatch.setattr(om_mod, "op_manager", mgr)
+    try:
+        resp = asyncio.run(api_sessions.compact_session(sid))
+        # 终态经 OperationManager 统一映射：成功回 HTTP 200 + code=0。
+        assert resp["code"] == 0
+    finally:
+        asyncio.run(mgr.shutdown())
 
 
 def test_w2a_get_session_returns_driver(isolated_meta, monkeypatch):

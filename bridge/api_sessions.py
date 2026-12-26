@@ -761,6 +761,17 @@ async def create_session(body: dict):
     dispatch_id = md.get("dispatch_id") or ""
     if want_worktree and not cwd:
         return envelope({}, code=40001, msg="worktree 模式必须提供 cwd")
+    requested_driver = str(body.get("driver") or "").strip()
+    create_driver_id = ""
+    if requested_driver:
+        # 显式 driver 选择只允许本桥所属 harness，跨 harness 建会话明确拒绝，
+        # 避免把 Kimi 会话冻结绑成 claude-stream-json（反之亦然）。
+        try:
+            validated_driver = driver_router.default_create_driver_id(body)
+        except ValueError as e:
+            return envelope({}, code=40001, msg=str(e))
+        if requested_driver in driver_router.KNOWN_DRIVER_IDS:
+            create_driver_id = validated_driver
     if backend.is_codex():
         if want_worktree:
             # codex 同样走 session_meta：先建 worktree，把 worktree 路径作为会话 cwd。
@@ -791,10 +802,7 @@ async def create_session(body: dict):
                 or "manual",
             )
             driver_router.bind_new_session_driver(
-                tid, driver_router.default_create_driver_id(
-                    body, default_driver_id=driver_router.CODEX_APP_SERVER
-                )
-            )
+                tid, driver_router.default_create_driver_id(body))
             (session_meta.SESSIONS_META_DIR / f"{tmp_sid}.json").unlink(missing_ok=True)
             return envelope(res)
         # codex 非 worktree 建会话（返工续现场等 plain 路径）：元数据必须落库——
@@ -816,18 +824,22 @@ async def create_session(body: dict):
                 permission_mode=md.get("permission_mode") or "manual",
             )
             driver_router.bind_new_session_driver(
-                tid, driver_router.default_create_driver_id(
-                    body, default_driver_id=driver_router.CODEX_APP_SERVER
-                )
-            )
+                tid, driver_router.default_create_driver_id(body))
         return envelope(res)
     workspace_id = body.get("workspace_id") or (
         jsonl_store.workspace_id_of(cwd) if cwd else ""
     )
+    if not create_driver_id:
+        try:
+            create_driver_id = driver_router.default_create_driver_id(
+                body, allow_native=False)
+        except ValueError as e:
+            return envelope({}, code=40001, msg=str(e))
     # NATIVE-FIRST-CREATE（方案 A，owner 2026-12-18）：仅用户手动新建
     # （无 dispatch_id 且非 worktree）优先走原生 :58627；派工 worker 与
     # worktree 会话保持 SDK 路径（看门狗 / turn_end_audit / worktree 生命周期）。
-    if backend.is_kimi() and not dispatch_id and not want_worktree:
+    if (backend.is_kimi() and not dispatch_id and not want_worktree
+            and requested_driver in ("", driver_router.KIMI_NATIVE)):
         native_resp, fallback_sdk = await _try_create_native_kimi_session(
             body, cwd=cwd, workspace_id=workspace_id, dispatch_id=dispatch_id,
             owner_agent_id=md.get("owner_agent_id") or "",
@@ -835,6 +847,9 @@ async def create_session(body: dict):
             permission_mode=md.get("permission_mode") or "")
         if not fallback_sdk:
             return native_resp
+        # 原生请求未发出才回落 SDK：此时会话归属是 SDK，不能绑 kimi-native。
+        if create_driver_id == driver_router.KIMI_NATIVE:
+            create_driver_id = driver_router.KIMI_SDK_LEGACY
     sid = str(uuid.uuid4())
     if want_worktree:
         from . import worktree
@@ -859,11 +874,7 @@ async def create_session(body: dict):
         # 防止调度器放权会话被 app 的 manual 默认重建（每步确认事故）
         permission_mode=(body.get("metadata") or {}).get("permission_mode") or "manual",
     )
-    driver_router.bind_new_session_driver(
-        sid, driver_router.default_create_driver_id(
-                body, default_driver_id=driver_router.CLAUDE_STREAM_JSON
-            )
-    )
+    driver_router.bind_new_session_driver(sid, create_driver_id)
     return envelope(
         {
             "id": sid,
@@ -1762,25 +1773,8 @@ async def compact_session(session_id: str, request: Request = None,
     if not idem:
         idem = str(body.get("idempotencyKey") or "").strip()
 
-    from . import driver_router
-    try:
-        driver = driver_router.get_driver(session_id)
-    except LookupError:
-        driver = None
-    if driver is not None and driver.driver_id == driver_router.KIMI_NATIVE:
-        try:
-            from . import kimi_native_ws
-            kimi_native_ws.ensure_subscribed(session_id)
-        except Exception:
-            log.debug("kimi native ws ensure_subscribed skipped for %s",
-                      session_id, exc_info=True)
-        from . import compact_drivers
-        parsed, err = await driver.compact_action(session_id)
-        if err is not None:
-            return err
-        data = (parsed.get("data") if isinstance(parsed, dict) else None) or {}
-        return envelope(data if isinstance(data, dict) else {})
-
+    # 统一走 OperationManager → run_compact_for_session → driver.compact，
+    # native 会话不得绕过同步/异步/幂等契约直调 compact_action。
     from .operation_manager import op_manager
     op = await op_manager.get_or_create_compact(
         session_id, kind="compact", idempotency_key=idem or None)

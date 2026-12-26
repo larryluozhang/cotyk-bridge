@@ -1,3 +1,28 @@
+## [1.7.29] - 2026-12-26
+
+W2-A 返工（owner 亲验 3+1 处缺陷增量修复，架构不变）：
+
+- 新建会话不再硬绑 `claude-stream-json`：删除三处 `default_driver_id` 硬编码，
+  改由 `default_create_driver_id(body)` 按本桥真实后端解析；Kimi SDK/
+  worktree 创建路径显式 `allow_native=False` 绑 `kimi-sdk-legacy`，避免
+  普通客户端在 Kimi 桥新建的会话被冻结绑成 `claude-stream-json` 造成
+  compact/driver 归属全错。
+- 存量无 `backend`/`origin` 标记的 Kimi 会话不再误判为 `claude-stream-json`：
+  `driver_router` 先查原生/wire 证据，再按 `SESSIONS_META_DIR` 所在桥目录
+  （`~/.kimi-bridge` vs `~/.claude-bridge`）判定归属，Kimi 桥目录兜底
+  `kimi-sdk-legacy`。
+- `POST /sessions/{id}:compact` 恢复统一 `OperationManager` 契约：删除
+  `KIMI_NATIVE` 直调 `driver.compact_action` 绕过端点，native 会话同样走
+  `op_manager.get_or_create_compact` → `run_compact_for_session` →
+  `driver.compact`，同步 25s 窗口 / 异步 operationId / 幂等语义不变。
+- `default_create_driver_id` 对显式 `body["driver"]` 校验 harness 归属，
+  跨 harness 请求抛 `ValueError`，`create_session` 映射 HTTP 400 + code
+  40001，严禁静默跨 harness 绑定；未知值保持原回落行为。
+
+`tests/test_driver_isolation.py` 新增：跨 harness 建会话拒绝、Kimi 桥
+默认 SDK 绑定、无标存量 Kimi meta 归属、native compact 走
+OperationManager 回归。
+
 ## [1.7.27] - 2026-12-26
 
 ## [1.7.28] - 2026-12-26
