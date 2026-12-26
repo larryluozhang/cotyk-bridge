@@ -1,3 +1,10 @@
+## [1.7.26] - 2026-12-26
+
+新增 Driver 骨架与会话固定归属地基：session meta 支持 `driver` /
+`driver_version`，首次绑定后冻结；新增五类 Driver 标识解析、注册表与
+默认创建 Driver 推断。compact 的展示归属和 operation 缓存改为优先读取
+meta，本阶段不改现有 API 执行路径。
+
 ## [1.7.25] - 2026-12-26
 
 修复 W2B（1.7.24）在 main.py `_startup` 引用未导入的 `backend` 导致的
