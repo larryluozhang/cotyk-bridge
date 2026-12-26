@@ -424,7 +424,7 @@ async def list_workspaces():
     """从会话 jsonl 聚合 distinct cwd（codex 时走 thread/list）。"""
     if backend.is_codex():
         return envelope({"items": await backend.list_workspaces()})
-    from . import session_meta
+    from . import session_meta, workspace_scope
     from .config import WORKTREE_DIR
     counter: Counter[str] = Counter()
     agent_n = 0
@@ -432,12 +432,17 @@ async def list_workspaces():
     for s in jsonl_store.list_sessions():
         jsonl_ids.add(s["id"])
         # 调度器派生的机器会话（owner_agent_id 标记）聚合到虚拟工作区，
-        # 不再按 worktree 路径散成一堆十六进制工作区
+        # 不再按 worktree 路径散成一堆十六进制工作区。meta 按桥目录分区，
+        # 跨桥会话在本桥查不到 meta（2026-12-27 实测：9102 扫到 30 个
+        # claude worktree 会话而 meta 全缺失）——再按路径形状兜底。
         if session_meta.get(s["id"]).get("owner_agent_id"):
             agent_n += 1
             continue
         if s["cwd"]:
-            counter[s["cwd"]] += 1
+            if workspace_scope.is_task_worktree(s["cwd"]):
+                agent_n += 1
+            else:
+                counter[s["cwd"]] += 1
     # meta 全扫兜底：kimi 等后端没有 jsonl，owner 会话聚合到调度虚拟区；
     # FIX-20261121-8：非 owner 的 meta 会话（kimi 无 jsonl）cwd 也计入聚合，
     # 否则 kimi 桥 /workspaces 永远空列表（此前只扫 claude jsonl 的 cwd）
@@ -448,7 +453,10 @@ async def list_workspaces():
         if m.get("owner_agent_id"):
             agent_n += 1
         elif m.get("cwd"):
-            counter[m["cwd"]] += 1
+            if workspace_scope.is_task_worktree(m["cwd"]):
+                agent_n += 1
+            else:
+                counter[m["cwd"]] += 1
     try:
         from . import runtime_config as _rc
         for _w in (_rc.get().get("workspaces") or []):
