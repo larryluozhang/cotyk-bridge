@@ -33,7 +33,7 @@ class ClaudeStreamJsonDriver(ProviderDriver):
             return TurnResult(ok=False, code=40001,
                               msg="prompt_ids must be a non-empty array of strings")
         return await _as._steer_registry(session_id, prompt_ids,
-                                         queued_hint=True)  # type: ignore[attr-defined]
+                                         queued_hint=False)  # type: ignore[attr-defined]
 
     async def cancel(self, session_id: str) -> TurnResult:
         return await _cancel_registry(session_id)

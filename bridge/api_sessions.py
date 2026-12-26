@@ -762,16 +762,19 @@ async def create_session(body: dict):
     if want_worktree and not cwd:
         return envelope({}, code=40001, msg="worktree 模式必须提供 cwd")
     requested_driver = str(body.get("driver") or "").strip()
+    if requested_driver and requested_driver not in driver_router.KNOWN_DRIVER_IDS:
+        # 规格书 §2.3：未在 DRIVERS 注册的显式 driver 返回 400 code=40001，
+        # 不得静默回落进程默认 driver。
+        return envelope({}, code=40001,
+                        msg=f"driver not registered: {requested_driver}")
     create_driver_id = ""
     if requested_driver:
-        # 显式 driver 选择只允许本桥所属 harness，跨 harness 建会话明确拒绝，
-        # 避免把 Kimi 会话冻结绑成 claude-stream-json（反之亦然）。
+        # 显式 driver 选择只允许本桥所属 harness；跨 harness 明确拒绝
+        # （避免把 Kimi 会话冻结绑成 claude-stream-json，反之亦然）。
         try:
-            validated_driver = driver_router.default_create_driver_id(body)
+            create_driver_id = driver_router.default_create_driver_id(body)
         except ValueError as e:
             return envelope({}, code=40001, msg=str(e))
-        if requested_driver in driver_router.KNOWN_DRIVER_IDS:
-            create_driver_id = validated_driver
     if backend.is_codex():
         if want_worktree:
             # codex 同样走 session_meta：先建 worktree，把 worktree 路径作为会话 cwd。
@@ -829,17 +832,18 @@ async def create_session(body: dict):
     workspace_id = body.get("workspace_id") or (
         jsonl_store.workspace_id_of(cwd) if cwd else ""
     )
-    if not create_driver_id:
-        try:
-            create_driver_id = driver_router.default_create_driver_id(
-                body, allow_native=False)
-        except ValueError as e:
-            return envelope({}, code=40001, msg=str(e))
+    # 实际创建路径与绑定 Driver 必须一致：显式 kimi-native 仅用于原生创建；
+    # 派工(dispatch_id)/worktree 只能走 SDK → 明确拒绝，绝不冻结错绑。
+    if (create_driver_id == driver_router.KIMI_NATIVE
+            and (dispatch_id or want_worktree)):
+        return envelope({}, code=40001,
+                        msg="kimi-native 不支持派工(dispatch_id)/worktree 创建，"
+                            "请改用 kimi-sdk-legacy")
     # NATIVE-FIRST-CREATE（方案 A，owner 2026-12-18）：仅用户手动新建
     # （无 dispatch_id 且非 worktree）优先走原生 :58627；派工 worker 与
     # worktree 会话保持 SDK 路径（看门狗 / turn_end_audit / worktree 生命周期）。
     if (backend.is_kimi() and not dispatch_id and not want_worktree
-            and requested_driver in ("", driver_router.KIMI_NATIVE)):
+            and create_driver_id in ("", driver_router.KIMI_NATIVE)):
         native_resp, fallback_sdk = await _try_create_native_kimi_session(
             body, cwd=cwd, workspace_id=workspace_id, dispatch_id=dispatch_id,
             owner_agent_id=md.get("owner_agent_id") or "",
@@ -850,6 +854,14 @@ async def create_session(body: dict):
         # 原生请求未发出才回落 SDK：此时会话归属是 SDK，不能绑 kimi-native。
         if create_driver_id == driver_router.KIMI_NATIVE:
             create_driver_id = driver_router.KIMI_SDK_LEGACY
+    if not create_driver_id:
+        # 走到 SDK/worktree 实建路径：按 SDK 归属解析，绝不用 allow_native
+        # 的默认值把未走原生的会话绑成 kimi-native。
+        try:
+            create_driver_id = driver_router.default_create_driver_id(
+                body, allow_native=False)
+        except ValueError as e:
+            return envelope({}, code=40001, msg=str(e))
     sid = str(uuid.uuid4())
     if want_worktree:
         from . import worktree
@@ -1331,24 +1343,11 @@ async def _send_registry_prompt(session_id: str, body: dict,
 
 
 def _turn_result(resp) -> "TurnResult":
-    from .drivers.base import TurnResult
-    if hasattr(resp, "status_code"):
-        content = getattr(resp, "content", None)
-        if isinstance(content, dict):
-            return TurnResult(
-                ok=(content.get("code", 0) == 0),
-                data=content.get("data") or {},
-                http_status=int(resp.status_code),
-                code=int(content.get("code") or 0),
-                msg=str(content.get("msg") or ""))
-        return TurnResult(ok=False, http_status=int(resp.status_code))
-    if isinstance(resp, dict):
-        return TurnResult(
-            ok=(resp.get("code", 0) == 0),
-            data=resp.get("data") if isinstance(resp.get("data"), dict) else {},
-            code=int(resp.get("code") or 0),
-            msg=str(resp.get("msg") or ""))
-    return TurnResult()
+    # 单一实现：委托 _compat.result_from_response，确保 JSONResponse.body
+    # （Starlette 的 .body bytes，非 .content）与 envelope dict 的
+    # code/msg/data/http_status/ok 完整透传，杜绝错误被吞成假成功信封。
+    from .drivers._compat import result_from_response
+    return result_from_response(resp)
 
 
 def is_native_session(session_id: str) -> bool:

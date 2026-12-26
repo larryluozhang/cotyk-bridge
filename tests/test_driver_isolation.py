@@ -268,3 +268,105 @@ def test_w2a_compact_http_contract_codes(isolated_meta, monkeypatch):
              "providerCode": None}),
     ))
     assert resp_empty["code"] == 40910
+
+
+def test_w2a_send_prompt_model_gate_preserves_error_envelope(
+        isolated_meta, monkeypatch):
+    """JSONResponse(400, code=40001) 必须完整透传，不得被吞成 code=0,msg=ok。"""
+    from fastapi.responses import JSONResponse
+
+    async def _deny_gate(model):
+        return JSONResponse(
+            status_code=400,
+            content={"code": 40001, "msg": "MODEL_DENIED by pool",
+                     "data": {"status": "error"}})
+
+    class _Sess:
+        async def send(self, **_kw):
+            raise AssertionError("model gate must short-circuit before send")
+
+    class _Reg:
+        sessions = {"s-gate": _Sess()}
+
+        def get(self, sid):
+            return self.sessions.get(sid)
+
+    monkeypatch.setattr(backend, "BACKEND", "claude")
+    _write_meta(isolated_meta, "s-gate",
+                {"driver": "claude-stream-json", "title": "t",
+                 "title_pinned": True, "permission_mode": "manual"})
+    monkeypatch.setattr(api_sessions, "_registry", lambda: _Reg())
+    monkeypatch.setattr(api_sessions, "_model_gate", _deny_gate)
+
+    res = asyncio.run(api_sessions._send_registry_prompt(
+        "s-gate", {"content": [{"type": "text", "text": "hi"}]},
+        content=[{"type": "text", "text": "hi"}]))
+    assert res.code == 40001
+    assert res.http_status == 400
+    assert res.msg
+    assert res.data
+
+
+def test_w2a_turn_result_preserves_native_jsonresponse(
+        isolated_meta, monkeypatch):
+    """_route_native_prompt 返回 503 JSONResponse 时应透传 code=50301。"""
+    from fastapi.responses import JSONResponse
+
+    async def _route_native(session_id, content, body):
+        return JSONResponse(
+            status_code=503,
+            content={"code": 50301, "msg": "native unreachable",
+                     "data": {"status": "native_unreachable"}})
+
+    monkeypatch.setattr(api_sessions, "_route_native_prompt", _route_native)
+    _write_meta(isolated_meta, "s-native-503", {"driver": "kimi-native"})
+    from bridge import kimi_native_ws
+    monkeypatch.setattr(kimi_native_ws, "ensure_subscribed", lambda sid: None)
+
+    from bridge.drivers.kimi_native import KimiNativeDriver
+    driver = KimiNativeDriver()
+    res = asyncio.run(driver.send_prompt(
+        "s-native-503", {"content": [{"type": "text", "text": "hi"}]}))
+    assert res.code == 50301
+    assert res.http_status == 503
+    assert res.msg
+
+
+def test_w2a_create_session_kimi_native_rejected_for_sdk_path(
+        isolated_meta, monkeypatch):
+    """显式 kimi-native 叠加 dispatch_id/worktree 不得冻结绑成 kimi-native。"""
+    monkeypatch.setattr(backend, "BACKEND", "kimi")
+    resp = asyncio.run(api_sessions.create_session({
+        "driver": "kimi-native",
+        "metadata": {"cwd": "", "title": "dispatch", "dispatch_id": "d1"},
+    }))
+    assert resp["code"] == 40001
+
+
+def test_w2a_create_session_rejects_unregistered_driver(
+        isolated_meta, monkeypatch):
+    monkeypatch.setattr(backend, "BACKEND", "kimi")
+    resp = asyncio.run(api_sessions.create_session({
+        "driver": "nonexistent-driver",
+        "metadata": {"cwd": "", "title": "bad"},
+    }))
+    assert resp["code"] == 40001
+
+
+def test_w2a_claude_codex_steer_uses_queued_hint_false(
+        isolated_meta, monkeypatch):
+    """Claude/Codex steer 必须 queued_hint=False（仅 kimi 系为 True）。"""
+    calls = []
+
+    async def _steer_registry(session_id, prompt_ids, queued_hint):
+        calls.append((session_id, queued_hint))
+        return TurnResult(data={"steered": True, "prompt_ids": prompt_ids})
+
+    monkeypatch.setattr(api_sessions, "_steer_registry", _steer_registry)
+
+    from bridge.drivers.claude_stream_json import ClaudeStreamJsonDriver
+    from bridge.drivers.codex_app_server import CodexAppServerDriver
+    body = {"prompt_ids": ["p1"]}
+    asyncio.run(ClaudeStreamJsonDriver().steer("s-claude", body))
+    asyncio.run(CodexAppServerDriver().steer("s-codex", body))
+    assert calls == [("s-claude", False), ("s-codex", False)]

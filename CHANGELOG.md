@@ -1,3 +1,21 @@
+## [1.7.30] - 2026-12-26
+
+W2-A 第二次返工（owner 亲验 4 处缺陷增量修复，保留 driver_router / 5 Driver 架构）：
+
+- `_turn_result` 假成功信封：委托 `drivers/_compat.result_from_response`，正确解析
+  Starlette `JSONResponse.body`（此前只看 `.content`，模型池拒绝 40001、adopt_legacy
+  50001 等错误被吞成 `code=0,msg=ok`）。消除两套重复实现。
+- 显式 `driver="kimi-native"` 叠加 `dispatch_id`/`worktree` 时不再冻结错绑：
+  该组合只能走 SDK/worktree 实体路径，现在明确拒绝 HTTP 400 + code=40001；
+  SDK/worktree 实建路径的默认 driver 解析改为 `allow_native=False`，绝不出
+  「SDK 会话 meta 绑 kimi-native」。
+- 未注册 `body["driver"]` 现抛 `ValueError`，`create_session` 统一映射
+  code 40001（规格书 §2.3），不再静默回落进程默认 driver。
+- Claude / Codex Driver 的 `steer` 改 `queued_hint=False`，恢复非 kimi 原有
+  响应语义（仅 kimi 系 Driver 回落 `_steer_registry` 保留 queued hint）。
+
+`tests/test_driver_isolation.py` 新增对应 4 点回归。
+
 ## [1.7.29] - 2026-12-26
 
 W2-A 返工（owner 亲验 3+1 处缺陷增量修复，架构不变）：
