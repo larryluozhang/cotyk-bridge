@@ -5,8 +5,11 @@ codex 原生 token 级 delta → append op（比 claude 后端体验好）。
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any
+
+log = logging.getLogger("uvicorn")
 
 
 def _collab_tool_frame(item: dict) -> dict:
@@ -139,7 +142,18 @@ class CodexTranslator:
                     ops.extend(self.subagent_tracker.flush())
 
         elif method == "error":
-            # 顶层错误通知（如模型调用失败 willRetry=false）：终结当前 turn
+            # 顶层错误通知。codex 会在 error 上带 willRetry：
+            # - willRetry=True：codex 在当前 turn 内部自动重试（turn_id 不变），
+            #   不发 turn/completed，也不重发 turn/started，turn 仍处于 running；
+            #   此时绝不能终结 turn / 清 busy / 广播失败终态。
+            # - willRetry=False 或缺省（老版本 codex）：确为不可恢复错误，终结当前 turn。
+            if p.get("willRetry") is True:
+                errmsg = ((p.get("error") or {}).get("message")) or "unknown error"
+                log.debug("codex error notification with willRetry=True (%s); "
+                          "turn 保持 running，等待 codex 自动重试", errmsg[:120])
+                # 保持 turn_open=True，不写 busy_changed，不置 turn_done，
+                # 不 emit 终结性 turn.upsert(failed) —— 让调用方维持 busy 状态。
+                return ops, metas, turn_done
             errmsg = ((p.get("error") or {}).get("message")) or "unknown error"
             if self.turn_open:
                 self.turn_open = False
