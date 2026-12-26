@@ -1,3 +1,20 @@
+## [1.7.27] - 2026-12-26
+
+修复 codex 桥把 `error` 通知带 `willRetry=True`（codex 当前 turn 内自动重试）
+误当 turn 终结的 bug：桥此前不看 `willRetry`，一律 `turn_open=False` +
+`busy_changed=False` + `turn_done=True`，导致 `CodexSession.busy` 被误置
+`False`、并向外广播 turn 失败终态，而 codex 实际仍在同一 turn（turn_id
+不变）干活，后续状态彻底错乱。
+
+- `bridge/codex_translate.py`：`error` 分支先查 `willRetry`。`willRetry=True`
+  时保持 `turn_open=True`，不写 `busy_changed`、不置 `turn_done`、不 emit
+  终结性 `turn.upsert(failed)`（仅 debug log），让调用方维持 busy / running；
+  `willRetry=False` 或缺省（老版本 codex 不带该字段）保持原有终结逻辑不变。
+- `bridge/codex_backend.py`：`_CodexCompactWaiter` 的 `error` 分支在
+  `willRetry=True` 时不再把进行中的 compact 误判失败（codex 重试后 compact
+  仍可能成功）。
+- 新增 `tests/test_codex_will_retry.py` 覆盖三态语义与 `CodexSession` 消费链。
+
 ## [1.7.26] - 2026-12-26
 
 新增 Driver 骨架与会话固定归属地基：session meta 支持 `driver` /

@@ -217,6 +217,9 @@ class _CodexCompactWaiter:
             return
 
         if method == "error":
+            if params.get("willRetry") is True:
+                # codex 在当前 turn 内自动重试：compact 仍可能成功，不误判失败
+                return
             if self.saw_item or self.saw_item_started or self.item_done:
                 emsg = _codex_err_text(params.get("error")) or "codex error notification"
                 self._fail(emsg)
