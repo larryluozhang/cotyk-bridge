@@ -1,3 +1,21 @@
+## 1.7.36（2026-12-28 北京时间）
+
+修复「已删除的会话仍出现在列表里，客户端把它当有效会话继续发消息」（手机端会话漂移事故）：
+
+- **native 并集分支补 `deleted`/`archived` 统一过滤**：`GET /sessions` 合并 `~/.kimi-code`
+  原生档案时，此前只判 `archived` 并绕过 `_filter`。而 `:delete` 是桥软删除（只写
+  `meta.deleted`，原生 wire/state 保留、`:restore` 可恢复），于是已删会话照常整店端出。
+  2026-12-28 实测：`mac:kimi`(9102) 列表里有 11 个 `meta.deleted=true` 却仍在列；
+  `deleted_only=true` 还混入 `null` id 行。手机端择中这些「看似正常」的会话继续发 prompt，
+  表现为「新建的对话跑进了别的会话」。现按 `_filter(archived, deleted)` 同口径过滤，
+  `deleted_only` 也只回真正软删的会话。
+- **并集分支 `workspace_id`/`dispatch_id` 取 meta**：此前硬编码 `""`，与同函数注释
+  「meta 优先（信息更全：workspace_id/dispatch/title 覆盖）」相悖，导致只出现在原生
+  档案侧的会话在客户端分组/工作区归属恒空。现按 meta 的 `owner_agent_id` →
+  `__agent_dispatch__`、否则 `meta.workspace_id` 回填。
+- `tests/test_native_first_create.py` 新增 2 条回归：软删会话不出现在主列表但出现在
+  `deleted_only`；并集分支行携带 meta 的 `workspace_id`。
+
 ## 1.7.35（2026-12-27 北京时间）
 
 修复手机/桌面经账本代理（`proxy://`）访问时「重命名 HTTP 405」与「上下文 token 用量不显示」：

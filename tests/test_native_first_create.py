@@ -409,6 +409,56 @@ class NativeFirstCreateTests(unittest.TestCase):
         self.assertEqual(row["last_turn_outcome"], "completed")
         self.assertEqual(row["last_prompt"], "hi")
 
+    def test_soft_deleted_native_session_hidden_from_list(self):
+        """软删除必须对 native 并集分支同样生效（2026-12-28 会话漂移事故）。
+
+        `:delete` 只落桥 meta.deleted，原生档案里的 wire/state 仍在；此前
+        并集分支只判 archived，已删会话照常整店端出，客户端会把它当成
+        有效会话继续发消息（手机端表现为"新建的对话跑进了别的会话"）。"""
+        sid = self._post_session().json()["data"]["id"]
+        # 模拟原生档案仍在（该会话确实会出现在 scan 里）
+        old_scan = kimi_native_listing.scan
+        kimi_native_listing.scan = lambda: [{
+            "id": sid, "title": "原生标题", "cwd": self.cwd, "archived": False,
+            "last_prompt": "hi", "created_at": time.time(),
+            "updated_at": time.time() + 5, "dir_mtime": time.time(),
+        }]
+        try:
+            before = self.client.get("/api/v1/sessions").json()["data"]["items"]
+            self.assertIn(sid, [i["id"] for i in before])
+
+            d = self.client.post(f"/api/v1/sessions/{sid}:delete")
+            self.assertEqual(d.status_code, 200, d.text)
+
+            after = self.client.get("/api/v1/sessions").json()["data"]["items"]
+            self.assertNotIn(sid, [i["id"] for i in after])
+            deleted_only = self.client.get(
+                "/api/v1/sessions?deleted_only=true").json()["data"]["items"]
+            self.assertIn(sid, [i["id"] for i in deleted_only])
+        finally:
+            kimi_native_listing.scan = old_scan
+
+    def test_native_union_row_carries_meta_workspace(self):
+        """并集分支的 workspace_id 取 meta，而不是恒空（下拉框/分组依赖它）。"""
+        sid = self._post_session().json()["data"]["id"]
+        session_meta.update(sid, workspace_id="ws-under-test")
+        # 让该会话只出现在 native scan 侧（meta 分支列不到它）
+        old_scan = kimi_native_listing.scan
+        kimi_native_listing.scan = lambda: [{
+            "id": sid, "title": "", "cwd": self.cwd, "archived": False,
+            "last_prompt": "", "created_at": time.time(),
+            "updated_at": time.time(), "dir_mtime": time.time(),
+        }]
+        old_all = session_meta.list_all
+        session_meta.list_all = lambda: []
+        try:
+            items = self.client.get("/api/v1/sessions").json()["data"]["items"]
+        finally:
+            kimi_native_listing.scan = old_scan
+            session_meta.list_all = old_all
+        row = [i for i in items if i["id"] == sid][0]
+        self.assertEqual(row["workspace_id"], "ws-under-test")
+
     def test_undo_and_compact_route_to_native_for_bridge_native(self):
         sid = self._post_session().json()["data"]["id"]
         actions = []

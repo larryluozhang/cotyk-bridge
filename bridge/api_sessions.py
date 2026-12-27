@@ -500,7 +500,10 @@ async def list_sessions(
             origin = _origin_of(meta, n["id"])
             if origin == "native" and n["id"] in getattr(reg, "sessions", {}):
                 origin = "bridge"
-            if origin == "native" and not _filter(n["archived"], False):
+            # 软删除/归档必须与 meta 分支同口径过滤（2026-12-28 会话漂移事故）：
+            # 此前只判 archived，`:delete` 只落 meta.deleted，已删会话仍整店端出
+            # ——手机端把已删会话当有效会话继续发消息，表现为"会话漂移"。
+            if not _filter(n["archived"], meta["deleted"]):
                 continue
             items.append({
                 "id": n["id"],
@@ -509,8 +512,11 @@ async def list_sessions(
                 "updated_at": datetime.fromtimestamp(
                     n["updated_at"] or time.time(), timezone.utc).isoformat(),
                 "busy": reg.busy(n["id"]) or _native_busy(n["id"]),
-                "workspace_id": "",
-                "dispatch_id": "",
+                # meta 是归属真相（桥建会话带 workspace_id，调度会话带
+                # owner_agent_id）；native 存量无 meta 时才为空
+                "workspace_id": ("__agent_dispatch__" if meta["owner_agent_id"]
+                                 else meta["workspace_id"] or ""),
+                "dispatch_id": meta["dispatch_id"],
                 "pending_interaction": _merged_pending(n["id"]),
                 "last_turn_outcome": _outcome_of(n["id"]),
                 "origin": origin,
