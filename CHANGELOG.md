@@ -1,3 +1,10 @@
+## [1.7.39] - 2026-12-28
+
+### Fixed
+- Native turn and subagent watchers now keep independent incremental cursors per wire path, preventing duplicate sessions in multiple working directories from repeatedly re-reading full `wire.jsonl` files.
+- Native subagent path checks cache resolved roots and avoid full path resolution unless a symlink escape check is required.
+- Native turn and subagent watcher default polling intervals increased from 1.5s to 5.0s while preserving environment variable overrides.
+
 ## [1.7.38] - 2026-12-28
 
 修复旧 SDK 布局会话在桥重启后被误归一为原生 session_ id、最终返回 HTTP 502 的问题：

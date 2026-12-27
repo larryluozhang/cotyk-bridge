@@ -28,7 +28,7 @@ from . import backend, session_meta
 
 log = logging.getLogger("uvicorn")
 
-_DEFAULT_INTERVAL_S = 1.5
+_DEFAULT_INTERVAL_S = 5.0
 
 _EARLY_FAIL_MESSAGE = (
     "模型调用失败（上游返回错误）；原生 CLI 可能继续重试，"
@@ -106,7 +106,7 @@ class NativeTurnEventWatcher:
         self._sleep = sleep_fn or asyncio.sleep
         self._sdk_owned = sdk_owned_fn or _is_sdk_owned
         self._task: asyncio.Task | None = None
-        self._tails: dict[str, _MainTail] = {}
+        self._tails: dict[tuple[str, str], _MainTail] = {}
         self._baseline_done = False
         self._pending: set[asyncio.Task] = set()
 
@@ -239,6 +239,7 @@ class NativeTurnEventWatcher:
         """
         batches: list[tuple[str, list[dict]]] = []
         first_scan = not self._baseline_done
+        seen_tails: set[tuple[str, str]] = set()
         for sid, wire in self._wires_fn():
             if not sid or not isinstance(wire, Path):
                 continue
@@ -247,10 +248,12 @@ class NativeTurnEventWatcher:
                     continue
             except Exception:
                 continue
-            tail = self._tails.get(sid)
+            key = (sid, str(wire))
+            seen_tails.add(key)
+            tail = self._tails.get(key)
             if tail is None:
                 tail = _MainTail()
-                self._tails[sid] = tail
+                self._tails[key] = tail
                 if first_scan:
                     # 启动基线：已存在内容不补发（历史 turn 不重播）
                     try:
@@ -269,6 +272,9 @@ class NativeTurnEventWatcher:
                 batches.append((sid, ops))
                 if dispatch:
                     self._dispatch(sid, ops)
+        for key in list(self._tails):
+            if key not in seen_tails:
+                del self._tails[key]
         self._baseline_done = True
         return batches
 
