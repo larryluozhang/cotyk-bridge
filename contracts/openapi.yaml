@@ -55,9 +55,13 @@ servers:
         default: "9100"
 tags:
   - name: misc
-    description: 健康检查 / 版本 / 元信息 / 审计 / 运行时配置 / 模型与工作区列表 / 文件中转
+    description: 健康检查 / 版本 / 元信息 / 审计 / 运行时配置 / 模型与工作区列表 / 文件中转 / 桥实例信息
   - name: sessions
     description: 会话生命周期与对话（桥核心执行面；账本经此操纵执行）
+  - name: executions
+    description: Managed Exec —— worker 经桥启动/查询/取消受管后台执行（长命令），桥监控生命周期
+  - name: extensions
+    description: 会话驱动扩展（provider 命名空间声明 + 受控执行，按 min_role / capability 授权）
   - name: interact
     description: 会话内人机交互（approval / question / abort）
   - name: worktree
@@ -103,6 +107,22 @@ paths:
       summary: 桥身份（bridge_id / backend / version）
       responses:
         "200": {$ref: "#/components/responses/EnvelopeOK"}
+  /api/v1/server-info:
+    get:
+      tags: [misc]
+      summary: 桥实例信息 + 能力广播（capability_auth / host_backend / 设备可见主机清单）
+      description: |
+        ADR-REALM-v1 D1/M1（REALM-P1-6 扩展）：桥实例信息 + 能力广播。
+        capability_auth 告知 app：设备 capability token 鉴权可用（audience=本桥），
+        静态桥 token 过渡兼容期仍被接受。
+        REALM-P2：附带本桥 host:backend 标识；设备请求（X-Device-Key）另返回该设备
+        可见主机清单 visible_hosts（静态桥 token 请求不含此字段）。
+      responses:
+        "200":
+          description: "data={bridge_id, version, api_version: v1, host_backend: <host>:<backend>, capability_auth: {supported: true, audience: bridge:<bridge_id>, static_token_accepted: true}, visible_hosts?: [string]}"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+        "403": {$ref: "#/components/responses/Envelope403"}
   /api/v1/audit:
     get:
       tags: [misc]
@@ -578,6 +598,102 @@ paths:
         "200":
           description: 回更新后的完整 profile（形状同 GET）
           content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+  /api/v1/sessions/{session_id}/operations/{operation_id}:
+    get:
+      tags: [sessions]
+      summary: 操作查询（compact 等长操作的异步状态轮询；账本代理白名单内）
+      parameters:
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: operation_id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: "data={operationId, kind, state, sessionId, error, result, createdAt, updatedAt}；state ∈ accepted/queued/running/succeeded/failed/cancelled/unknown；operation 不存在或不属于该会话 code=40404"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+  /api/v1/sessions/{session_id}/title:
+    patch:
+      tags: [sessions]
+      summary: 显式重命名会话标题（最高优先级，置 title_pinned；空 title 解除锁定回落自动命名）
+      description: |
+        body {"title": "..."}：写 meta.title 并置 title_pinned=true；空 title（缺失/空串/
+        空白）= 解除锁定，回落自动（native 会话下次进列表时重新播种 native 标题，
+        桥自建会话走首条 prompt 自动命名）。支持原生标题的驱动会尽力同步原生标题并
+        回执 native_synced；同步失败不报假失败（native_synced=false + native_sync_error）。
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: {type: string, description: 空/缺省/纯空白 = 解除锁定回落自动命名}
+      responses:
+        "200":
+          description: "data={id, title, title_pinned, native_synced?, native_sync_error?}"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+        "403": {$ref: "#/components/responses/Envelope403"}
+  /api/v1/sessions/{session_id}/native-events:
+    get:
+      tags: [sessions]
+      summary: 归档的原生事件只读查询（按 id 升序游标分页；native_event_log）
+      parameters:
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: after_id, in: query, schema: {type: integer, default: 0, minimum: 0}, description: 只取 id 大于该值的记录（增量游标；负数按 0 处理）}
+        - {name: limit, in: query, schema: {type: integer, default: 100}, description: "服务端钳制到 1..500"}
+      responses:
+        "200":
+          description: "data={items: [{id, sessionId, driver, eventType, payload, createdAt}], nextAfterId}（nextAfterId 为末条 id，空页回落 after_id）"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+  /api/v1/sessions/{session_id}/extensions:
+    get:
+      tags: [extensions]
+      summary: 列出该会话驱动声明的扩展（键为扩展名；无效声明静默跳过）
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      responses:
+        "200":
+          description: "data 为以 extension_name 为键的映射，值含 title, description, paramsSchema, minRole, confirm, timeoutMs；扩展名须为 <provider>.<name>，含 delete/reset/rotate/revoke/secret 词强制 minRole=owner"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+  /api/v1/sessions/{session_id}/extensions/{extension_name}:
+    post:
+      tags: [extensions]
+      summary: 执行扩展（body 为扩展参数对象，按 paramsSchema 校验；结果中敏感键脱敏）
+      description: |
+        授权：中间件先要求 Operator 及以上（设备另受 host 授权矩阵与 grant 裁决）；
+        端点再按扩展声明 minRole 校验角色，capability token 另须带 scope
+        `session.extension` 或 `ext:<extension_name>`。执行超时取声明 timeoutMs。
+        错误均以非 2xx HTTP 状态 + 信封 code 返回（见各状态说明）。
+      parameters:
+        - {$ref: "#/components/parameters/SessionId"}
+        - {name: extension_name, in: path, required: true, schema: {type: string}, description: "须等于声明键，形如 <provider>.<name>"}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: true, description: "扩展参数，缺省为空对象，须满足该扩展 paramsSchema"}
+      responses:
+        "200":
+          description: "data={extension, result}；result 中 token/secret/password/api_key/authorization/cookie/private_key 等键的值脱敏为 \"***\""
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "400":
+          description: 参数非法（HTTP 400，code=40020：params 非对象或未通过 paramsSchema）
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+        "403":
+          description: 角色不足或缺少扩展 capability（HTTP 403，code=40300）
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "404":
+          description: 该会话/驱动未声明此扩展（HTTP 404，code=40420）
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "502":
+          description: 扩展执行异常（HTTP 502，code=50220；错误信息清理 Bearer/token 后截断 200 字符）
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "504":
+          description: 扩展执行超时（HTTP 504，code=50420）
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   # ---- interact（api_interact.py）----
   /api/v1/sessions/{session_id}/approvals:
     get:
@@ -711,6 +827,98 @@ paths:
       parameters: [$ref: "#/components/parameters/SessionId"]
       responses:
         "200": {$ref: "#/components/responses/EnvelopeOK"}
+  /api/v1/sessions/{session_id}:cancel:
+    post:
+      tags: [interact]
+      summary: "取消进行中的 turn（:cancel 别名，与 /cancel 同一实现 cancel_turn；见 /cancel）"
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      responses:
+        "200": {$ref: "#/components/responses/EnvelopeOK"}
+  # ---- executions（api_executions.py，Managed Exec）----
+  /api/v1/executions:
+    get:
+      tags: [executions]
+      summary: 受管执行列表（session_id / status 过滤，按 started_at 升序）
+      parameters:
+        - {name: session_id, in: query, schema: {type: string, default: ""}, description: 空 = 不过滤}
+        - {name: status, in: query, schema: {type: string, default: "", enum: ["", queued, running, completed, failed, cancelled, lost]}, description: 空 = 不过滤}
+      responses:
+        "200":
+          description: "data={executions:[ExecutionRecord]}"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+    post:
+      tags: [executions]
+      summary: 启动受管后台执行（command 与 session_id 必填；幂等：同 execution_id 或 Idempotency-Key 返回已有记录）
+      parameters:
+        - {name: Idempotency-Key, in: header, required: false, schema: {type: string}, description: 幂等键；body.execution_id 缺省时使用，命中已有记录直接回已存在记录（msg=idempotent-replay）}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [command, session_id]
+              properties:
+                command: {type: string, description: 经 shell 执行的命令}
+                session_id: {type: string}
+                execution_id: {type: string, description: 幂等键；缺省回落 Idempotency-Key，再缺省由桥生成 uuid}
+                cwd: {type: string, description: 工作目录；空 = 桥进程 cwd}
+                attempt_id: {type: string}
+                turn_id: {type: string}
+                awaited: {type: boolean, default: false, description: 显式阻塞 turn 完成（无它则 turn-end 钩子不等待）}
+                env: {type: object, additionalProperties: {type: string}, description: 叠加在 CLI 环境之上的额外环境变量}
+                max_runtime_s: {type: integer, default: 0, description: 整体超时秒数；0 = 不限（超时标记失败不杀进程）}
+                no_output_timeout_s: {type: integer, default: 0, description: 无输出告警阈值秒数；0 = 不启用哨兵}
+      responses:
+        "200":
+          description: "data=ExecutionRecord；缺 command/session_id code=40001；幂等重放 msg=idempotent-replay；命令无法启动时记录 status=failed + spawn_error"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+        "403": {$ref: "#/components/responses/Envelope403"}
+  /api/v1/executions/waiting-sessions:
+    get:
+      tags: [executions]
+      summary: 等待态会话一览（含未完成且 awaited 的 execution，映射 session_id → execution_id 列表）
+      responses:
+        "200":
+          description: "data={waiting:{<session_id>: [execution_id, ...]}}"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+  /api/v1/executions/{execution_id}:
+    get:
+      tags: [executions]
+      summary: 受管执行详情
+      parameters:
+        - {name: execution_id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: "data=ExecutionRecord；不存在 code=40404"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+  /api/v1/executions/{execution_id}/result:
+    get:
+      tags: [executions]
+      summary: 受管执行结果交接（result_ref 指向的落盘 JSON，含输出与退出码）
+      parameters:
+        - {name: execution_id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: "data={execution_id, command, exit_code, finished_at, truncated, output}；结果未生成或 execution 不存在 code=40404"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+  /api/v1/executions/{execution_id}/cancel:
+    post:
+      tags: [executions]
+      summary: 取消受管执行（运行中：SIGTERM + 状态置 cancelled；已终态幂等返回当前记录）
+      parameters:
+        - {name: execution_id, in: path, required: true, schema: {type: string}}
+      responses:
+        "200":
+          description: "data=ExecutionRecord；不存在 code=40404"
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+        "401": {$ref: "#/components/responses/Envelope401"}
+        "403": {$ref: "#/components/responses/Envelope403"}
   # ---- worktree（api_sessions.py E1）----
   /api/v1/sessions/{session_id}/worktree:
     get:
@@ -807,6 +1015,40 @@ components:
         workspace_id: {type: string, description: 派工会话为 __agent_dispatch__}
         dispatch_id: {type: string}
         pending_interaction: {type: [string, "null"]}
+    ExecutionRecord:
+      type: object
+      description: Managed Exec 执行记录（execution_registry.ExecutionRegistry）
+      required: [execution_id, session_id, command, managed, awaited, status, pid, started_at, finished_at, exit_code, result_ref, events]
+      properties:
+        execution_id: {type: string}
+        session_id: {type: string}
+        attempt_id: {type: string, default: ""}
+        turn_id: {type: string, default: ""}
+        command: {type: string}
+        command_fingerprint: {type: string, description: sha256(command) 前 16 位}
+        managed: {type: boolean, description: false = 桥侧扫描发现的未受管后台逃逸（unmanaged-<sid>-<pid>-<ts>）}
+        awaited: {type: boolean, description: true = 阻塞 turn 完成直到该执行结束}
+        status: {type: string, enum: [queued, running, completed, failed, cancelled, lost], description: lost = 桥重启后 pid 已死且无法采集退出码}
+        pid: {type: [integer, "null"]}
+        started_at: {type: string, format: date-time}
+        last_output_at_epoch: {type: number}
+        finished_at: {type: string, description: 未结束为空串}
+        exit_code: {type: [integer, "null"]}
+        result_ref: {type: string, description: 结果交接文件路径；未生成为空串}
+        max_runtime_s: {type: integer}
+        no_output_timeout_s: {type: integer}
+        spawn_error: {type: string, description: 仅启动失败时出现}
+        unmanaged: {type: boolean}
+        unmanaged_reason: {type: string}
+        events:
+          type: array
+          description: 最近 50 条生命周期事件
+          items:
+            type: object
+            properties:
+              ts: {type: string, format: date-time}
+              kind: {type: string}
+              detail: {type: object, additionalProperties: true}
     # ---- WS 订阅协议 v2（AND-RT-01：晚订阅 Replay+Cursor）----
     WsSubscribeV3:
       type: object
