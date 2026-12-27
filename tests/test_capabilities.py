@@ -44,7 +44,10 @@ def test_w2b_capability_matrix_and_values(
     assert caps["compact"] == compact
     assert caps["steer"] == steer
     assert caps["contextUsage"] == context_usage
-    assert caps["nativeCommands"] == {}
+    if driver_id == "kimi-native":
+        assert set(caps["nativeCommands"]) == {"kimi.session.get_raw_state"}
+    else:
+        assert caps["nativeCommands"] == {}
     assert set(caps) == {
         "compact", "steer", "cancel", "fork", "undo", "contextUsage",
         "subagent", "interactions", "nativeCommands",

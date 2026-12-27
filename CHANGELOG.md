@@ -1,3 +1,15 @@
+## [1.7.34] - 2026-12-27
+
+W4-A：受控 Native Extension 白名单、Schema、权限复核、审计与脱敏。
+
+- 新增 `bridge/extensions.py`：`ExtensionSpec`、声明校验、参数 Schema 子集
+  校验及递归敏感字段脱敏；扩展名强制 provider 前缀，敏感名强制 owner。
+- Driver 基类提供同步 `extensions()` 与 `execute_extension()`；Kimi Native
+  注册只读 `kimi.session.get_raw_state`，复用现有原生代理配置返回脱敏状态。
+- `capabilities_for` 将有效扩展声明转成 `nativeCommands`，坏声明跳过。
+- 新增扩展列表与执行端点：逐请求复核角色、Capability scope、跨后端 grant、
+  参数 Schema；成功/失败均审计，超时映射 504，异常与结果脱敏。
+
 ## [1.7.33] - 2026-12-27
 
 W3-A：未知原生事件归档与只读回放。

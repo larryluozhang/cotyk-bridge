@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 
-from . import driver_router, session_meta
+from . import driver_router, extensions as extension_registry, session_meta
 
 
 _CAPABILITY_VALUES = {"supported", "degraded", "unsupported"}
@@ -21,6 +22,7 @@ _DEFAULT_CAPABILITIES = {
 _VERSION_TTL_S = 300.0
 _version_cache: dict[str, tuple[float, str]] = {}
 _version_lock = threading.Lock()
+log = logging.getLogger("uvicorn")
 
 
 def _normalize(value: object) -> str:
@@ -68,10 +70,23 @@ def capabilities_for(session_id: str, driver_hint: str | None = None) -> dict:
     declared["nativeCommands"] = {}
     if driver is not None:
         try:
-            import inspect
             extensions = getattr(driver, "extensions", None)
-            if callable(extensions) and not inspect.iscoroutinefunction(extensions):
-                declared["nativeCommands"] = dict(extensions(session_id) or {})
+            if callable(extensions):
+                public_commands = {}
+                for name, spec in (extensions(session_id) or {}).items():
+                    try:
+                        valid = extension_registry.validate_spec(
+                            spec, str(getattr(driver, "provider_name", "") or ""))
+                        if name != valid.name or name != spec.name:
+                            raise ValueError("extension declaration key mismatch")
+                        public_commands[name] = extension_registry.spec_public_dict(valid)
+                    except Exception:
+                        log.warning(
+                            "invalid extension declaration skipped: %s/%s",
+                            str(getattr(driver, "provider_name", "") or ""), name,
+                            exc_info=True)
+                        continue
+                declared["nativeCommands"] = public_commands
         except Exception:
             declared["nativeCommands"] = {}
     try:

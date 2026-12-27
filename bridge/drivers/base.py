@@ -3,6 +3,8 @@ from __future__ import annotations
 import abc
 from dataclasses import dataclass, field
 
+from ..extensions import ExtensionSpec
+
 
 @dataclass
 class TurnResult:
@@ -59,7 +61,7 @@ class ProviderDriver(abc.ABC):
     async def list_models(self, session_id: str | None = None) -> list[dict]:
         return []
 
-    async def extensions(self, session_id: str) -> dict:
+    def extensions(self, session_id: str) -> dict[str, ExtensionSpec]:
         return {}
 
     async def execute_extension(
