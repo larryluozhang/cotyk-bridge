@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import json
+from urllib.parse import quote
+
+from ..extensions import ExtensionSpec, redact_secrets
 from .base import ProviderDriver, TurnResult
 from ._compat import result_from_response
 
@@ -7,6 +12,54 @@ from ._compat import result_from_response
 class KimiNativeDriver(ProviderDriver):
     driver_id = "kimi-native"
     provider_name = "kimi"
+
+    _RAW_STATE_EXTENSION = ExtensionSpec(
+        name="kimi.session.get_raw_state",
+        title="获取原生会话状态",
+        description="只读返回 Kimi 原生服务当前会话状态（已脱敏）",
+        params_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        min_role="operator",
+        confirm=False,
+        timeout_ms=10000,
+    )
+
+    def extensions(self, session_id: str) -> dict[str, ExtensionSpec]:
+        return {self._RAW_STATE_EXTENSION.name: self._RAW_STATE_EXTENSION}
+
+    async def execute_extension(self, session_id: str, name: str, params: dict) -> dict:
+        if name != self._RAW_STATE_EXTENSION.name:
+            raise LookupError(name)
+        from .. import kimi_native_proxy
+
+        state = await asyncio.to_thread(self._read_raw_state, session_id)
+        return redact_secrets(state)
+
+    @staticmethod
+    def _read_raw_state(session_id: str) -> dict:
+        """只读原生会话详情；连接异常保留给 API 层映射 502/503。"""
+        from .. import kimi_native_proxy
+
+        status, body = kimi_native_proxy._request(
+            "GET", f"/api/v1/sessions/{quote(session_id, safe='')}", timeout=5.0)
+        if status == 404:
+            raise LookupError(session_id)
+        if status != 200:
+            try:
+                parsed = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                parsed = {}
+            detail = parsed.get("msg") if isinstance(parsed, dict) else ""
+            raise kimi_native_proxy.NativeProxyError(
+                status, body, str(detail or f"native session status={status}"))
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise kimi_native_proxy.NativeProxyError(
+                502, body, "原生会话状态响应不是 JSON") from exc
+        data = parsed.get("data") if isinstance(parsed, dict) else None
+        if not isinstance(data, dict) or not data.get("id"):
+            raise LookupError(session_id)
+        return data
 
     def capabilities(self, session_id: str) -> dict:
         return {

@@ -11,7 +11,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
 
-from . import api_devices, api_executions, api_grants, api_interactions, api_interact, api_misc, api_native_events, api_sessions, authz, ws
+from . import api_devices, api_executions, api_extensions, api_grants, api_interactions, api_interact, api_misc, api_native_events, api_sessions, authz, ws
 from .config import ensure_dirs, load_token
 from .mdns_discovery import advertiser
 from .registry import registry
@@ -183,4 +183,5 @@ app.include_router(api_sessions.router)
 app.include_router(api_interact.router)
 app.include_router(api_interactions.router)
 app.include_router(api_native_events.router)
+app.include_router(api_extensions.router)
 app.include_router(ws.router)
