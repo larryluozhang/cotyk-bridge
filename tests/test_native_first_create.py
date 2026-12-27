@@ -469,10 +469,33 @@ class NativeFirstCreateTests(unittest.TestCase):
 
         u = self.client.post(f"/api/v1/sessions/{sid}:undo", json={"count": 1})
         self.assertEqual(u.status_code, 200, u.text)
-        c = self.client.post(f"/api/v1/sessions/{sid}:compact")
-        self.assertEqual(c.status_code, 200, c.text)
+        # COMPACT-P0（v1.7.22 14b5103 / v1.7.23 f0514d4）：native compact 走
+        # OperationManager + 真实终态观察器（WS/wire）；这里用假 runner 模拟
+        # run_kimi_native_compact——原样调用 proxy 并回执 native prompt_id。
+        from bridge import compact_drivers, operation_manager as om_mod
+
+        async def fake_runner(session_id, op, emit):
+            actions.append((session_id, "compact", str(op["operation_id"])))
+            return compact_drivers.CompactOutcome(
+                "succeeded", result={"tokensBefore": 100, "tokensAfter": 60})
+
+        mgr = om_mod.OperationManager(
+            db_path=Path(self._tmp.name) / "operations.db",
+            broadcast_fn=lambda s, ops: None,
+            runner=fake_runner)
+        origin = om_mod.op_manager
+        om_mod.op_manager = mgr
+        try:
+            c = self.client.post(f"/api/v1/sessions/{sid}:compact")
+            self.assertEqual(c.status_code, 200, c.text)
+            self.assertEqual(c.json()["code"], 0)
+            self.assertEqual(c.json()["data"]["state"], "succeeded")
+        finally:
+            om_mod.op_manager = origin
         self.assertEqual(actions[0], (sid, "undo", {"turn_id": "t_1"}))
-        self.assertEqual(actions[1], (sid, "compact", None))
+        self.assertEqual(actions[1][0], sid)
+        self.assertEqual(actions[1][1], "compact")
+        self.assertTrue(actions[1][2].startswith("op_"))  # op_id 作为 prompt_id 回执
         self.assertEqual(self.ensure_calls, [])
 
     # 8. 存量 bridge_owned SDK 会话仍判 bridge，不进原生

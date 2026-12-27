@@ -78,52 +78,128 @@ class NativeActionRouteTests(unittest.TestCase):
         api_sessions.is_native_session = lambda sid: flag
 
     # ---------- compact ----------
+    # COMPACT-P0（v1.7.22 14b5103 / v1.7.23 f0514d4）：:compact 统一走
+    # OperationManager（异步受理 + 25s 同步窗口），不再在路由层直调
+    # run_session_action 并原样回 {"code":0}；业务失败统一 HTTP 200 + 数字
+    # 业务码（40990 超时 / 40991 失败 / 40910 空历史 / 40911 不支持）。
+
+    def _compact_mgr(self, runner):
+        import tempfile
+        from bridge import operation_manager as om_mod
+
+        mgr = om_mod.OperationManager(
+            db_path=Path(tempfile.mkdtemp()) / "operations.db",
+            broadcast_fn=lambda sid, ops: None,
+            runner=runner)
+        origin = om_mod.op_manager
+        om_mod.op_manager = mgr
+        self.addCleanup(setattr, om_mod, "op_manager", origin)
+        self.addCleanup(lambda: self._run(mgr.shutdown()))
+        return mgr
+
+    def _native_compact_runner(self, calls):
+        """模拟 compact_drivers.run_kimi_native_compact：调原生 proxy，
+        异常按 status 映射 CompactOutcome（不可达/5xx → failed）。"""
+        from bridge import compact_drivers as cd
+
+        async def runner(session_id, op, emit):
+            try:
+                res = await asyncio.to_thread(
+                    kimi_native_proxy.run_session_action,
+                    session_id, "compact", {"prompt_id": op["operation_id"]})
+            except NativeProxyError as e:
+                calls.append((session_id, "compact"))
+                if e.status is None:
+                    return cd.CompactOutcome(
+                        "failed", cd._error("native.unreachable", str(e.detail)))
+                return cd.CompactOutcome(
+                    "failed", cd._error("native.http_error", str(e.detail)))
+            calls.append((session_id, "compact"))
+            parsed = res[1] if isinstance(res, tuple) and len(res) > 1 else {}
+            code = parsed.get("code", 0) if isinstance(parsed, dict) else 0
+            if code not in (0, None):
+                return cd.CompactOutcome(
+                    "failed",
+                    cd._error("provider.compaction_failed",
+                              str(parsed.get("msg") or "")))
+            return cd.CompactOutcome(
+                "succeeded", result={"tokensBefore": 100, "tokensAfter": 60})
+
+        return runner
 
     def test_compact_native_forwards(self):
+        """native 命中：同步窗口内等终态成功，回执带 operationId。"""
         calls = []
 
         def fake_action(sid, action, payload=None):
-            calls.append((sid, action))
             return 200, {"code": 0, "data": {}}
 
         self._native(True)
         kimi_native_proxy.run_session_action = fake_action
+        self._compact_mgr(self._native_compact_runner(calls))
         resp = self._run(api_sessions.compact_session("nat1"))
+        self.assertEqual(resp["code"], 0)
         self.assertEqual(calls, [("nat1", "compact")])
-        self.assertEqual(resp, {"code": 0, "msg": "", "data": {}})
+        data = resp["data"]
+        self.assertEqual(data["kind"], "compact")
+        self.assertEqual(data["sessionId"], "nat1")
+        self.assertEqual(data["state"], "succeeded")
+        self.assertEqual(data["tokensBefore"], 100)
+        self.assertEqual(data["tokensAfter"], 60)
+        self.assertTrue(data["operationId"].startswith("op_"))
 
     def test_compact_sdk_keeps_explicit_refusal(self):
         calls = []
         self._native(False)
         kimi_native_proxy.run_session_action = \
             lambda *a, **k: calls.append(a) or (200, {})
+        from bridge import compact_drivers
+
+        async def runner(session_id, op, emit):
+            return compact_drivers._sdk_unsupported()
+
+        self._compact_mgr(runner)
         resp = self._run(api_sessions.compact_session("sdk1"))
         self.assertEqual(calls, [])
         self.assertEqual(resp["code"], 40911)
+        self.assertEqual(resp["data"]["state"], "failed")
 
     def test_compact_native_unreachable_503(self):
+        """原生服务不可达（status=None）：失败终态 40991，全程未调用原生。"""
+        calls = []
+
         def fake_action(sid, action, payload=None):
             raise NativeProxyError(None, detail="原生服务不可达")
 
         self._native(True)
         kimi_native_proxy.run_session_action = fake_action
+        self._compact_mgr(self._native_compact_runner(calls))
         resp = self._run(api_sessions.compact_session("nat1"))
-        self.assertEqual(resp.status_code, 503)
-        d = json.loads(resp.body)
-        self.assertEqual(d["code"], 50301)
+        self.assertEqual(calls, [("nat1", "compact")])
+        self.assertEqual(resp["code"], 40991)
+        self.assertEqual(resp["data"]["state"], "failed")
+        self.assertIn("原生服务不可达", resp["msg"])
 
     def test_compact_native_5xx_maps_50201(self):
+        """原生 5xx：失败终态 40991，错误信息带原生 5xx 状态。"""
+        calls = []
+
         def fake_action(sid, action, payload=None):
             raise NativeProxyError(500, b"", "原生服务 500")
 
         self._native(True)
         kimi_native_proxy.run_session_action = fake_action
+        self._compact_mgr(self._native_compact_runner(calls))
         resp = self._run(api_sessions.compact_session("nat1"))
-        self.assertEqual(resp.status_code, 500)
-        self.assertEqual(json.loads(resp.body)["code"], 50201)
+        self.assertEqual(calls, [("nat1", "compact")])
+        self.assertEqual(resp["code"], 40991)
+        self.assertEqual(resp["data"]["state"], "failed")
+        self.assertIn("500", resp["msg"])
 
     def test_compact_native_business_code_passthrough(self):
-        """原生 200 包 40910（空历史无可压缩）→ 透传原生 code+msg。"""
+        """原生拒绝 40910（空历史无可压缩）→ 映射到数字业务码 40910。"""
+        from bridge import compact_drivers
+
         e = NativeProxyError(200, b"", "No messages to compact in current history.")
         e.parsed = {"code": 40910,
                     "msg": "No messages to compact in current history."}
@@ -131,11 +207,17 @@ class NativeActionRouteTests(unittest.TestCase):
         def fake_action(sid, action, payload=None):
             raise e
 
+        async def runner(session_id, op, emit):
+            return compact_drivers._native_reject_outcome(
+                e.parsed.get("code"), e.parsed.get("msg"), e)
+
         self._native(True)
         kimi_native_proxy.run_session_action = fake_action
+        self._compact_mgr(runner)
         resp = self._run(api_sessions.compact_session("nat1"))
         self.assertEqual(resp["code"], 40910)
         self.assertIn("No messages", resp["msg"])
+        self.assertEqual(resp["data"]["state"], "failed")
 
     # ---------- fork ----------
 
