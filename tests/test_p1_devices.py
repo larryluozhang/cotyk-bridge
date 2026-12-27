@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+from fastapi import WebSocketDisconnect
 from fastapi.testclient import TestClient
 
 from bridge import devices
@@ -40,6 +42,13 @@ def _complete(data, name, role=None):
                        headers={"Host": "localhost:9199"})
 
 
+def _assert_ws_rejected(headers):
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect("/api/v1/ws", headers=headers):
+            pass
+    assert exc_info.value.code == 4401
+
+
 def test_bridge_pubkey_fingerprint_format():
     pub, fp = devices.bridge_pubkey_fingerprint()
     assert fp.startswith("sha256:") and len(fp) == len("sha256:") + 64
@@ -56,6 +65,7 @@ def test_pairing_start_and_complete_first_device_owner():
     assert data["expires_in"] == 300
     qr = json.loads(data["qr_payload"])
     assert qr["bridge_id"] and qr["secret"] == data["secret"]
+    assert qr["pairing_id"] == data["pairing_id"]
     assert qr["bridge_pubkey_fingerprint"] == data["bridge_pubkey_fingerprint"]
     assert qr["bridge_url"].startswith("http")
 
@@ -68,6 +78,20 @@ def test_pairing_start_and_complete_first_device_owner():
     assert dev["public_key"] == "testpubkey-phone-1"
     assert dev["token_hash"] != d["device_token"]  # 只存哈希
     assert dev["status"] == "active"
+
+
+def test_build_qr_payload_pairing_id_is_backward_compatible():
+    payload_without_id = json.loads(
+        devices.build_qr_payload("http://bridge.local:9199", "secret-1"))
+    assert payload_without_id["bridge_url"] == "http://bridge.local:9199"
+    assert payload_without_id["secret"] == "secret-1"
+    assert payload_without_id["pairing_id"] == ""
+
+    payload_with_id = json.loads(devices.build_qr_payload(
+        "http://bridge.local:9199", "secret-2", pairing_id="pairing-2"))
+    assert payload_with_id["pairing_id"] == "pairing-2"
+    assert payload_with_id["secret"] == "secret-2"
+    assert payload_with_id["bridge_url"] == "http://bridge.local:9199"
 
 
 def test_pairing_secret_replay_rejected():
@@ -166,3 +190,40 @@ def test_no_credentials_401():
     # pairing/complete 保持开放（设备此时还没有 token）
     r = client.post("/api/v1/pairing/complete", json={}, headers={"Host": "localhost:9199"})
     assert r.status_code != 401
+
+
+def test_ws_accepts_active_device_tokens_and_rejects_invalid_or_revoked():
+    _reset_devices()
+    data = _pair(intended_role="operator")
+    d = _complete(data, "ws-device").json()["data"]
+    device_token = d["device_token"]
+
+    with client.websocket_connect(
+        "/api/v1/ws", headers={"X-Device-Key": device_token}
+    ) as ws:
+        assert json.loads(ws.receive_text())["type"] == "server_hello"
+
+    with client.websocket_connect(
+        "/api/v1/ws", headers={"Authorization": f"Bearer {device_token}"}
+    ) as ws:
+        assert json.loads(ws.receive_text())["type"] == "server_hello"
+
+    with client.websocket_connect(
+        "/api/v1/ws", headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as ws:
+        assert json.loads(ws.receive_text())["type"] == "server_hello"
+
+    for headers in (
+        {"X-Device-Key": "invalid-device-token"},
+        {"Authorization": "Bearer invalid-device-token"},
+    ):
+        _assert_ws_rejected(headers)
+
+    assert client.post(
+        f"/api/v1/devices/{d['device_id']}/revoke", json={}, headers=_AUTH
+    ).status_code == 200
+    for headers in (
+        {"X-Device-Key": device_token},
+        {"Authorization": f"Bearer {device_token}"},
+    ):
+        _assert_ws_rejected(headers)

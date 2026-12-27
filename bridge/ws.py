@@ -28,6 +28,7 @@ from collections import defaultdict, deque
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from . import authz
 from .config import load_token
 
 router = APIRouter()
@@ -268,8 +269,16 @@ hub = WsHub()
 
 @router.websocket("/api/v1/ws")
 async def ws_endpoint(ws: WebSocket):
-    # 鉴权（握手头）
-    if ws.headers.get("Authorization", "") != f"Bearer {load_token()}":
+    # 鉴权（握手头）：静态桥 token 或 active 设备 token。
+    auth = ws.headers.get("Authorization", "")
+    static_auth = f"Bearer {load_token()}"
+    device_token = ws.headers.get("X-Device-Key", "")
+    bearer_token = auth.removeprefix("Bearer ") if auth.startswith("Bearer ") else ""
+    authenticated = auth == static_auth
+    if not authenticated:
+        actor = authz.actor_for_device_token(device_token or bearer_token)
+        authenticated = actor is not None and actor[1].rank >= authz.Role.VIEWER.rank
+    if not authenticated:
         await ws.close(code=4401)
         return
     await ws.accept()
