@@ -115,32 +115,88 @@ def _enqueue(event: dict, delay: float = 0.0) -> None:
         _queue_cv.notify()
 
 
+def _is_superseded(event: dict) -> bool:
+    """worker 重投帧（带 retry_after）在会话已有更新 pending 帧时作废。
+
+    notify() 入队的首帧不受此约束——节流窗口内仍需推送首帧。
+    """
+    if "retry_after" not in event:
+        return False
+    with _state_lock:
+        return event["session_id"] in _pending
+
+
+def _stripped(event: dict) -> dict:
+    """retry_after 是队列内部标记，不随 payload 上送账本。"""
+    if "retry_after" not in event:
+        return event
+    return {k: v for k, v in event.items() if k != "retry_after"}
+
+
+def _sweep_pending() -> None:
+    """节流窗口到期后，把各会话压住的最后一条尾帧入队补发一次。"""
+    now = _now()
+    with _state_lock:
+        ready = [sid for sid, _ev in _pending.items()
+                 if now - _state.get(sid, 0.0) >= THROTTLE_S]
+        events = [_pending.pop(sid) for sid in ready]
+    for ev in events:
+        _enqueue(ev)
+
+
 def _worker_loop() -> None:
+    """队首帧在投递完成/改投之前一直留在队列里——_wait_queue_empty 即发送屏障。"""
     while True:
+        event = None
         with _queue_cv:
-            while not _stop and not _queue:
-                _queue_cv.wait()
+            while not _stop:
+                now = _now()
+                if _queue and _queue[0][1] <= now:
+                    event = _queue[0][0]
+                    break
+                if _queue:
+                    timeout = min(0.25, max(0.01, _queue[0][1] - now))
+                else:
+                    timeout = 0.25 if _pending else None
+                _queue_cv.wait(timeout=timeout)
             if _stop:
                 return
-            event, not_before = _queue[0]
-            wait = not_before - _now()
-            if wait > 0:
-                _queue_cv.wait(timeout=wait)
-                continue
-            _queue.pop(0)
+        if event is None:
+            _sweep_pending()
+            continue
+        if _is_superseded(event):
+            with _queue_cv:
+                if _queue and _queue[0][0] is event:
+                    _queue.pop(0)
+            continue
+        sid = event["session_id"]
+        payload = _stripped(event)
         url = endpoint_url()
         if not url:
-            _local_log(event, "endpoint_not_configured")
+            _local_log(payload, "endpoint_not_configured")
+            with _queue_cv:
+                if _queue and _queue[0][0] is event:
+                    _queue.pop(0)
             continue
         try:
-            _post(url, event)
-            with _state_lock:
-                _state[event["session_id"]] = _now()
+            _post(url, payload)
         except Exception as e:
             log.warning("wire_activity webhook 失败 %s: %s；记本地并 %ds 后重试",
-                        event["session_id"], e, RETRY_INTERVAL_S)
-            _local_log(event, "webhook_failed")
-            _enqueue(event, RETRY_INTERVAL_S)
+                        sid, e, RETRY_INTERVAL_S)
+            _local_log(payload, "webhook_failed")
+            # 保留队首位置只改到期时间：失败帧重投期间队列仍非空，
+            # 排空屏障不会在重投入队前提前放行。
+            with _queue_cv:
+                if _queue and _queue[0][0] is event:
+                    _queue[0] = (dict(event, retry_after=RETRY_INTERVAL_S),
+                                 _now() + RETRY_INTERVAL_S)
+            continue
+        with _state_lock:
+            _state[sid] = _now()
+        with _queue_cv:
+            if _queue and _queue[0][0] is event:
+                _queue.pop(0)
+            _queue_cv.notify_all()
 
 
 def _ensure_worker() -> None:
@@ -159,8 +215,9 @@ def notify(session_id: str, wire_path: str | Path | None = None,
 
     - wire_path 缺省/不存在：mtime=通知时刻、size=0（wire 由 CLI 自管的
       codex/kimi 路径，桥不直写 wire，活性以桥观测到的事件为准）。
-    - 节流：距上次推送 < THROTTLE_S 则记 pending，FLUSH_DELAY_S 后尾帧重试
-      一次（合并连续写）；worker 失败重试的事件不受节流（带 retry 标记）。
+    - 节流：同会话 THROTTLE_S 窗口内只推首帧，连续写合并为窗口结束后补发
+      的一条尾帧（_pending，worker 扫描）；窗口按 notify 记账，与会话无关
+      的会话各计各的；worker 失败重试帧带 retry_after 豁免节流。
     """
     try:
         if not session_id:
@@ -178,13 +235,19 @@ def notify(session_id: str, wire_path: str | Path | None = None,
                  "size": size, "turn_hint": turn_hint}
         with _state_lock:
             last = _state.get(session_id, 0.0)
-        if now - last < THROTTLE_S:
-            _pending[session_id] = event
-            _ensure_worker()
-            _enqueue(event, FLUSH_DELAY_S)
-            return
+            throttled = now - last < THROTTLE_S
+            if throttled:
+                _pending[session_id] = event
+            else:
+                # 首个（窗口外）帧即占用窗口：后续写在 THROTTLE_S 内只记尾帧，
+                # 不依赖 worker 何时真正 POST 完（否则紧邻连写会整批漏节流）。
+                _state[session_id] = now
         _ensure_worker()
-        _enqueue(event)
+        if not throttled:
+            _enqueue(event)
+        else:
+            with _queue_cv:
+                _queue_cv.notify_all()  # 唤醒 worker 扫描尾帧到期
     except Exception:
         pass  # 活性通道任何故障都不影响写路径
 

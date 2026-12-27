@@ -2068,7 +2068,13 @@ def list_prompts(session_id: str, status: str = Query("")):
     # 打开的对话按空闲间隔慢刷，回复"看不到、切对话回来才有"（owner 实证）；
     # 且 app 的 busy→闲判定会把列表带入的 busy 误清（徽章闪"空闲"）。
     from . import driver_router
-    if driver_router.resolve_driver_id(session_id) == driver_router.KIMI_NATIVE:
+    # 与 session_info NATIVE-BUSY 同口径：无 meta 的存量/裸 id 走进程级回落
+    # （_process_driver_id），否则 kimi 桥下无 meta 会话会解析成 kimi-sdk-legacy
+    # 而跳过原生回落，违反 HOTFIX 2026-11-28 的"registry 查不到回落原生"合同。
+    if _process_driver_id(session_id) in (
+            driver_router.KIMI_NATIVE,
+            driver_router.KIMI_SDK_LEGACY,
+            driver_router.KIMI_ACP_LEGACY):
         from . import kimi_native_proxy as _knp
         try:
             code, parsed = _knp.get_prompts(session_id)
