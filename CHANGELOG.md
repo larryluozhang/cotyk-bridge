@@ -1,3 +1,26 @@
+## [1.7.37] - 2026-12-28
+
+修复 13 条基线测试失败（OpenAPI 契约 + list_prompts 回落 + wire 节流 + 测试环境隔离）：
+
+- **list_prompts 进程级回落修复（代码修复）**：`bridge/api_sessions.py` 的 `list_prompts`
+  守卫由 `resolve_driver_id(session_id) == KIMI_NATIVE` 改为
+  `_process_driver_id(session_id) in (KIMI_NATIVE, KIMI_SDK_LEGACY, KIMI_ACP_LEGACY)`。
+  `v1.7.31`（`f8c7ecc`）引入的按会话解析使 kimi 桥下无 meta 的存量/裸 id 会话被解析成
+  `kimi-sdk-legacy` 而跳过原生回落，违反 HOTFIX 2026-11-28「registry 查不到回落原生」
+  的合同。现与 `session_info` NATIVE-BUSY 同口径：无 meta 存量会话恢复原生回落。
+- **wire_activity 5s 节流/尾帧合并/重试豁免落地（代码补齐）**：`bridge/wire_activity.py`
+  补齐文档承诺而此前未实现的合同——同会话 `THROTTLE_S`（5s）窗口内只推首帧、窗口内
+  连续写合并为尾帧在窗口结束后补发；worker 重投帧（带 `retry_after`）豁免节流，
+  会话已有 pending 更新帧时旧重投帧作废；`retry_after` 为队列内部标记，不随 payload
+  上送账本。
+- **OpenAPI 契约补齐 13 个已实现路由声明**：`contracts/openapi.yaml` 补上已实现但
+  未声明的端点，契约测试对齐实际路由面。
+- **compact 异步终态测试对齐 + 测试环境隔离**：`tests/test_native_actions.py`、
+  `tests/test_native_first_create.py`、`tests/test_title_pin.py` 对齐 COMPACT-P0
+  异步受理合同；测试桩 `ksc.native_sessions_root`/`ksb._sdk_sessions_root` 指向
+  临时目录，消除对本机真实 `~/.kimi-code/sessions` 的测试环境污染。
+- 13 条基线失败清零；全量 pytest 通过。
+
 ## 1.7.36（2026-12-28 北京时间）
 
 修复「已删除的会话仍出现在列表里，客户端把它当有效会话继续发消息」（手机端会话漂移事故）：
