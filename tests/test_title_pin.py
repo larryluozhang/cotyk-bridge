@@ -62,7 +62,8 @@ except Exception:
     sys.modules["fastapi.responses"] = responses
 
 from bridge import (api_sessions, backend, kimi_native_listing,  # noqa: E402
-                   kimi_sdk_backend as ksb, session_meta, wire_canonical)
+                   kimi_sdk_backend as ksb, kimi_sdk_config as ksc,
+                   session_meta, wire_canonical)
 
 
 class FakeSession:
@@ -104,8 +105,14 @@ class TitlePinBase(unittest.TestCase):
         self._old_scan_root = kimi_native_listing._root
         self._old_wc_root = wire_canonical.SESSIONS_ROOT
         self._old_msg_dir = ksb._MSG_DIR
-        session_meta.SESSIONS_META_DIR = tmp / "bridge-meta"
-        session_meta.SESSIONS_META_DIR.mkdir()
+        self._old_native_sessions_root = ksc.native_sessions_root
+        self._old_sdk_share_dir = ksc.sdk_share_dir
+        self._old_sdk_sessions_root = ksb._sdk_sessions_root
+        # meta 目录名保留 .kimi-bridge 指纹：_meta_dir_provider（v1.7.29
+        # 429348a）按目录名判 provider，tempfile 通用名会让无标存量旧会话
+        # 兜底成 claude-stream-json，旧档续聊（TestLegacyCarry）不再走 SDK。
+        session_meta.SESSIONS_META_DIR = tmp / ".kimi-bridge" / "sessions"
+        session_meta.SESSIONS_META_DIR.mkdir(parents=True)
         backend.BACKEND = "kimi"
         self.kimi_sessions = tmp / "kimi-sessions"
         self.kimi_sessions.mkdir()
@@ -115,6 +122,14 @@ class TitlePinBase(unittest.TestCase):
         wire_canonical.SESSIONS_ROOT = self.kimi_sessions
         ksb._MSG_DIR = tmp / "messages"
         ksb._MSG_DIR.mkdir()
+        # 旧档续聊短路判定（adopt_legacy）三处根全部同桩到临时目录，否则
+        # 命中本机真实 ~/.kimi-code/sessions，已有同名 context.jsonl 的会话
+        # 会被判「已是 SDK 会话」而不携带转录（v1.6.5 SDK 短路）。
+        self.native_sessions_root = self.kimi_sessions
+        self.sdk_share_dir = tmp / "sdk-share"
+        ksc.native_sessions_root = lambda: self.native_sessions_root
+        ksc.sdk_share_dir = lambda: self.sdk_share_dir
+        ksb._sdk_sessions_root = lambda: self.native_sessions_root
         kimi_native_listing.invalidate()
         self.fake = FakeRegistry()
         api_sessions._registry = lambda: self.fake
@@ -126,6 +141,9 @@ class TitlePinBase(unittest.TestCase):
         kimi_native_listing._root = self._old_scan_root
         wire_canonical.SESSIONS_ROOT = self._old_wc_root
         ksb._MSG_DIR = self._old_msg_dir
+        ksc.native_sessions_root = self._old_native_sessions_root
+        ksc.sdk_share_dir = self._old_sdk_share_dir
+        ksb._sdk_sessions_root = self._old_sdk_sessions_root
         kimi_native_listing.invalidate()
         self._tmp.cleanup()
 
