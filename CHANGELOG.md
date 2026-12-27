@@ -1,3 +1,11 @@
+## 1.7.35（2026-12-27 北京时间）
+
+修复手机/桌面经账本代理（`proxy://`）访问时「重命名 HTTP 405」与「上下文 token 用量不显示」：
+
+- **kimi-native 会话 `GET /sessions/{id}` 返回真实上下文用量**：`ProviderDriver` 新增 `read_context_usage` hook（默认 `(0, 0)`），`KimiNativeDriver` 实现为优先读 WS 实时缓存（`operation_manager` / `kimi_native_ws` 的 `context.usage`），未命中再兜底调原生 2.11+ 只读接口 `GET /api/v1/sessions/{id}/context/summary` 的 `tokens.used/max`（经 `asyncio.to_thread` 不堵事件循环）。此前 `get_session` 只读 `jsonl_store` 与旧 SDK `context.jsonl`，kimi-native 恒返回 `context_tokens: 0`；代理档案无 WS 只能轮询该接口，导致客户端「上下文」标签恒不显示。
+- **重命名统一并同步原生**：新增 `ProviderDriver.rename_title` hook，`KimiNativeDriver` 调原生 `POST /sessions/{id}/profile {"title": ...}` 同步非空标题。桥 `PATCH /sessions/{id}/title` 与 `POST /sessions/{id}/profile`（带 `title`）统一走 `_rename_session_common`：写本地 `meta` 并置 `title_pinned=True`（此前 `POST /profile` 不置 pin）、`title_lock_set`，再经 Driver 尽力同步原生。本地 pin 已保证标题不被覆盖，原生同步结果以 `native_synced`（失败附 `native_sync_error`）如实回执；端点保持同步 `def` 兼容既有直接调用方。
+- 未改任何 `is_kimi`/`is_codex` 端点特判（通过 `test_capabilities` 白名单架构护栏）。
+
 ## [1.7.34] - 2026-12-27
 
 W4-A：受控 Native Extension 白名单、Schema、权限复核、审计与脱敏。
@@ -9,14 +17,6 @@ W4-A：受控 Native Extension 白名单、Schema、权限复核、审计与脱�
 - `capabilities_for` 将有效扩展声明转成 `nativeCommands`，坏声明跳过。
 - 新增扩展列表与执行端点：逐请求复核角色、Capability scope、跨后端 grant、
   参数 Schema；成功/失败均审计，超时映射 504，异常与结果脱敏。
-
-## 1.7.35（2026-12-27 北京时间）
-
-修复手机/桌面经账本代理（`proxy://`）访问时「重命名 HTTP 405」与「上下文 token 用量不显示」：
-
-- **kimi-native 会话 `GET /sessions/{id}` 返回真实上下文用量**：`ProviderDriver` 新增 `read_context_usage` hook（默认 `(0, 0)`），`KimiNativeDriver` 实现为优先读 WS 实时缓存（`operation_manager` / `kimi_native_ws` 的 `context.usage`），未命中再兜底调原生 2.11+ 只读接口 `GET /api/v1/sessions/{id}/context/summary` 的 `tokens.used/max`（经 `asyncio.to_thread` 不堵事件循环）。此前 `get_session` 只读 `jsonl_store` 与旧 SDK `context.jsonl`，kimi-native 恒返回 `context_tokens: 0`；代理档案无 WS 只能轮询该接口，导致客户端「上下文」标签恒不显示。
-- **重命名统一并同步原生**：新增 `ProviderDriver.rename_title` hook，`KimiNativeDriver` 调原生 `POST /sessions/{id}/profile {"title": ...}` 同步非空标题。桥 `PATCH /sessions/{id}/title` 与 `POST /sessions/{id}/profile`（带 `title`）统一走 `_rename_session_common`：写本地 `meta` 并置 `title_pinned=True`（此前 `POST /profile` 不置 pin）、`title_lock_set`，再经 Driver 尽力同步原生。本地 pin 已保证标题不被覆盖，原生同步结果以 `native_synced`（失败附 `native_sync_error`）如实回执；端点保持同步 `def` 兼容既有直接调用方。
-- 未改任何 `is_kimi`/`is_codex` 端点特判（通过 `test_capabilities` 白名单架构护栏）。
 
 ## [1.7.33] - 2026-12-27
 
