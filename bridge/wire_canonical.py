@@ -684,6 +684,38 @@ def find_session_dir(session_id: str) -> Path | None:
     return None
 
 
+def is_native_session_dir(session_id: str) -> Path | None:
+    """仅命中原生会话档案目录（不命中旧 SDK 布局裸 uuid 目录）。
+
+    find_session_dir 是通用目录定位，同时被 SDK 侧（context.jsonl 布局、
+    sdk-share 同店）调用，故只能按「目录名是否在候选集合」粗判。而
+    _canon_sid / 原生路由需要的是「确凿的原生会话」证据：旧 SDK 布局
+    sessions/<cwd 哈希>/<裸uuid>/context.jsonl 目录名是裸 uuid，既无
+    session_/ses_ 前缀也无 state.json，绝不能当成原生目录返回（否则桥
+    重启注册表为空时，_canon_sid 把裸 id 改写成 session_<uuid>，孪生 meta
+    无 origin → 解析成 kimi-native → 转发原生 404 → 桥 50202 实证）。
+
+    这里做三层收紧，只有全部通过才返回目录：
+    1. 目录名确实带 session_/ses_ 前缀（原生/新 SDK 布局都是这个形态）；
+    2. 目录名经 session_id 归一后与入参同会话；
+    3. 目录里存在原生档案特征（state.json 或 agents/main/wire.jsonl）——
+       裸 uuid + context.jsonl 的旧 SDK 目录没有这些，一律排除。
+    """
+    found = find_session_dir(session_id)
+    if found is None:
+        return None
+    name = found.name
+    if not name.startswith(("session_", "ses_")):
+        return None
+    if (name.removeprefix("session_").removeprefix("ses_")
+            != session_id.removeprefix("session_")):
+        return None
+    if ((found / "state.json").is_file()
+            or (found / "agents" / "main" / "wire.jsonl").is_file()):
+        return found
+    return None
+
+
 def locate_main_wire(session_id: str) -> Path | None:
     """定位主线 wire：agents/main/wire.jsonl 优先（FIX-SUBAGENT-MIX 同款——
     子代理 wire 按时间归并会混入对话视图致混排，无 main 才回退全部按名排序首项）。"""

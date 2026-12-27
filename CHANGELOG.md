@@ -1,3 +1,12 @@
+## [1.7.38] - 2026-12-28
+
+修复旧 SDK 布局会话在桥重启后被误归一为原生 session_ id、最终返回 HTTP 502 的问题：
+
+- **收紧 `_canon_sid` 原生判定**：裸 uuid 仅在严格命中原生 `session_<uuid>` 目录且存在 `state.json`/原生 wire 档案，或 `session_meta` 明确标为 native 时才归一；`origin=bridge_owned` 的裸 id 直接短路保持原 id，旧 SDK `sessions/<cwd-hash>/<uuid>/context.jsonl` 不再被当成原生目录。
+- **新增严格原生目录判定**：`wire_canonical.is_native_session_dir` 同时校验目录前缀与原生档案特征；通用 `find_session_dir` 保持兼容，不影响其他 SDK/native 查找调用方。
+- **安全回填 SDK `meta.cwd`**：当 `origin=bridge_owned` 且 `cwd` 为空时，仅在旧 `context.jsonl` 存在明确 cwd 且与父目录 hash 校验一致时补全，无法确认则保持原逻辑。
+- 补充回归测试覆盖：旧 SDK 裸 uuid 不转发原生、真实 `session_<uuid>` 原生目录保持归一、`bridge_owned` meta 不被孪生 id 劫持。
+
 ## [1.7.37] - 2026-12-28
 
 修复 13 条基线测试失败（OpenAPI 契约 + list_prompts 回落 + wire 节流 + 测试环境隔离）：
