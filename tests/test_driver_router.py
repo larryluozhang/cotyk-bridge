@@ -238,3 +238,73 @@ def test_w1_operation_driver_cache_refreshes_from_meta(monkeypatch):
     monkeypatch.setattr(session_meta, "get", lambda sid: {"driver": "codex-app-server"})
     assert manager._driver_for("s-cache") == "codex-app-server"
     assert manager._driver_cache["s-cache"] == "codex-app-server"
+
+
+def test_hotfix_claude_bridge_unmarked_meta_skips_native_probe(
+        isolated_meta, monkeypatch):
+    from bridge import api_sessions, kimi_native_proxy, wire_canonical
+
+    monkeypatch.setattr(driver_router, "_process_backend_name", lambda: "claude")
+    monkeypatch.setattr(driver_router, "_meta_dir_provider", lambda: "claude")
+
+    def _forbidden(*_a, **_k):
+        raise AssertionError("Claude bridge must not probe Kimi native")
+
+    monkeypatch.setattr(api_sessions, "is_native_session", _forbidden)
+    monkeypatch.setattr(kimi_native_proxy, "get_session", _forbidden)
+    monkeypatch.setattr(wire_canonical, "find_session_dir", _forbidden)
+
+    assert driver_router.resolve_driver_id(
+        "s-unmarked", {"backend": "", "origin": ""}) == "claude-stream-json"
+    assert driver_router.resolve_driver_id(
+        "s-claude-no-origin", {"backend": "claude", "origin": ""}) == "claude-stream-json"
+    # Explicit native tag still respects is_native_session outcome (mock returns native here)
+    monkeypatch.setattr(api_sessions, "is_native_session", lambda _sid: True)
+    assert driver_router.resolve_driver_id(
+        "s-explicit-native", {"origin": "native"}) == "kimi-native"
+
+
+def test_hotfix_codex_bridge_unmarked_meta_skips_native_probe(
+        isolated_meta, monkeypatch):
+    from bridge import api_sessions
+
+    monkeypatch.setattr(driver_router, "_process_backend_name", lambda: "codex")
+    monkeypatch.setattr(driver_router, "_meta_dir_provider", lambda: "codex")
+    monkeypatch.setattr(
+        api_sessions, "is_native_session",
+        lambda _sid: (_ for _ in ()).throw(AssertionError("unexpected native probe")))
+    assert driver_router.resolve_driver_id(
+        "s-codex-unmarked", {"backend": "", "origin": ""}) == "codex-app-server"
+
+
+def test_hotfix_kimi_bridge_unmarked_meta_keeps_native_probe(
+        isolated_meta, monkeypatch):
+    from bridge import api_sessions
+
+    monkeypatch.setattr(driver_router, "_process_backend_name", lambda: "kimi")
+    monkeypatch.setattr(api_sessions, "is_native_session", lambda _sid: True)
+    assert driver_router.resolve_driver_id(
+        "s-kimi-native-unmarked", {"backend": "", "origin": ""}) == "kimi-native"
+
+
+def test_hotfix_is_native_session_short_circuits_claude_and_bridge_owned(
+        isolated_meta, monkeypatch):
+    from bridge import api_sessions, kimi_native_lock, kimi_native_proxy
+
+    def _forbidden(*_a, **_k):
+        raise AssertionError("must not probe native HTTP/locks")
+
+    monkeypatch.setattr(kimi_native_lock, "native_holder", lambda _sid: None)
+    monkeypatch.setattr(kimi_native_proxy, "get_session", _forbidden)
+    from bridge import wire_canonical
+    monkeypatch.setattr(wire_canonical, "find_session_dir", _forbidden)
+
+    monkeypatch.setattr(
+        session_meta, "get",
+        lambda _sid: {"backend": "claude", "origin": ""})
+    assert api_sessions.is_native_session("s-claude-meta") is False
+
+    monkeypatch.setattr(
+        session_meta, "get",
+        lambda _sid: {"backend": "kimi", "origin": "bridge_owned"})
+    assert api_sessions.is_native_session("s-bridge-owned") is False

@@ -107,6 +107,10 @@ def _resolve_from_meta(session_id: str, data: dict) -> str:
         if data.get("native_id"):
             return KIMI_NATIVE
         return KIMI_SDK_LEGACY
+    process = _process_backend_name()
+    if (process != "kimi" and _meta_dir_provider() != "kimi"
+            and backend != "kimi" and origin != "native"):
+        return CODEX_APP_SERVER if process == "codex" else CLAUDE_STREAM_JSON
     if origin == "native":
         from .api_sessions import is_native_session
         try:

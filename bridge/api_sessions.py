@@ -563,6 +563,7 @@ async def list_sessions(
             item["driver"] = driver_router.resolve_driver_id(item["id"])
         return envelope({"items": items[:page_size], "total": len(items)})
     items = []
+    meta_by_id = {}
     for s in jsonl_store.list_sessions():
         meta = session_meta.get(s["id"])
         if meta["deleted"] and _jsonl_active_after_delete(s, meta):
@@ -573,6 +574,7 @@ async def list_sessions(
                 "auto-restore deleted session %s (jsonl mtime > deleted_at)", s["id"])
         if not _filter(meta["archived"], meta["deleted"]):
             continue
+        meta_by_id[s["id"]] = meta
         items.append(
             {
                 "id": s["id"],
@@ -583,9 +585,9 @@ async def list_sessions(
                 "workspace_id": (
                     "__agent_dispatch__" if meta["owner_agent_id"] else s["workspace_id"]
                 ),
-                "dispatch_id": session_meta.get(s["id"])["dispatch_id"],
+                "dispatch_id": meta["dispatch_id"],
                 "pending_interaction": _registry().pending_interaction(s["id"]),
-                "origin": _origin_of(session_meta.get(s["id"]), s["id"]),
+                "origin": _origin_of(meta, s["id"]),
                 **_last_run_fields(meta),
             }
         )
@@ -598,6 +600,7 @@ async def list_sessions(
         m = session_meta.get(sid)
         if not _filter(m["archived"], m["deleted"]):
             continue
+        meta_by_id[sid] = m
         items.append(
             {
                 "id": sid,
@@ -618,7 +621,8 @@ async def list_sessions(
         )
     from . import driver_router
     for item in items:
-        item["driver"] = driver_router.resolve_driver_id(item["id"])
+        item["driver"] = driver_router.resolve_driver_id(
+            item["id"], meta=meta_by_id.get(item["id"]))
     items = items[:page_size]
     return envelope({"items": items, "total": len(items)})
 
@@ -1490,6 +1494,13 @@ def is_native_session(session_id: str) -> bool:
         # 桥经原生服务创建并确认 ID 的会话：身份已确证，原生暂时不可达
         # 也仍是 native（steer/abort/undo/fork/compact 均走原生代理）。
         return True
+    from . import driver_router as _dr
+    if meta.get("backend") == "claude" or meta.get("origin") == "bridge_owned":
+        return False
+    if (_dr.process_backend_name() != "kimi"
+            and _dr._meta_dir_provider() != "kimi"
+            and not meta.get("origin")):
+        return False
     if _origin_of(meta, session_id) != "native":
         return False
     _d = _wc.find_session_dir(session_id)
