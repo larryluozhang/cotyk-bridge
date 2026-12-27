@@ -73,6 +73,54 @@ class KimiNativeDriver(ProviderDriver):
             "interactions": "supported",
         }
 
+    def rename_title(self, session_id: str, title: str) -> TurnResult:
+        """把非空标题同步到原生 POST /sessions/{id}/profile（原生 schema minLength=1）。"""
+        title = (title or "").strip()
+        if not title:
+            return TurnResult(ok=True, data={"title": title})
+        from urllib.parse import quote
+        from .. import kimi_native_proxy
+
+        status, body = kimi_native_proxy._request(
+            "POST", f"/api/v1/sessions/{quote(session_id, safe='')}/profile",
+            payload={"title": title}, timeout=8.0)
+        if status < 200 or status >= 300:
+            return TurnResult(
+                ok=False, http_status=502, code=50201,
+                msg=f"原生重命名返回 HTTP {status}: {body[:200].decode('utf-8', 'replace')}")
+        try:
+            parsed = json.loads(body) if body else {}
+        except Exception:
+            parsed = {}
+        if isinstance(parsed, dict) and parsed.get("code") not in (0, None):
+            return TurnResult(
+                ok=False, http_status=502, code=50201,
+                msg=f"原生重命名失败: {parsed.get('msg') or parsed.get('code')}")
+        return TurnResult(ok=True, data={"title": title})
+
+    def read_context_usage(self, session_id: str) -> tuple[int, int]:
+        """优先 WS 实时用量缓存，缺失时读原生 context/summary。"""
+        from urllib.parse import quote
+        from .. import api_sessions as _as, kimi_native_proxy
+
+        cached = _as._cached_context_usage(session_id)
+        if cached[0] > 0:
+            return cached
+
+        status, body = kimi_native_proxy._request(
+            "GET",
+            f"/api/v1/sessions/{quote(session_id, safe='')}/context/summary",
+            timeout=4.0)
+        if status != 200:
+            return 0, 0
+        try:
+            parsed = json.loads(body)
+            tk = ((parsed.get("data") or {}).get("tokens") or {})
+            used, max_t = int(tk.get("used") or 0), int(tk.get("max") or 0)
+        except Exception:
+            return 0, 0
+        return (used, max_t) if used > 0 else (0, 0)
+
     async def send_prompt(self, session_id: str, body: dict) -> TurnResult:
         from .. import api_sessions as _as
 

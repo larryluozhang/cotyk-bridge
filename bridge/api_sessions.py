@@ -1007,6 +1007,29 @@ async def close_worktree(session_id: str, body: dict):
         return envelope({}, code=40911, msg=str(e))
 
 
+def _cached_context_usage(session_id: str) -> tuple[int, int]:
+    """读取 WS 实时缓存的上下文用量（operation_manager / kimi_native_ws）。"""
+    from . import kimi_native_ws, operation_manager
+    candidates = []
+    try:
+        snap = operation_manager.op_manager.get_latest_session_snapshot(session_id)
+        candidates.append(snap.get("usage"))
+    except Exception:
+        pass
+    candidates.append(kimi_native_ws.get_cached_usage(session_id))
+    for op in candidates:
+        if not isinstance(op, dict):
+            continue
+        try:
+            used = int(op.get("usedTokens") or 0)
+            max_t = int(op.get("maxTokens") or 0)
+        except (TypeError, ValueError):
+            continue
+        if used > 0:
+            return used, max(0, max_t)
+    return 0, 0
+
+
 @router.get("/sessions/{session_id}")
 async def get_session(session_id: str):
     # FIX-PROMPTS-QUEUE-CANON（2026-12-07）：归一裸 uuid → session_ 前缀，
@@ -1065,6 +1088,16 @@ async def get_session(session_id: str):
         sdk_tokens, sdk_limit = _ksb.sdk_context_usage(session_id)
         if sdk_tokens:
             tokens, limit = sdk_tokens, sdk_limit or limit
+    if not tokens:
+        try:
+            drv = driver_router.get_driver_by_id(driver_id)
+            d_tokens, d_limit = await asyncio.to_thread(
+                drv.read_context_usage, session_id)
+            if d_tokens and d_tokens > 0:
+                tokens, limit = d_tokens, d_limit or limit
+        except Exception:
+            logging.getLogger("uvicorn").debug(
+                "driver.read_context_usage failed for %s", session_id, exc_info=True)
     # busy：调度器监控/完成检测依赖此字段——曾缺失导致 session_info 永远
     # busy=False → 租约永不续期 + 完成翻转永不触发（2026-11-18 AUTO-1
     # lease_expired 异常根因）。claude 走统一注册表，与列表端点同源。
@@ -2111,6 +2144,45 @@ if not hasattr(APIRouter, "patch"):
     APIRouter.patch = APIRouter.post
 
 
+def _rename_session_common(session_id: str, raw_title) -> dict:
+    """统一重命名：本地 meta 置 pin + 锁，再由 Driver hook 尽力同步原生标题。
+
+    本地 title_pinned=True 已保证桥侧标题不被原生覆盖，原生同步失败只以
+    native_synced=False + native_sync_error 如实回执，不报假失败。
+    """
+    from . import driver_router
+    session_id = _canon_sid(session_id)
+    title = str(raw_title or "").strip()
+    m = session_meta.rename(session_id, title)
+    if title:
+        jsonl_store.title_lock_set(session_id, title)
+    synced = None
+    sync_err = None
+    if title:
+        try:
+            driver_id = driver_router.resolve_driver_id(session_id)
+            drv = driver_router.get_driver_by_id(driver_id)
+            res = drv.rename_title(session_id, title)
+            if res is not None:
+                synced = bool(res.ok)
+                if not res.ok:
+                    sync_err = res.msg
+        except LookupError:
+            pass
+        except Exception as exc:
+            logging.getLogger("uvicorn").warning(
+                "driver.rename_title error for %s: %s", session_id, exc)
+            synced = False
+            sync_err = str(exc)
+    out = {"id": session_id, "title": m["title"],
+           "title_pinned": m["title_pinned"]}
+    if synced is not None:
+        out["native_synced"] = synced
+        if sync_err:
+            out["native_sync_error"] = sync_err
+    return out
+
+
 @router.patch("/sessions/{session_id}/title")
 def rename_session_title(session_id: str, body: dict):
     """用户显式重命名（最高优先级，任何自动路径不得覆盖）。
@@ -2118,28 +2190,30 @@ def rename_session_title(session_id: str, body: dict):
     body {"title": "..."}：写 meta.title 并置 title_pinned=true；
     空 title（缺失/空串/空白）= 解除锁定，回落自动（native 会话下次
     进列表时重新播种当时的 native 标题，桥自建会话走首条 prompt
-    自动命名）。
+    自动命名）。支持原生标题的驱动会尽力同步原生标题并回执 native_synced。
     """
-    title = str(body.get("title") or "").strip()
-    m = session_meta.rename(session_id, title)
-    return envelope({"id": session_id, "title": m["title"],
-                     "title_pinned": m["title_pinned"]})
+    return envelope(_rename_session_common(session_id, (body or {}).get("title")))
 
 
 @router.post("/sessions/{session_id}/profile")
 def update_profile(session_id: str, body: dict):
     session_id = _canon_sid(session_id)
     fields = {}
-    if "title" in body:  # v0.7.0 约定：rename 走顶层 title
-        fields["title"] = body["title"]
-        jsonl_store.title_lock_set(session_id, body["title"])  # FIX-TITLE-LOCK：手动改名=重锁
+    extra = {}
+    m = None
+    if "title" in body:  # v0.7.0 约定：rename 走顶层 title（与 PATCH /title 同语义）
+        r = _rename_session_common(session_id, body.get("title"))
+        m = session_meta.get(session_id)
+        fields["title"] = m["title"]
+        extra = {k: r[k] for k in ("native_synced", "native_sync_error") if k in r}
     ac = body.get("agent_config") or {}
     for k in ("plan_mode", "permission_mode", "model"):
         if k in ac:
             fields[k] = ac[k]
     if "permission_mode" in ac:
         fields["permission_mode_set"] = True  # 显式设置标记（见 _DEFAULTS 注释）
-    m = session_meta.update(session_id, **fields)
+    if m is None or set(fields) != {"title"}:
+        m = session_meta.update(session_id, **fields)
     return envelope(
         {
             "agent_config": {
@@ -2151,6 +2225,7 @@ def update_profile(session_id: str, body: dict):
                 "goal_objective": "",
             },
             "title": m["title"],
+            **extra,
         }
     )
 # ---------- RC-02（ADR-RECOVERY-v1 §3 第二层）：turn 交付报告提取 ----------
