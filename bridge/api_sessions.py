@@ -118,6 +118,44 @@ async def _model_gate(model: str):
             content=envelope({"status": "error"}, code=40001, msg=msg))
     return None
 
+def _backfill_sdk_meta_cwd(session_id: str, meta: dict) -> None:
+    """旧 SDK 会话 cwd 为空时，用可验证的上下文补全；无法确认就不猜。"""
+    if meta.get("cwd") or meta.get("worktree_path"):
+        return
+    try:
+        from . import jsonl_store, kimi_sdk_backend
+        session_dir = None
+        ctx = kimi_sdk_backend.find_sdk_context(session_id)
+        if ctx is not None:
+            session_dir = ctx.parent
+        if session_dir is None:
+            session_dir = kimi_sdk_backend.find_sdk_session_dir(session_id)
+        if session_dir is None:
+            return
+        parent = session_dir.parent.name
+        if len(parent) != 12:
+            return
+        # 仅接受可见上下文：明确候选必须通过父目录 hash 校验，
+        # 目录父 hash 本身不能反解，故没有候选时保持空。
+        # 读取旧 context 的显式 cwd 字段；只有父目录 hash 与字段一致才落盘。
+        ctx = session_dir / "context.jsonl"
+        if not ctx.is_file():
+            return
+        import json
+        for line in ctx.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            candidate = record.get("cwd") if isinstance(record, dict) else ""
+            if (isinstance(candidate, str) and candidate
+                    and jsonl_store.workspace_id_of(candidate) == parent):
+                session_meta.update(session_id, cwd=candidate)
+                return
+    except Exception:
+        return
+
+
 def _canon_sid(session_id: str) -> str:
     """kimi 裸 uuid → session_ 前缀正典 id（2026-11-28 孪生会话黑洞根治）。
 
@@ -125,10 +163,25 @@ def _canon_sid(session_id: str) -> str:
     桥会为裸 id 建独立 meta（列表出现"（未命名会话）"孪生），发送被
     _route_native_prompt 判成非 native → 落 SDK 空壳（200 但消息进黑洞，
     owner 实证）。凡裸 id 能匹配到 native 档案目录即归一到正典 id。
+
+    收紧判据（2026-12-28）：旧 SDK 布局 sessions/<cwd 哈希>/<裸uuid>/
+    context.jsonl 的目录名就是裸 uuid，且无 state.json——桥重启后注册表
+    为空时，旧实现把它们当成 native 档案目录误归一成 session_<uuid>，
+    孪生 meta 无 origin → 解析 kimi-native → 转发原生 404 → 桥 50202
+    （25 个 bridge_owned 裸 id 会话实证）。现只在确凿原生证据（严格
+    session_<uuid> 目录名 + 原生档案特征，或 meta/native 显式证实）下
+    才归一；裸 id 的 session_meta 明确 bridge_owned 时直接原样返回。
     """
     from . import driver_router
     if (driver_router.process_backend_name() == "kimi"
             and not session_id.startswith(("session_", "ses_"))):
+        meta = session_meta.get(session_id)
+        # 短路：裸 id 的 session_meta 明确 bridge_owned（SDK 自建/接管）
+        # 时绝不改写——桥重启后注册表为空、旧 SDK 布局目录名是裸 uuid，
+        # 统一由归属真源（meta）决定，不靠目录名字面命中。
+        if meta.get("origin") == "bridge_owned":
+            _backfill_sdk_meta_cwd(session_id, meta)
+            return session_id
         # 桥 SDK 会话的注册表键就是裸 id，且其档案目录（sdk-share 符号链接
         # 进 ~/.kimi-code/sessions）会被下面的目录判据误中——先查注册表，
         # 在册即桥属裸 id，勿转正（beelink 待审批卡消失实证：转正后
@@ -140,8 +193,11 @@ def _canon_sid(session_id: str) -> str:
             pass
         from . import wire_canonical as _wc
         cand = "session_" + session_id
+        # 原生判定走严格子判据：目录名必须确实等于 session_<uuid> 且带
+        # 原生档案特征（state.json / agents/main/wire.jsonl），旧 SDK 裸
+        # uuid + context.jsonl 目录绝不命中。
         try:
-            if _wc.find_session_dir(cand):
+            if _wc.is_native_session_dir(cand):
                 return cand
         except Exception:
             pass
@@ -1270,7 +1326,9 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
     """
     from . import kimi_native_lock, kimi_native_proxy
     from . import wire_canonical as _wc
-    _wc_find_session_dir = _wc.find_session_dir
+    # 原生判定走严格子判据（目录名须 session_/ses_ 前缀且带原生档案特征），
+    # 旧 SDK 裸 uuid + context.jsonl 目录不得当原生档案命中（50202 根因）。
+    _wc_is_native_session_dir = _wc.is_native_session_dir
     holder = kimi_native_lock.native_holder(session_id)
     if holder is None:
         meta = session_meta.get(session_id)
@@ -1285,7 +1343,7 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
             # 建 SDK 对象后，后续请求全被本条短路回 SDK→防御 500，主控会话
             # 实证）。真 native 会话有 agents/main/wire.jsonl（SDK 空壳只有
             # context.jsonl）——有真 wire 档案时注册表存在不作数。
-            _d = _wc_find_session_dir(session_id)
+            _d = _wc_is_native_session_dir(session_id)
             _has_native_wire = bool(
                 _d and (_d / "agents" / "main" / "wire.jsonl").is_file())
             if (not meta.get("origin")
@@ -1299,7 +1357,7 @@ async def _route_native_prompt(session_id: str, content: list, body: dict):
                      # native。scan() TTL 缓存/原生服务瞬时不可达曾致路由
                      # 漏判回落 SDK 被防御 500（主控会话用户实证），权威
                      # 判定（目录存在性）必须参与路由。
-                     or _wc_find_session_dir(session_id) is not None)
+                     or _wc_is_native_session_dir(session_id) is not None)
             if not known:
                 return None
     # 池校验（pool-ledger）：native 代理路径同样拦池外显式 model
@@ -1430,7 +1488,7 @@ def _assert_not_native_auto_name(session_id: str) -> None:
         and session_id not in getattr(_registry(), "sessions", {})
         and not m.get("last_permission_mode")
         and (_knl.native_holder(session_id) is not None
-             or _wc.find_session_dir(session_id) is not None)
+             or _wc.is_native_session_dir(session_id) is not None)
     ), \
         f"auto-name must not run for native session {session_id}"
 
@@ -1542,7 +1600,7 @@ def is_native_session(session_id: str) -> bool:
         return False
     if _origin_of(meta, session_id) != "native":
         return False
-    _d = _wc.find_session_dir(session_id)
+    _d = _wc.is_native_session_dir(session_id)
     _has_native_wire = bool(
         _d and (_d / "agents" / "main" / "wire.jsonl").is_file())
     if (not meta.get("origin")
@@ -1551,7 +1609,7 @@ def is_native_session(session_id: str) -> bool:
         return False
     known = (any(n["id"] == session_id for n in kimi_native_listing.scan())
              or kimi_native_proxy.get_session(session_id) is not None
-             or _wc.find_session_dir(session_id) is not None)
+             or _wc.is_native_session_dir(session_id) is not None)
     return bool(known)
 
 

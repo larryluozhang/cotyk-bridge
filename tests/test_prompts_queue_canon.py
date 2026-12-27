@@ -62,7 +62,8 @@ def _ensure_api_importable():
 
 _ensure_api_importable()
 
-from bridge import api_sessions, backend, wire_canonical  # noqa: E402
+from bridge import api_sessions, backend, driver_router, kimi_sdk_backend, wire_canonical  # noqa: E402
+from bridge import kimi_sdk_config as kimi_sdk_config  # noqa: E402
 from bridge import kimi_native_proxy as _knp  # noqa: E402
 
 
@@ -96,13 +97,20 @@ class PromptsQueueCanonTest(unittest.TestCase):
         # 不受其他测试对 SESSIONS_ROOT 全局的污染（_canon_sid 内部就是调它）
         self._sess_dir = Path(tempfile.mkdtemp()) / "session_abc-123"
         self._sess_dir.mkdir(parents=True)
+        (self._sess_dir / "state.json").write_text("{}", encoding="utf-8")
         self._finder = mock.patch.object(
             wire_canonical, "find_session_dir",
             lambda sid: self._sess_dir if sid == "session_abc-123" else None,
             create=True)
+        self._native_finder = mock.patch.object(
+            wire_canonical, "is_native_session_dir",
+            lambda sid: self._sess_dir if sid == "session_abc-123" else None,
+            create=True)
         self._finder.start()
+        self._native_finder.start()
 
     def tearDown(self):
+        self._native_finder.stop()
         self._finder.stop()
         self._br.stop()
         backend.BACKEND = self._old_backend
@@ -170,13 +178,20 @@ class GetSessionCanonTest(unittest.TestCase):
         self._br.start()
         self._sess_dir = Path(tempfile.mkdtemp()) / "session_abc-123"
         self._sess_dir.mkdir(parents=True)
+        (self._sess_dir / "state.json").write_text("{}", encoding="utf-8")
         self._finder = mock.patch.object(
             wire_canonical, "find_session_dir",
             lambda sid: self._sess_dir if sid == "session_abc-123" else None,
             create=True)
+        self._native_finder = mock.patch.object(
+            wire_canonical, "is_native_session_dir",
+            lambda sid: self._sess_dir if sid == "session_abc-123" else None,
+            create=True)
         self._finder.start()
+        self._native_finder.start()
 
     def tearDown(self):
+        self._native_finder.stop()
         self._finder.stop()
         self._br.stop()
         backend.BACKEND = self._old_backend
@@ -195,6 +210,106 @@ class GetSessionCanonTest(unittest.TestCase):
         data = res.get("data") or {}
         self.assertEqual(data["id"], "session_abc-123")
         self.assertTrue(data["busy"], "裸 uuid native 会话详情 busy 必须为 true")
+
+
+class LegacySdkLayoutCanonTest(unittest.TestCase):
+    """桥重启注册表为空时，旧 SDK 裸 uuid 目录绝不能被孪生 id 劫持。"""
+
+    def setUp(self):
+        self._old_root = wire_canonical.SESSIONS_ROOT
+        self._old_backend = backend.BACKEND
+        self._old_registry = api_sessions._registry
+        self._old_meta_dir = api_sessions.session_meta.SESSIONS_META_DIR
+        self._old_sdk_root = kimi_sdk_backend._sdk_sessions_root
+        self._old_native_root = kimi_sdk_config.native_sessions_root
+        self._old_sdk_share = kimi_sdk_config.sdk_share_dir
+
+        self._root = Path(tempfile.mkdtemp())
+        self._sdk_root = self._root / "sessions"
+        self._meta_dir = self._root / "bridge-meta"
+        self._meta_dir.mkdir(parents=True, exist_ok=True)
+        self._sdk_dir = self._sdk_root / "wd_cwdhash" / "abc-123"
+        self._sdk_dir.mkdir(parents=True)
+        (self._sdk_dir / "context.jsonl").write_text(
+            '{"role":"user","content":"存量消息"}\n', encoding="utf-8")
+        api_sessions.session_meta.SESSIONS_META_DIR = self._meta_dir
+        api_sessions.session_meta.ensure_dirs()
+        wire_canonical.SESSIONS_ROOT = self._sdk_root
+        kimi_sdk_backend._sdk_sessions_root = lambda: self._sdk_root
+        kimi_sdk_config.native_sessions_root = lambda: self._sdk_root
+        kimi_sdk_config.sdk_share_dir = lambda: self._root / "sdk-share"
+
+        self._generic_finder = mock.patch.object(
+            wire_canonical, "find_session_dir",
+            lambda sid: self._sdk_dir if sid in ("abc-123", "session_abc-123")
+            else None,
+            create=True)
+        self._native_finder = mock.patch.object(
+            wire_canonical, "is_native_session_dir",
+            lambda sid: None,
+            create=True)
+        self._br = mock.patch(
+            "bridge.backend.registry", lambda: FakeRegistry(), create=True)
+        self._generic_finder.start()
+        self._native_finder.start()
+        self._br.start()
+
+    def tearDown(self):
+        self._br.stop()
+        self._native_finder.stop()
+        self._generic_finder.stop()
+        api_sessions.session_meta.SESSIONS_META_DIR = self._old_meta_dir
+        kimi_sdk_backend._sdk_sessions_root = self._old_sdk_root
+        kimi_sdk_config.native_sessions_root = self._old_native_root
+        kimi_sdk_config.sdk_share_dir = self._old_sdk_share
+        backend.BACKEND = self._old_backend
+        api_sessions._registry = self._old_registry
+        wire_canonical.SESSIONS_ROOT = self._old_root
+
+    def test_legacy_sdk_bare_id_is_not_canonicalized(self):
+        """旧 SDK 裸 uuid + context.jsonl（无 state.json）必须保持裸 id 并走 SDK。"""
+        self.assertEqual(api_sessions._canon_sid("abc-123"), "abc-123")
+        driver = driver_router.get_driver("abc-123")
+        self.assertNotEqual(type(driver).__name__, "KimiNativeDriver")
+        self.assertFalse(
+            (self._meta_dir / "session_abc-123.json").exists(),
+            "不得生成 session_<uuid> 孪生 meta")
+
+    def test_twin_meta_bridge_owned_wins_over_prefixed_meta(self):
+        """裸 id meta 明确 bridge_owned 时，prefixed meta 不得劫持路由归属。"""
+        api_sessions.session_meta.update(
+            "abc-123", backend="kimi", origin="bridge_owned",
+            driver="kimi-sdk-legacy", cwd="")
+        api_sessions.session_meta.update(
+            "session_abc-123", backend="kimi", driver="kimi-native")
+        self.assertEqual(api_sessions._canon_sid("abc-123"), "abc-123")
+        driver = driver_router.get_driver("abc-123")
+        self.assertNotEqual(type(driver).__name__, "KimiNativeDriver")
+        self.assertEqual(
+            api_sessions.session_meta.get("abc-123").get("origin"),
+            "bridge_owned")
+
+    def test_strict_native_session_dir_requires_archive_feature(self):
+        """严格判定必须要求 state.json 或 native wire，裸 context 目录不命中。"""
+        self.assertIsNone(wire_canonical.is_native_session_dir("abc-123"))
+        self.assertEqual(
+            wire_canonical.find_session_dir("abc-123"), self._sdk_dir)
+
+    def test_sdk_meta_cwd_backfilled_from_layout(self):
+        """旧 SDK 布局父目录可安全参与 cwd hash 校验时，回填 meta.cwd。"""
+        cwd = "/tmp/cotyk-legacy-sdk-cwd"
+        import hashlib
+        parent = self._sdk_root / hashlib.sha1(cwd.encode()).hexdigest()[:12]
+        session_dir = parent / "abc-123"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / "context.jsonl").write_text(
+            '{"role":"user","content":"存量消息","cwd":"%s"}\n' % cwd,
+            encoding="utf-8")
+        api_sessions.session_meta.update(
+            "abc-123", backend="kimi", origin="bridge_owned", cwd="")
+        api_sessions._backfill_sdk_meta_cwd(
+            "abc-123", api_sessions.session_meta.get("abc-123"))
+        self.assertEqual(api_sessions.session_meta.get("abc-123").get("cwd"), cwd)
 
 
 if __name__ == "__main__":
