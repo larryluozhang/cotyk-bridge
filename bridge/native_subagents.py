@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import os
+from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -28,7 +29,7 @@ from .claude_subagents import SubagentOpsTracker, valid_agent_id
 
 log = logging.getLogger("uvicorn")
 
-_DEFAULT_INTERVAL_S = 1.5
+_DEFAULT_INTERVAL_S = 5.0
 _TZ8 = timezone(timedelta(hours=8))
 
 
@@ -52,12 +53,24 @@ def _iso(ts) -> str:
 
 
 def _safe_child(base: Path, name: str) -> Path | None:
+    if not name or name in (".", "..") or os.path.isabs(name):
+        return None
+    root = _resolved_root(base)
+    lexical = Path(os.path.normpath(os.path.abspath(os.fspath(root / name))))
+    if lexical.parent != root:
+        return None
     try:
-        root = base.resolve()
-        target = (root / name).resolve()
-    except OSError:
+        if not (root / name).is_symlink():
+            return lexical
+        target = lexical.resolve()
+    except (OSError, RuntimeError):
         return None
     return target if target.parent == root else None
+
+
+@lru_cache(maxsize=256)
+def _resolved_root(base: Path) -> Path:
+    return base.resolve()
 
 
 def _read_state_agents(session_dir: Path) -> dict:
@@ -196,7 +209,7 @@ class NativeSubagentWatcher:
         self._interval_fn = interval_fn or _interval
         self._sleep = sleep_fn or asyncio.sleep
         self._task: asyncio.Task | None = None
-        self._tails: dict[tuple[str, str], _AgentTail] = {}
+        self._tails: dict[tuple[str, str, str], _AgentTail] = {}
         self._trackers: dict[str, SubagentOpsTracker] = {}
         self._baseline_done: set[str] = set()
         self._pending: set[asyncio.Task] = set()
@@ -330,6 +343,7 @@ class NativeSubagentWatcher:
         dispatch=True 时同步尝试派发（仅旧式同步调用/测试用）。
         """
         batches: list[tuple[str, list[dict]]] = []
+        seen_tails: set[tuple[str, str, str]] = set()
         for sid, sdir in self._roots_fn():
             if not sid or not isinstance(sdir, Path):
                 continue
@@ -351,7 +365,8 @@ class NativeSubagentWatcher:
                 wire = adir / "wire.jsonl"
                 if not wire.is_file():
                     continue
-                key = (sid, aid)
+                key = (sid, aid, str(wire))
+                seen_tails.add(key)
                 tail = self._tails.get(key)
                 is_new_tail = tail is None
                 if tail is None:
@@ -411,6 +426,9 @@ class NativeSubagentWatcher:
                 batches.append((sid, sid_ops))
                 if dispatch:
                     self._dispatch(sid, sid_ops)
+        for key in list(self._tails):
+            if key not in seen_tails:
+                del self._tails[key]
         return batches
 
     @staticmethod

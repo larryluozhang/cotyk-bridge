@@ -157,6 +157,37 @@ def test_baseline_skips_finished_history_and_ignores_main(tmp_path):
     assert "main" not in agents
 
 
+def test_safe_child_cached_root_and_escape_boundaries(tmp_path, monkeypatch):
+    from bridge.native_subagents import _safe_child, _resolved_root, _interval
+
+    agents = tmp_path / "session" / "agents"
+    normal = agents / "agent-1"
+    normal.mkdir(parents=True)
+    _resolved_root.cache_clear()
+    real_resolve = Path.resolve
+    resolve_calls = []
+
+    def count_resolve(path, *args, **kwargs):
+        resolve_calls.append(path)
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", count_resolve)
+    assert _safe_child(agents, "agent-1") == _resolved_root(agents) / "agent-1"
+    assert _safe_child(agents, "../outside") is None
+    assert len(resolve_calls) == 1
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (agents / "agent-link").symlink_to(outside, target_is_directory=True)
+    assert _safe_child(agents, "agent-link") is None
+    assert len(resolve_calls) == 2
+
+    monkeypatch.setenv("BRIDGE_NATIVE_SUBAGENT_INTERVAL_S", "7.25")
+    assert _interval() == 7.25
+    monkeypatch.delenv("BRIDGE_NATIVE_SUBAGENT_INTERVAL_S")
+    assert _interval() == 5.0
+
+
 def test_symlink_escape_rejected(tmp_path):
     sdir = _make_session(tmp_path)
     outside = tmp_path / "outside"

@@ -152,3 +152,43 @@ def test_run_loop_awaits_async_broadcast(tmp_path):
     assert sent, "异步广播必须被 await 发出"
     ops = sent[0][1]
     assert any(o["op"] == "turn.upsert" for o in ops)
+
+
+def test_same_session_duplicate_wires_keep_independent_cursors(tmp_path):
+    sid = "session_native_duplicate"
+    wire_a = tmp_path / "wd_a" / sid / "agents" / "main" / "wire.jsonl"
+    wire_b = tmp_path / "wd_b" / sid / "agents" / "main" / "wire.jsonl"
+    for wire in (wire_a, wire_b):
+        wire.parent.mkdir(parents=True)
+        wire.write_text("", encoding="utf-8")
+    w = NativeTurnEventWatcher(
+        wires_fn=lambda: [(sid, wire_a), (sid, wire_b)],
+        broadcast_fn=lambda s, ops: None,
+        sdk_owned_fn=lambda s: False,
+    )
+
+    assert w.scan_once() == []
+    assert len(w._tails) == 2
+    tail_a = w._tails[(sid, str(wire_a))]
+    tail_b = w._tails[(sid, str(wire_b))]
+
+    _write(wire_a, [_turn_ended("completed", 1)])
+    assert w.scan_once() == [
+        (sid, [{"op": "turn.upsert", "turn": {"state": "completed"}}])]
+    assert tail_a.offset == wire_a.stat().st_size
+    assert tail_b.offset == 0
+
+    _write(wire_b, [_turn_ended("cancelled", 2)])
+    assert w.scan_once() == [
+        (sid, [{"op": "turn.upsert", "turn": {"state": "cancelled"}}])]
+    assert tail_a.offset == wire_a.stat().st_size
+    assert tail_b.offset == wire_b.stat().st_size
+
+    _write(wire_a, [_step_end_error(turn="3", step=1, uuid="a3")])
+    _write(wire_b, [_step_end_error(turn="4", step=1, uuid="b4")])
+    batches = w.scan_once()
+    assert [o["op"] for _, ops in batches for o in ops] == ["llm.failed", "llm.failed"]
+    assert {ops[0]["agent_id"] for _, ops in batches} == {"main"}
+    assert tail_a.offset == wire_a.stat().st_size
+    assert tail_b.offset == wire_b.stat().st_size
+    assert w.scan_once() == []
