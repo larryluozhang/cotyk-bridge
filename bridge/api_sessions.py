@@ -575,6 +575,7 @@ async def list_sessions(
     if backend.is_kimi():
         # kimi ACP 会话只存在于 session_meta + 内存 registry（不落 claude jsonl），
         # 列表全量走 meta（修复：此前落入 claude jsonl 扫描分支，返回的是 9100 的会话表）
+        from . import wire_canonical as _wc
         items = []
         reg = _registry()
         # NATIVE-BUSY 2026-11-27：native 会话忙闲/待交互由原生服务持有，
@@ -661,13 +662,28 @@ async def list_sessions(
         for n in native_by_id.values():
             if n["id"] in seen_ids:
                 continue
+            # 目录扫描并集里若出现与已保留桥属裸 ID 对应的非原生 session_/ses_
+            # 壳记录，且确凿原生证据缺失，直接跳过——不得把它重新 append 回来
+            # 造成孪生双条（2026-12-28 加固：meta 去重后 native 并集复燃根因）。
+            nid = n["id"]
+            if nid.startswith(("session_", "ses_")):
+                uuid_part = (nid[len("session_"):] if nid.startswith("session_")
+                             else nid[len("ses_"):])
+                bare_item = next((it for it in items if it["id"] == uuid_part), None)
+                if bare_item is not None and bare_item.get("origin") == "bridge":
+                    try:
+                        strict_native = _wc.is_native_session_dir(nid) is not None
+                    except Exception:
+                        strict_native = False
+                    if not strict_native:
+                        continue  # 桥属裸 ID 已存在且非确凿原生 → 跳过壳
             # 标题首锁（2026-11-27）：native 首次进列表时把当时的 native
             # 标题播种进 meta；此后列表以 meta 为准——kimi CLI 周期性重写
             # native 标题（state.json custom_title），桥不跟随。meta 无标题
             # 时（空标题未播种成功/解锁后）才回落 native 当前值。
-            meta = session_meta.seed_native_title(n["id"], n["title"])
-            origin = _origin_of(meta, n["id"])
-            if origin == "native" and n["id"] in getattr(reg, "sessions", {}):
+            meta = session_meta.seed_native_title(nid, n["title"])
+            origin = _origin_of(meta, nid)
+            if origin == "native" and nid in getattr(reg, "sessions", {}):
                 origin = "bridge"
             # 软删除/归档必须与 meta 分支同口径过滤（2026-12-28 会话漂移事故）：
             # 此前只判 archived，`:delete` 只落 meta.deleted，已删会话仍整店端出
@@ -675,22 +691,25 @@ async def list_sessions(
             if not _filter(n["archived"], meta["deleted"]):
                 continue
             items.append({
-                "id": n["id"],
+                "id": nid,
                 "title": meta["title"] or n["title"] or "（未命名会话）",
                 "last_prompt": n["last_prompt"],
                 "updated_at": datetime.fromtimestamp(
                     n["updated_at"] or time.time(), timezone.utc).isoformat(),
-                "busy": reg.busy(n["id"]) or _native_busy(n["id"]),
+                "busy": reg.busy(nid) or _native_busy(nid),
                 # meta 是归属真相（桥建会话带 workspace_id，调度会话带
                 # owner_agent_id）；native 存量无 meta 时才为空
                 "workspace_id": ("__agent_dispatch__" if meta["owner_agent_id"]
                                  else meta["workspace_id"] or ""),
                 "dispatch_id": meta["dispatch_id"],
-                "pending_interaction": _merged_pending(n["id"]),
-                "last_turn_outcome": _outcome_of(n["id"]),
+                "pending_interaction": _merged_pending(nid),
+                "last_turn_outcome": _outcome_of(nid),
                 "origin": origin,
                 **_last_run_fields(meta),
             })
+        # 最终孪生去重：native 并集可能把被 meta 去重 drop 掉的 session_ 壳带回来
+        # （2026-12-28 加固），sort 前再跑一次保证最终列表唯一（确凿原生除外）。
+        items = _dedup_sdk_twin_items(items)
         items.sort(key=lambda x: x["updated_at"], reverse=True)
         from . import driver_router
         for item in items:

@@ -64,6 +64,7 @@ def _ensure_api_importable():
 _ensure_api_importable()
 
 from bridge import api_sessions, backend, driver_router, kimi_sdk_backend, wire_canonical  # noqa: E402
+from bridge import codex_backend as _codex_backend  # noqa: E402
 from bridge import kimi_sdk_config as kimi_sdk_config  # noqa: E402
 from bridge import kimi_native_proxy as _knp  # noqa: E402
 
@@ -415,7 +416,13 @@ class TwinIdNormalizeTest(unittest.TestCase):
             title="华硕笔记本检修", title_pinned=True)
         with mock.patch("bridge.kimi_native_proxy.list_session_states",
                         return_value={}, create=True), \
-             mock.patch.object(api_sessions, "_registry", lambda: FakeRegistry()):
+             mock.patch.object(api_sessions, "_registry", lambda: FakeRegistry()), \
+             mock.patch("bridge.kimi_native_listing.scan", return_value=[
+                 {"id": "abc-123", "title": "", "updated_at": 1.0,
+                  "archived": False, "last_prompt": ""},
+                 {"id": "session_abc-123", "title": "壳目录", "updated_at": 2.0,
+                  "archived": False, "last_prompt": ""},
+             ]):
             res = asyncio.run(api_sessions.list_sessions(
                 page_size=50, include_archive=False, exclude_empty=False,
                 archived_only=False, deleted_only=False))
@@ -438,6 +445,61 @@ class TwinIdNormalizeTest(unittest.TestCase):
                 create=True):
             self.assertEqual(
                 api_sessions._canon_sid("session_abc-123"), "session_abc-123")
+
+    def test_codex_read_messages_cursor_pagination_and_newest_first(self):
+        import asyncio
+        # Codex thread/items/list 时间正序、单页上限 100；250 条原始 item 分 3 页。
+        total = 250
+        items_by_idx = {}
+        for i in range(1, total + 1):
+            text = ("COTYK_DELIVERY_REPORT_V1 最终交付报告"
+                    if i == total else f"agent 消息 {i}")
+            items_by_idx[i] = {
+                "turnId": f"t{i}", "item": {
+                    "type": "agentMessage", "id": f"m{i}",
+                    "text": text, "createdAt": str(1600000000000 + i * 1000)}}
+        calls = []
+
+        class FakeRpc:
+            async def start(self):
+                pass
+
+            async def call(self, method, params):
+                calls.append(params)
+                page = 0
+                start_i = 1
+                # 按 cursor 定位起始 item 序号
+                for j, c in enumerate(["cursor2", "cursor3"]):
+                    if params.get("cursor") == c:
+                        start_i = (j + 1) * 100 + 1
+                        page = j + 1
+                end_i = min(start_i + 99, total)
+                data = [items_by_idx[i] for i in range(start_i, end_i + 1)]
+                next_cursor = ""
+                if end_i < total:
+                    next_cursor = f"cursor{page + 2}"
+                return {"data": data, "nextCursor": next_cursor}
+
+        with mock.patch.object(_codex_backend, "rpc", FakeRpc()):
+            msgs, total_ret = asyncio.run(_codex_backend.read_messages(
+                "thread-x", page_size=100))
+        self.assertTrue(len(calls) >= 3, f"应多次翻页拉取，实际 {len(calls)} 次")
+        cursored = [c for c in calls if c.get("cursor")]
+        self.assertTrue(cursored, "必须带 cursor 翻页")
+        self.assertEqual(len(msgs), 100)
+        self.assertEqual(msgs[0]["id"], f"m{total}", "最新（第 250 条）必须排在最前")
+        self.assertEqual(msgs[0]["content"][0]["text"], "COTYK_DELIVERY_REPORT_V1 最终交付报告")
+        ids = [m["id"] for m in msgs]
+        self.assertEqual(len(set(ids)), len(ids), "不得有重复")
+        # 时间严格倒序（最新在前）
+        stamps = [m["created_at"] for m in msgs]
+        self.assertEqual(stamps, sorted(stamps, reverse=True), "必须严格时间倒序")
+        # 经 aggregate_turns 组装：turn 内 items 时间正序且最后一项是交付报告
+        from bridge.api_interactions import aggregate_turns
+        turns = aggregate_turns(msgs)
+        last_item = turns[-1]["items"][-1]
+        self.assertEqual(last_item["text"], "COTYK_DELIVERY_REPORT_V1 最终交付报告")
+        self.assertEqual(total_ret, 100)
 
 
 if __name__ == "__main__":
