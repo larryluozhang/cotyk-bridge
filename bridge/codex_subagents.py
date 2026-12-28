@@ -123,13 +123,17 @@ class CodexSubagentTracker:
                 "model": item.get("model"),
             })
             kind = str(item.get("kind") or "started")
+            meta = self.agent_meta.get(aid, {})
+            model = str(meta.get("model") or "")
             if kind == "started":
-                ops.extend(self.ops.ensure_started(aid, stype, parent))
+                ops.extend(self.ops.ensure_started(
+                    aid, stype, parent, model=model))
             elif kind == "completed":
-                ops.extend(self.ops.finish(aid, stype, parent))
+                ops.extend(self.ops.finish(aid, stype, parent, model=model))
                 self._finished_children.add(raw_tid)
             else:
-                ops.extend(self.ops.event(aid, kind, dict(item), stype, parent))
+                ops.extend(self.ops.event(
+                    aid, kind, dict(item), stype, parent, model=model))
             return ops
 
         # collabAgentToolCall
@@ -154,38 +158,43 @@ class CodexSubagentTracker:
                 "tool": tool, "prompt": item.get("prompt"), "model": item.get("model"),
             })
             eff_parent = str(self.agent_meta.get(aid, {}).get("parent_tool_call_id") or parent)
+            eff_model = str(self.agent_meta.get(aid, {}).get("model") or "")
             status = str(st.get("status") or item.get("status") or "")
             msg = st.get("message")
             if tool in ("closeAgent", "interruptAgent") and completed:
-                ops.extend(self.ops.finish(aid, stype, eff_parent))
+                ops.extend(self.ops.finish(
+                    aid, stype, eff_parent, model=eff_model))
                 self._finished_children.add(rtid)
             elif status in _TERMINAL_AGENT_STATUS and tool not in _RESUME_TOOLS:
                 if msg:
                     ops.extend(self.ops.event(aid, "status", {"status": status, "message": msg},
-                                              stype, eff_parent))
-                ops.extend(self.ops.finish(aid, stype, eff_parent))
+                                              stype, eff_parent, model=eff_model))
+                ops.extend(self.ops.finish(
+                    aid, stype, eff_parent, model=eff_model))
                 self._finished_children.add(rtid)
             elif tool in _RESUME_TOOLS:
                 # 多轮续跑：重启子代理状态机（重新发 subagent.started），
                 # 后续子线程 turn/started、item/* 不再被 finished 吞掉。
                 self._finished_children.discard(rtid)
-                ops.extend(self.ops.restart(aid, stype, eff_parent))
+                ops.extend(self.ops.restart(
+                    aid, stype, eff_parent, model=eff_model))
                 if msg:
                     ops.extend(self.ops.event(aid, tool, {"status": status, "message": msg},
-                                              stype, eff_parent))
+                                              stype, eff_parent, model=eff_model))
             else:
                 if completed and tool == "spawnAgent":
                     # spawnAgent 调用本身完成 ≠ 子代理跑完（子代理异步执行）
                     ops.extend(self.ops.event(
                         aid, "spawnAgent",
                         {"status": status or "running", "prompt": item.get("prompt", "")},
-                        stype, eff_parent))
+                        stype, eff_parent, model=eff_model))
                 elif completed:
                     ops.extend(self.ops.event(
                         aid, tool, {"status": status or "completed", "message": msg or ""},
-                        stype, eff_parent))
+                        stype, eff_parent, model=eff_model))
                 else:
-                    ops.extend(self.ops.ensure_started(aid, stype, eff_parent))
+                    ops.extend(self.ops.ensure_started(
+                        aid, stype, eff_parent, model=eff_model))
         return ops
 
     def handle_child_notification(self, child_tid: str, method: str, p: dict) -> tuple[list[dict], dict | None]:
@@ -197,6 +206,7 @@ class CodexSubagentTracker:
         meta_info = self.agent_meta.get(aid, {})
         stype = str(meta_info.get("subagent_type") or "codex-agent")
         parent = str(meta_info.get("parent_tool_call_id") or "")
+        model = str(meta_info.get("model") or "")
         self.register_child(child_tid, aid, stype, parent)
         ops: list[dict] = []
         meta_event: dict | None = None
@@ -208,9 +218,11 @@ class CodexSubagentTracker:
             if aid in self.ops.states and self.ops.states[aid].get("finished"):
                 # 子线程第 2 轮及以后续跑：重置 finished 并重新发 subagent.started
                 self._finished_children.discard(child_tid)
-                ops.extend(self.ops.restart(aid, stype, parent))
+                ops.extend(self.ops.restart(
+                    aid, stype, parent, model=model))
             else:
-                ops.extend(self.ops.ensure_started(aid, stype, parent))
+                ops.extend(self.ops.ensure_started(
+                    aid, stype, parent, model=model))
         elif method == "turn/completed":
             turn = p.get("turn") or {}
             turn_id = str(turn.get("id") or p.get("turnId") or "")
@@ -226,8 +238,10 @@ class CodexSubagentTracker:
             status = str(turn.get("status") or "completed")
             if status in ("failed", "errored"):
                 err = ((turn.get("error") or {}).get("message")) or "subagent turn failed"
-                ops.extend(self.ops.event(aid, "error", {"message": err, "status": status}, stype, parent))
-            ops.extend(self.ops.finish(aid, stype, parent))
+                ops.extend(self.ops.event(
+                    aid, "error", {"message": err, "status": status},
+                    stype, parent, model=model))
+            ops.extend(self.ops.finish(aid, stype, parent, model=model))
             self._finished_children.add(child_tid)
         elif method in ("item/started", "item/completed"):
             item = p.get("item") or {}
@@ -239,12 +253,13 @@ class CodexSubagentTracker:
                 ev = dict(item)
                 if it == "agentMessage" and not ev.get("text"):
                     ev["text"] = ""
-                ops.extend(self.ops.event(aid, it, ev, stype, parent))
+                ops.extend(self.ops.event(
+                    aid, it, ev, stype, parent, model=model))
         elif method == "item/agentMessage/delta":
             ops.extend(self.ops.event(
                 aid, "agentMessage.delta",
                 {"itemId": p.get("itemId", ""), "delta": p.get("delta", "")},
-                stype, parent))
+                stype, parent, model=model))
         elif method == "thread/tokenUsage/updated":
             tu = p.get("tokenUsage") or {}
             last = tu.get("last") or {}
@@ -256,7 +271,7 @@ class CodexSubagentTracker:
                      "max_context_tokens": tu.get("modelContextWindow") or 0,
                      "token_usage": {"input": last.get("inputTokens", 0) or 0,
                                      "output": last.get("outputTokens", 0) or 0}},
-                    stype, parent))
+                    stype, parent, model=model))
         elif method == "error":
             errmsg = ((p.get("error") or {}).get("message")) or "subagent error"
             ops.extend(self.ops.event(aid, "error", {"message": errmsg}, stype, parent))

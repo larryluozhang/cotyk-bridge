@@ -1156,19 +1156,59 @@ def _item_to_message(item: dict) -> dict | None:
 async def read_messages(thread_id: str, page_size: int = 100,
                         before_id: str | None = None) -> tuple[list[dict], int]:
     await rpc.start()
-    res = await rpc.call("thread/items/list",
-                         {"threadId": thread_id, "limit": page_size * 3})
-    # data 元素是 {turnId, item:{...}} 包装（实测 0.153.4）
-    raw_items = [(e.get("item") or e) for e in res.get("data", [])]
+    # Codex thread/items/list 单页上限 100；owner 实测该 RPC 原生支持
+    # sortDirection="desc"：返回页序即【最新在前】，页与页 nextCursor 拼接后
+    # 仍严格新→旧、零重叠。统一传 desc，拿到手即最新在前，不做 reverse。
+    # before_id 语义：取锚点之后（更旧）一段（与 wire_canonical.read_page 对齐）。
+    raw_items: list[dict] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    # 安全上限：至多翻 100 页；无 before_id 时按映射后 message 数足够即停
+    # （_item_to_message 会过滤空文本/未知类型），before_id 则翻到锚点为止。
+    page_limit = 100
+    msg_count = 0
+    for _ in range(100):
+        params: dict = {"threadId": thread_id, "limit": page_limit,
+                        "sortDirection": "desc"}
+        if cursor:
+            params["cursor"] = cursor
+        res = await rpc.call("thread/items/list", params)
+        data = res.get("data") or []
+        # data 元素是 {turnId, item:{...}} 包装（实测 0.153.4）
+        for e in data:
+            if isinstance(e, dict):
+                item = e.get("item") or e
+                raw_items.append(item)
+                if _item_to_message(item) is not None:
+                    msg_count += 1
+        next_cursor = res.get("nextCursor")
+        if isinstance(next_cursor, (dict, list)):
+            try:
+                next_cursor = json.dumps(next_cursor)
+            except (TypeError, ValueError):
+                next_cursor = str(next_cursor)
+        if next_cursor is None:
+            next_cursor = ""
+        next_cursor = str(next_cursor)
+        if before_id:
+            # 带 before_id：必须翻到锚点（或游标耗尽/页上限），不能用 message 数截断
+            if any((i.get("id") or "") == before_id for i in raw_items):
+                break  # 锚点已进入结果集，后续页只是更旧历史
+        elif msg_count >= page_size:
+            break
+        if not next_cursor or next_cursor in seen_cursors:
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    # raw_items 已是【最新在前】，转成 message 后仍保持新→旧。
     msgs = [m for m in (_item_to_message(i) for i in raw_items) if m]
-    # 统一成最新在前；before_id 锚定向旧翻页
-    msgs.reverse()
     if before_id:
         for i, m in enumerate(msgs):
             if m["id"] == before_id:
-                msgs = msgs[i + 1:]
+                msgs = msgs[i + 1:]  # 锚点之后（索引更大）= 更旧
                 break
-    return msgs[:page_size], min(len(msgs), page_size)
+    msgs = msgs[:page_size]  # 新→旧列表直接截前 page_size，无需 reverse
+    return msgs, len(msgs)
 
 
 async def session_usage(thread_id: str) -> tuple[int, int]:

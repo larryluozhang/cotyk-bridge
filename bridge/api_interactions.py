@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 from fastapi import APIRouter, Query
@@ -351,6 +352,7 @@ async def get_agent_turns(session_id: str, agent_id: str,
             out = {"turns": page, "has_more": has_more}
             if meta:
                 out["meta"] = meta
+                _fill_subagent_meta(session_id, agent_id, out["meta"])
             return envelope(out)
 
     driver_id = _driver_id(session_id)
@@ -369,6 +371,7 @@ async def get_agent_turns(session_id: str, agent_id: str,
             t["agent_id"] = agent_id
             t["readonly"] = True
         page, has_more = _paginate_turns(turns, page_size, before_ordinal)
+        _fill_subagent_meta(session_id, agent_id, meta)
         return envelope({"turns": page, "has_more": has_more, "meta": meta})
 
     if driver_id == "claude-stream-json":
@@ -383,6 +386,7 @@ async def get_agent_turns(session_id: str, agent_id: str,
             t["agent_id"] = agent_id
             t["readonly"] = True
         page, has_more = _paginate_turns(turns, page_size, before_ordinal)
+        _fill_subagent_meta(session_id, agent_id, meta)
         return envelope({"turns": page, "has_more": has_more, "meta": meta})
 
     if driver_id == "kimi-native":
@@ -409,6 +413,7 @@ async def get_agent_turns(session_id: str, agent_id: str,
                    "has_more": bool(data.get("has_more"))}
             if isinstance(data.get("meta"), dict):
                 out["meta"] = data["meta"]
+                _fill_subagent_meta(session_id, agent_id, out["meta"])
             return envelope(out)
 
     result = await asyncio.to_thread(
@@ -424,7 +429,53 @@ async def get_agent_turns(session_id: str, agent_id: str,
     out = {"turns": page, "has_more": has_more}
     if meta:
         out["meta"] = meta
+        _fill_subagent_meta(session_id, agent_id, out["meta"])
     return envelope(out)
+
+
+def _fill_subagent_meta(session_id: str, agent_id: str, meta: dict) -> None:
+    """统一补齐子代理 meta 的 model/status（默认空串/completed，缺省不 500）。"""
+    from . import kimi_sdk_backend as _ksb
+    from .api_sessions import (
+        _subagent_wire_head, _subagent_status, _extract_model_from_lines)
+    model = str(meta.get("model") or "")
+    status = str(meta.get("status") or "")
+    sdir = None
+    try:
+        found = _ksb.find_sdk_session_dir(session_id)
+        if found is not None:
+            sdir = found
+    except Exception:
+        sdir = None
+    wire = None
+    if sdir is not None:
+        for sub_name in ("subagents", "agents"):
+            adir = sdir / sub_name / agent_id
+            if (adir / "wire.jsonl").is_file():
+                wire = adir / "wire.jsonl"
+                break
+            if (adir / "meta.json").is_file():
+                try:
+                    loaded = json.loads(
+                        (adir / "meta.json").read_text(
+                            encoding="utf-8", errors="replace"))
+                    if isinstance(loaded, dict) and not model:
+                        model = str(loaded.get("model") or "")
+                    if isinstance(loaded, dict) and not status:
+                        status = str(loaded.get("status") or "")
+                except (OSError, json.JSONDecodeError):
+                    pass
+                break
+    if wire is not None:
+        head = _subagent_wire_head(wire)
+        if not model:
+            model = _extract_model_from_lines(head)
+        if not status:
+            status = _subagent_status({}, wire, None)
+    meta.setdefault("model", model or "")
+    if not meta.get("model"):
+        meta["model"] = model or ""
+    meta.setdefault("status", status or "completed")
 
 
 @router.get("/{session_id}/turns")

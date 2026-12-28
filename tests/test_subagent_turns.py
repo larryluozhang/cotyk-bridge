@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bridge import api_interactions, api_sessions, backend, kimi_native_proxy
+from bridge.claude_subagents import SubagentOpsTracker
 from bridge import kimi_sdk_backend as ksb
 from bridge import wire_canonical
 from bridge.kimi_native_proxy import NativeProxyError
@@ -142,6 +143,83 @@ def test_real_subagent_first_turn_end_emits_started_then_finished():
     assert agg.flush_subagents() == []
 
 
+def test_subagent_ops_tracker_model_propagates_and_defaults_empty():
+    tracker = SubagentOpsTracker()
+    ops = tracker.ensure_started("a_model", "worker", "p1", model="test/model-x")
+    assert ops[0]["model"] == "test/model-x"
+    ev = tracker.event("a_model", "text", {"text": "hi"}, "worker", "p1",
+                       model="test/model-x")
+    assert ev[0]["model"] == "test/model-x"
+    fin = tracker.finish("a_model", "worker", "p1")
+    assert fin[0]["model"] == "test/model-x"
+
+    tracker2 = SubagentOpsTracker()
+    ops2 = tracker2.ensure_started("a_no_model")
+    assert ops2[0]["model"] == ""
+    ev2 = tracker2.event("a_no_model", "text", {"text": "hi"})
+    assert ev2[0]["model"] == ""
+    fin2 = tracker2.finish("a_no_model")
+    assert fin2[0]["model"] == ""
+
+
+def test_subagents_rest_list_with_model(tmp_path, monkeypatch):
+    sessions_root = tmp_path / "sessions"
+    sdir = sessions_root / "wd_hash" / "session_s-subagents"
+    agents_dir = sdir / "agents" / "a1"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "state.json").write_text("{}", encoding="utf-8")
+    (agents_dir / "wire.jsonl").write_text(
+        json.dumps({"type": "metadata", "model": "test/model-x"}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(ksb, "_sdk_sessions_root", lambda: sessions_root)
+    monkeypatch.setattr(wire_canonical, "SESSIONS_ROOT", sessions_root)
+    from bridge import session_meta
+    old_meta_dir = session_meta.SESSIONS_META_DIR
+    session_meta.SESSIONS_META_DIR = tmp_path / "bridge-meta"
+    session_meta.SESSIONS_META_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        session_meta.update("session_s-subagents", backend="kimi",
+                            origin="bridge_owned", driver="kimi-sdk-legacy")
+        app = FastAPI()
+        app.include_router(api_sessions.router)
+        client = TestClient(app)
+        resp = client.get("/api/v1/sessions/session_s-subagents/subagents")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["code"] == 0, body
+        items = body["data"]["subagents"]
+        assert isinstance(items, list)
+        assert any(it["agent_id"] == "a1" and it["model"] == "test/model-x" for it in items)
+        for it in items:
+            assert set(it.keys()) == {"agent_id", "subagent_type", "description",
+                                      "model", "status", "usage"}
+    finally:
+        session_meta.SESSIONS_META_DIR = old_meta_dir
+
+
+def test_subagents_rest_empty_for_no_subagents(tmp_path, monkeypatch):
+    sessions_root = tmp_path / "sessions"
+    sdir = sessions_root / "wd_hash" / "session_s-no-sub"
+    (sdir / "agents" / "main").mkdir(parents=True)
+    (sdir / "agents" / "main" / "wire.jsonl").write_text("", encoding="utf-8")
+    monkeypatch.setattr(ksb, "_sdk_sessions_root", lambda: sessions_root)
+    monkeypatch.setattr(wire_canonical, "SESSIONS_ROOT", sessions_root)
+    from bridge import session_meta
+    old_meta_dir = session_meta.SESSIONS_META_DIR
+    session_meta.SESSIONS_META_DIR = tmp_path / "bridge-meta"
+    session_meta.SESSIONS_META_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        session_meta.update("session_s-no-sub", backend="kimi",
+                            origin="bridge_owned", driver="kimi-sdk-legacy")
+        app = FastAPI()
+        app.include_router(api_sessions.router)
+        client = TestClient(app)
+        resp = client.get("/api/v1/sessions/session_s-no-sub/subagents")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["data"]["subagents"] == []
+    finally:
+        session_meta.SESSIONS_META_DIR = old_meta_dir
+
+
 # ---------- 路由夹具 ----------
 
 def _wire_line(ts: float, mtype: str, payload: dict) -> str:
@@ -231,6 +309,17 @@ def test_subagent_turns_from_wire(subagent_env):
     assert turn["items"][-1]["tool_name"] == "Shell"
     assert turn["items"][-1]["tool_done"] is True
     assert "a.txt" in turn["items"][-1]["text"]
+
+
+def test_subagent_turns_meta_model(subagent_env):
+    (subagent_env.sub_dir / "wire.jsonl").write_text(
+        json.dumps({"type": "metadata", "model": "test/model-x"}) + "\n", encoding="utf-8")
+    body = subagent_env.client.get(
+        "/api/v1/sessions/session_s-sub/agents/ab6a79f00/turns").json()
+    assert body["code"] == 0, body
+    meta = body["data"].get("meta") or {}
+    assert meta.get("model") == "test/model-x"
+    assert meta.get("status")
 
     # 主会话 turns 不受子代理 wire 污染
     main_resp = subagent_env.client.get(
