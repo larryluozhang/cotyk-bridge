@@ -1470,9 +1470,18 @@ class _MessageAggregator:
         agent_id = str(_fld("agent_id") or _fld("parent_tool_call_id"))
         sub_type = str(_fld("subagent_type"))
         parent = str(_fld("parent_tool_call_id"))
+        model = ""
+        for _cand in (d, getattr(msg, "event", None)):
+            _m = _cand.get("model") if isinstance(_cand, dict) else (
+                getattr(_cand, "model", "") if _cand is not None else "")
+            if isinstance(_m, str) and _m.strip():
+                model = _m.strip()
+                break
         # 兼容旧客户端：原样全量转发仍在；结构化 op 追加在后。
         ops: list[dict] = [{"op": "subagent", "event": d}]
         st = self._subagent_state.setdefault(agent_id, {})
+        if model:
+            st["model"] = model
         if sub_type:
             st["type"] = sub_type
         raw_ev = getattr(msg, "event", None)
@@ -1513,11 +1522,13 @@ class _MessageAggregator:
                 ops.insert(0, {"op": "subagent.started", "agent_id": agent_id,
                                "subagent_type": sub_type,
                                "parent_tool_call_id": parent,
+                               "model": st.get("model", ""),
                                "usage": _subagent_usage(st)})
             st["finished"] = True
             ops.append({"op": "subagent.finished", "agent_id": agent_id,
                         "subagent_type": sub_type,
                         "parent_tool_call_id": parent,
+                        "model": st.get("model", ""),
                         "usage": _subagent_usage(st)})
             return ops
         if not st.get("started"):
@@ -1527,9 +1538,11 @@ class _MessageAggregator:
             ops.insert(0, {"op": "subagent.started", "agent_id": agent_id,
                            "subagent_type": sub_type,
                            "parent_tool_call_id": parent,
+                           "model": st.get("model", ""),
                            "usage": _subagent_usage(st)})
         ops.append({"op": "subagent.event", "agent_id": agent_id,
                     "subagent_type": sub_type, "parent_tool_call_id": parent,
+                    "model": st.get("model", ""),
                     "event_type": inner_type, "event": inner,
                     "usage": _subagent_usage(st)})
         return ops
@@ -1546,6 +1559,7 @@ class _MessageAggregator:
             st["finished"] = True
             ops.append({"op": "subagent.finished", "agent_id": agent_id,
                         "subagent_type": st.get("type", ""),
+                        "model": st.get("model", ""),
                         "usage": _subagent_usage(st)})
         return ops
 

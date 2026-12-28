@@ -171,37 +171,103 @@ def _canon_sid(session_id: str) -> str:
     （25 个 bridge_owned 裸 id 会话实证）。现只在确凿原生证据（严格
     session_<uuid> 目录名 + 原生档案特征，或 meta/native 显式证实）下
     才归一；裸 id 的 session_meta 明确 bridge_owned 时直接原样返回。
+
+    2026-12-28 双向归一（根治 40913）：session_<uuid> 孪生 meta（改名生成的
+    孤儿，origin=""）不再原样返回——确凿桥属裸 <uuid> 在场时归一到裸 <uuid>
+    并合并标题，杜绝带前缀 ID 落入 _SdkHandle.ensure archived 的 409 路径。
+    """
+    return resolve_sdk_twin_session_id(session_id)
+
+
+def resolve_sdk_twin_session_id(session_id: str) -> str:
+    """SDK 孪生 ID 归一（双向，2026-12-28 根治 40913 / 孪生列表）。
+
+    旧 SDK 布局 sessions/<cwd 哈希>/<裸uuid>/context.jsonl 的会话可能同时存在
+    两条 meta：裸 <uuid>（origin=bridge_owned，真身）与 session_<uuid>（改名时
+    生成的孤儿孪生，origin=""）。带前缀 ID 发消息时 _canon_sid 原样返回 →
+    resolve_driver_id 落 kimi-sdk-legacy 但 _SdkHandle.ensure 判 archived → 40913。
+
+    归一规则（优先保证 SDK 归属唯一）：
+    - 输入 session_<uuid>：自身 bridge_owned / 确凿原生（is_native_session_dir
+      命中或 origin ∈ {bridge_native, native}）→ 原样；否则裸 <uuid> 桥属
+      （origin=bridge_owned 或在册）→ 归一到裸 <uuid> 并合并改名标题。
+    - 输入裸 <uuid>：沿用 v1.7.38 收紧判据（meta.origin=bridge_owned 或在册 →
+      裸；仅严格原生证据归一到 session_<uuid>，不回退）。
     """
     from . import driver_router
-    if (driver_router.process_backend_name() == "kimi"
-            and not session_id.startswith(("session_", "ses_"))):
-        meta = session_meta.get(session_id)
-        # 短路：裸 id 的 session_meta 明确 bridge_owned（SDK 自建/接管）
-        # 时绝不改写——桥重启后注册表为空、旧 SDK 布局目录名是裸 uuid，
-        # 统一由归属真源（meta）决定，不靠目录名字面命中。
-        if meta.get("origin") == "bridge_owned":
-            _backfill_sdk_meta_cwd(session_id, meta)
+    if driver_router.process_backend_name() != "kimi":
+        return session_id
+    if session_id.startswith(("session_", "ses_")):
+        prefix = "session_" if session_id.startswith("session_") else "ses_"
+        uuid_part = session_id[len(prefix):]
+        pm = session_meta.get(session_id)
+        # 真身就是带前缀的 bridge_owned → 不改写
+        if pm.get("origin") == "bridge_owned":
             return session_id
-        # 桥 SDK 会话的注册表键就是裸 id，且其档案目录（sdk-share 符号链接
-        # 进 ~/.kimi-code/sessions）会被下面的目录判据误中——先查注册表，
-        # 在册即桥属裸 id，勿转正（beelink 待审批卡消失实证：转正后
-        # registry 查无此"session_前缀"键，惰性建空壳，pending 恒空）
+        # 确凿原生会话 → 绝不归一到裸 ID（真身独立）
+        if pm.get("origin") in ("bridge_native", "native"):
+            return session_id
+        from . import wire_canonical as _wc
         try:
-            if session_id in getattr(backend.registry(), "sessions", {}):
+            if _wc.is_native_session_dir(session_id) is not None:
                 return session_id
         except Exception:
             pass
-        from . import wire_canonical as _wc
-        cand = "session_" + session_id
-        # 原生判定走严格子判据：目录名必须确实等于 session_<uuid> 且带
-        # 原生档案特征（state.json / agents/main/wire.jsonl），旧 SDK 裸
-        # uuid + context.jsonl 目录绝不命中。
+        # 否则看裸 <uuid> 是否桥属 → 归一 + 合并标题
+        bare_meta = session_meta.get(uuid_part)
+        if bare_meta.get("origin") == "bridge_owned":
+            _merge_twin_title(session_id, uuid_part, bare_meta)
+            return uuid_part
         try:
-            if _wc.is_native_session_dir(cand):
-                return cand
+            if uuid_part in getattr(backend.registry(), "sessions", {}):
+                _merge_twin_title(session_id, uuid_part, bare_meta)
+                return uuid_part
         except Exception:
             pass
+        return session_id
+    # 裸 uuid：沿用 v1.7.38 收紧判据
+    meta = session_meta.get(session_id)
+    if meta.get("origin") == "bridge_owned":
+        _backfill_sdk_meta_cwd(session_id, meta)
+        return session_id
+    try:
+        if session_id in getattr(backend.registry(), "sessions", {}):
+            return session_id
+    except Exception:
+        pass
+    from . import wire_canonical as _wc
+    cand = "session_" + session_id
+    try:
+        if _wc.is_native_session_dir(cand) is not None:
+            return cand
+    except Exception:
+        pass
     return session_id
+
+
+def _merge_twin_title(prefixed_id: str, bare_id: str, bare_meta: dict) -> None:
+    """session_<uuid> 改名/标题合并不丢失：把带前缀孪生 meta 的 title+pin 写回裸 ID。
+
+    仅当带前缀 title 非空且（title_pinned=True 或裸 ID 无标题/占位标题）时写回；
+    幂等——两侧 title 与 pin 一致时不重复写文件。
+    """
+    pm = session_meta.get(prefixed_id)
+    title = str(pm.get("title") or "").strip()
+    if not title:
+        return
+    pinned = bool(pm.get("title_pinned"))
+    bare_title = str(bare_meta.get("title") or "").strip()
+    bare_pinned = bool(bare_meta.get("title_pinned"))
+    if bare_title == title and bare_pinned == pinned:
+        return
+    can_merge = pinned or not bare_title or bare_title == "（未命名会话）"
+    if not can_merge:
+        return
+    try:
+        session_meta.update(bare_id, title=title, title_pinned=pinned)
+    except Exception:
+        logging.getLogger("uvicorn").debug(
+            "merge twin title failed %s -> %s", prefixed_id, bare_id, exc_info=True)
 
 
 
@@ -440,6 +506,52 @@ def _last_run_fields(m: dict) -> dict:
             "model": m.get("model") or (m.get("last_model") or "")}
 
 
+def _dedup_sdk_twin_items(items: list[dict]) -> list[dict]:
+    """SDK 孪生 ID 列表去重（2026-12-28）：同店裸 <uuid>（origin=bridge_owned）
+    与非原生的 session_<uuid> 只保留裸 <uuid>，合并 title 与更晚 updated_at。
+
+    真原生 session_<uuid>（is_native_session_dir 命中）绝不合并——那是独立的
+    原生真身。deleted/archived 过滤由调用方在合并前完成，此处只去重不改变
+    _filter 语义。"""
+    from . import wire_canonical as _wc
+    by_id = {it["id"]: it for it in items}
+    drop: set[str] = set()
+    for it in items:
+        pref = it["id"]
+        if not (pref.startswith("session_") or pref.startswith("ses_")):
+            continue
+        uuid_part = (pref[len("session_"):] if pref.startswith("session_")
+                     else pref[len("ses_"):])
+        bare = by_id.get(uuid_part)
+        if bare is None or bare.get("origin") != "bridge":
+            continue
+        try:
+            if _wc.is_native_session_dir(pref) is not None:
+                continue  # 真原生会话：保持独立，不归一
+        except Exception:
+            continue
+        # 孪生：合并 title（若带前缀更具体）与更晚 updated_at 到裸条目
+        ptitle = str(it.get("title") or "")
+        btitle = str(bare.get("title") or "")
+        if ptitle and ptitle != "（未命名会话）" and (
+                not btitle or btitle == "（未命名会话）"):
+            bare["title"] = ptitle
+        elif ptitle and not btitle:
+            bare["title"] = ptitle
+        try:
+            from datetime import datetime as _dt
+            p_ts = _dt.fromisoformat(it["updated_at"]).timestamp()
+            b_ts = _dt.fromisoformat(bare["updated_at"]).timestamp()
+            if p_ts > b_ts:
+                bare["updated_at"] = it["updated_at"]
+        except Exception:
+            pass
+        drop.add(pref)
+    if not drop:
+        return items
+    return [x for x in items if x["id"] not in drop]
+
+
 @router.get("/sessions")
 async def list_sessions(
     page_size: int = Query(50),
@@ -528,6 +640,7 @@ async def list_sessions(
                     **_last_run_fields(m),
                 }
             )
+        items = _dedup_sdk_twin_items(items)
         # 同店双视图（2026-11-24）：SDK 会话与 native 同落 ~/.kimi-code，
         # native 存量不在 bridge_meta——扫 ~/.kimi-code 档案求并集。
         # 同 ID 去重 meta 优先（信息更全：workspace_id/dispatch/title 覆盖）；
@@ -1184,12 +1297,333 @@ async def get_session(session_id: str):
     )
 
 
+def _subagent_wire_head(wire: Path, limit: int = 30) -> list[str]:
+    """只读 wire 前 N 行做轻量探测，不把大文件读入内存。"""
+    lines: list[str] = []
+    try:
+        with open(wire, "r", encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f):
+                if i >= limit:
+                    break
+                line = line.strip()
+                if line:
+                    lines.append(line)
+    except OSError:
+        pass
+    return lines
+
+
+def _subagent_wire_tail(wire: Path, budget: int = 65536) -> list[str]:
+    """只读 wire 末尾片段判断终态，不把大文件读入内存。"""
+    try:
+        with open(wire, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - budget))
+            raw = f.read().splitlines()
+        return [ln.strip().decode("utf-8", "replace") for ln in raw if ln.strip()]
+    except OSError:
+        return []
+
+
+def _extract_model_from_lines(lines: list[str]) -> str:
+    """从 wire 头部行提取 model（完整标识原样透传，不剥前缀不写死映射）。"""
+    for raw in lines:
+        try:
+            d = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        m = d.get("model")
+        if isinstance(m, str) and m.strip():
+            return m.strip()
+        for holder in (d.get("message"), d.get("event")):
+            if not isinstance(holder, dict):
+                continue
+            m = holder.get("model")
+            if isinstance(m, str) and m.strip():
+                return m.strip()
+            pl = holder.get("payload")
+            if isinstance(pl, dict):
+                m = pl.get("model")
+                if isinstance(m, str) and m.strip():
+                    return m.strip()
+    return ""
+
+
+def _subagent_prompt_from_line(obj: dict) -> str:
+    """从 wire 头部行提取任务描述。"""
+    for holder in (obj, obj.get("message"), obj.get("event")):
+        if not isinstance(holder, dict):
+            continue
+        for key in ("user_input", "prompt", "input", "description"):
+            v = holder.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+            if isinstance(v, list):
+                txt = "".join(str(b.get("text", "")) for b in v
+                              if isinstance(b, dict) and b.get("text"))
+                if txt.strip():
+                    return txt.strip()
+    return ""
+
+
+def _subagent_status(meta: dict, wire: Path | None,
+                     tracker_state: dict | None) -> str:
+    """running / completed / failed：优先内存跟踪器，再 meta，再 wire 终态。"""
+    if tracker_state:
+        if tracker_state.get("started") and not tracker_state.get("finished"):
+            return "running"
+        if tracker_state.get("finished"):
+            return "completed"
+    st = str(meta.get("status") or meta.get("state") or "")
+    if st in ("failed", "errored"):
+        return "failed"
+    if st in ("running", "active", "started"):
+        return "running"
+    if st in ("idle", "completed", "finished", "done"):
+        return "completed"
+    head = _subagent_wire_head(wire) if wire is not None and wire.is_file() else []
+    tail = _subagent_wire_tail(wire) if wire is not None and wire.is_file() else []
+    text = "\n".join(head + tail)
+    if ('"isApiErrorMessage"' in text
+            or '"status": "failed"' in text or '"status": "errored"' in text):
+        return "failed"
+    if any(k in text for k in ('"TurnEnd"', '"turn.ended"', '"task.terminated"',
+                               '"finished": true')):
+        return "completed"
+    if wire is not None and wire.is_file():
+        try:
+            if time.time() - wire.stat().st_mtime < 300 and head:
+                return "running"
+        except OSError:
+            pass
+    return "completed"
+
+
+def _subagent_description(meta: dict, wire: Path | None, agent_id: str) -> str:
+    desc = str(meta.get("description") or meta.get("prompt") or "")
+    if not desc and wire is not None and wire.is_file():
+        for raw in _subagent_wire_head(wire):
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            desc = _subagent_prompt_from_line(obj)
+            if desc:
+                break
+    return str(desc or "").strip()[:120]
+
+
+def _scan_kimi_subagents(session_id: str) -> list[dict]:
+    """扫当前会话目录 depth=1 的 subagents/ 与 agents/（排除 main），构建统一子代理列表。"""
+    from . import kimi_sdk_backend as _ksb
+    from . import native_subagents as _ns
+    sdir = _ksb.find_sdk_session_dir(session_id)
+    if sdir is None:
+        return []
+    state_agents: dict = {}
+    try:
+        state_path = sdir / "state.json"
+        if state_path.is_file():
+            sd = json.loads(state_path.read_text(encoding="utf-8",
+                                                  errors="replace"))
+            agents = sd.get("agents")
+            if isinstance(agents, dict):
+                state_agents = agents
+    except (OSError, json.JSONDecodeError):
+        pass
+    tracker = None
+    try:
+        tracker = _ns.watcher._trackers.get(session_id)
+    except Exception:
+        pass
+    out: list[dict] = []
+    for sub_name in ("subagents", "agents"):
+        base = sdir / sub_name
+        if not base.is_dir():
+            continue
+        try:
+            cands = [p for p in base.iterdir() if p.is_dir()]
+        except OSError:
+            continue
+        for adir in cands:
+            aid = adir.name
+            if aid == "main" or not _ksb.is_valid_agent_id(aid):
+                continue
+            if _ksb._safe_subdir(base, aid) is None:
+                continue
+            meta: dict = {}
+            mp = adir / "meta.json"
+            if mp.is_file():
+                try:
+                    loaded = json.loads(mp.read_text(encoding="utf-8",
+                                                      errors="replace"))
+                    if isinstance(loaded, dict):
+                        meta = loaded
+                except (OSError, json.JSONDecodeError):
+                    meta = {}
+            state_m = state_agents.get(aid)
+            if isinstance(state_m, dict):
+                labels = (state_m.get("labels") if isinstance(
+                    state_m.get("labels"), dict) else {})
+                for key in ("model", "agentType", "subagent_type", "type",
+                            "status", "state", "prompt", "description"):
+                    v = state_m.get(key) or labels.get(key)
+                    if v is not None and not meta.get(key):
+                        meta[key] = v
+            wire = adir / "wire.jsonl"
+            head = _subagent_wire_head(wire) if wire.is_file() else []
+            model = str(meta.get("model") or "") or _extract_model_from_lines(head)
+            sub_type = (str(meta.get("subagent_type")
+                            or meta.get("agentType")
+                            or meta.get("type") or "")
+                        or _extract_subagent_type(head) or "subagent")
+            desc = _subagent_description(meta, wire, aid)
+            tracker_state = (tracker.states.get(aid)
+                             if tracker is not None else None)
+            status = _subagent_status(meta, wire if wire.is_file() else None,
+                                      tracker_state)
+            usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
+            out.append({
+                "agent_id": aid,
+                "subagent_type": sub_type,
+                "description": desc,
+                "model": model or "",
+                "status": status,
+                "usage": usage,
+            })
+    return out
+
+
+def _extract_subagent_type(head: list[str]) -> str:
+    for raw in head:
+        try:
+            d = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        for holder in (d, d.get("message"), d.get("event")):
+            if not isinstance(holder, dict):
+                continue
+            for key in ("subagent_type", "agentType", "type"):
+                v = holder.get(key)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    return ""
+
+
+def _scan_claude_subagents(session_id: str) -> list[dict]:
+    from . import claude_subagents as _csa
+    sdir = _csa.find_session_dir(session_id)
+    if sdir is None:
+        return []
+    sub_dir = sdir / "subagents"
+    if not sub_dir.is_dir():
+        return []
+    out: list[dict] = []
+    try:
+        cands = [p for p in sub_dir.iterdir()
+                 if p.is_file() and p.name.startswith("agent-")
+                 and p.name.endswith(".jsonl")]
+    except OSError:
+        return []
+    for f in cands:
+        aid = f.name[len("agent-"):-len(".jsonl")]
+        if not _csa.valid_agent_id(aid):
+            continue
+        meta = _csa._read_meta(sub_dir, aid)
+        status = str(meta.get("status") or "")
+        if status in ("failed", "errored"):
+            status = "failed"
+        elif status in ("running", "active"):
+            status = "running"
+        else:
+            status = "completed"
+        out.append({
+            "agent_id": aid,
+            "subagent_type": str(meta.get("agentType")
+                                  or meta.get("subagent_type")
+                                  or "general-purpose"),
+            "description": str(meta.get("description")
+                               or meta.get("prompt") or "")[:120],
+            "model": str(meta.get("model") or ""),
+            "status": status,
+            "usage": meta.get("usage") if isinstance(meta.get("usage"), dict) else {},
+        })
+    return out
+
+
+def _scan_codex_subagents(session_id: str) -> list[dict]:
+    from . import codex_backend as _cb
+    from . import kimi_sdk_backend as _ksb
+    sess = _cb.registry.sessions.get(session_id)
+    tracker = getattr(sess, "subagent_tracker", None) if sess is not None else None
+    if tracker is None:
+        return []
+    out: list[dict] = []
+    for aid, meta in tracker.agent_meta.items():
+        if not _ksb.is_valid_agent_id(aid):
+            continue
+        st = tracker.ops.states.get(aid, {})
+        if st.get("started") and not st.get("finished"):
+            status = "running"
+        else:
+            status = "completed"
+        out.append({
+            "agent_id": aid,
+            "subagent_type": str(meta.get("subagent_type") or "codex-agent"),
+            "description": str(meta.get("prompt") or meta.get("description") or "")[:120],
+            "model": str(meta.get("model") or ""),
+            "status": status,
+            "usage": {},
+        })
+    return out
+
+
+@router.get("/sessions/{session_id}/subagents")
+async def list_session_subagents(session_id: str):
+    """REST 子代理列表（200+空数组为常规空态；404 仅会话不存在）。"""
+    session_id = _canon_sid(session_id)
+    exists = session_meta.exists(session_id)
+    if not exists:
+        try:
+            exists = bool(session_id in getattr(
+                backend.registry(), "sessions", {}))
+        except Exception:
+            exists = False
+    if not exists:
+        try:
+            from . import kimi_sdk_backend as _ksb
+            exists = _ksb.find_sdk_session_dir(session_id) is not None
+        except Exception:
+            exists = False
+    if not exists:
+        return envelope({}, code=40404, msg="会话不存在")
+    from . import driver_router
+    driver_id = driver_router.resolve_driver_id(session_id)
+    if driver_id in (driver_router.KIMI_SDK_LEGACY,
+                     driver_router.KIMI_ACP_LEGACY,
+                     driver_router.KIMI_NATIVE):
+        subagents = await asyncio.to_thread(_scan_kimi_subagents, session_id)
+    elif driver_id == driver_router.CLAUDE_STREAM_JSON:
+        subagents = await asyncio.to_thread(_scan_claude_subagents, session_id)
+    elif driver_id == driver_router.CODEX_APP_SERVER:
+        subagents = _scan_codex_subagents(session_id)
+    else:
+        subagents = []
+    return envelope({"subagents": subagents})
+
+
 @router.get("/sessions/{session_id}/messages")
 async def get_messages(
     session_id: str,
     page_size: int = Query(100),
     before_id: str | None = Query(None),
 ):
+    session_id = _canon_sid(session_id)
     from . import driver_router
     try:
         driver = driver_router.get_driver(session_id)

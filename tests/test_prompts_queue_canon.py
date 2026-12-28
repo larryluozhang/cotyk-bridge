@@ -18,6 +18,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -76,6 +77,9 @@ class FakeRegistry:
 
     def get(self, session_id: str):
         return self.sessions.get(session_id)
+
+    def pending_interaction(self, session_id: str) -> str:
+        return "none"
 
 
 class PromptsQueueCanonTest(unittest.TestCase):
@@ -224,6 +228,7 @@ class LegacySdkLayoutCanonTest(unittest.TestCase):
         self._old_native_root = kimi_sdk_config.native_sessions_root
         self._old_sdk_share = kimi_sdk_config.sdk_share_dir
 
+        backend.BACKEND = "kimi"
         self._root = Path(tempfile.mkdtemp())
         self._sdk_root = self._root / "sessions"
         self._meta_dir = self._root / "bridge-meta"
@@ -310,6 +315,129 @@ class LegacySdkLayoutCanonTest(unittest.TestCase):
         api_sessions._backfill_sdk_meta_cwd(
             "abc-123", api_sessions.session_meta.get("abc-123"))
         self.assertEqual(api_sessions.session_meta.get("abc-123").get("cwd"), cwd)
+
+
+class TwinIdNormalizeTest(unittest.TestCase):
+    """裸 ID / session_ 前缀孪生归一（2026-12-28）：prefixed → bare 不再 40913。"""
+
+    def setUp(self):
+        self._old_root = wire_canonical.SESSIONS_ROOT
+        self._old_backend = backend.BACKEND
+        self._old_registry = api_sessions._registry
+        self._old_meta_dir = api_sessions.session_meta.SESSIONS_META_DIR
+        self._old_sdk_root = kimi_sdk_backend._sdk_sessions_root
+        self._old_native_root = kimi_sdk_config.native_sessions_root
+        self._old_sdk_share = kimi_sdk_config.sdk_share_dir
+
+        backend.BACKEND = "kimi"
+        self._root = Path(tempfile.mkdtemp())
+        self._sdk_root = self._root / "sessions"
+        self._meta_dir = self._root / "bridge-meta"
+        self._meta_dir.mkdir(parents=True, exist_ok=True)
+        self._sdk_dir = self._sdk_root / "wd_cwdhash" / "abc-123"
+        self._sdk_dir.mkdir(parents=True)
+        (self._sdk_dir / "context.jsonl").write_text(
+            '{"role":"user","content":"存量消息"}\n', encoding="utf-8")
+        api_sessions.session_meta.SESSIONS_META_DIR = self._meta_dir
+        api_sessions.session_meta.ensure_dirs()
+        wire_canonical.SESSIONS_ROOT = self._sdk_root
+        kimi_sdk_backend._sdk_sessions_root = lambda: self._sdk_root
+        kimi_sdk_config.native_sessions_root = lambda: self._sdk_root
+        kimi_sdk_config.sdk_share_dir = lambda: self._root / "sdk-share"
+        self._native_finder = mock.patch.object(
+            wire_canonical, "is_native_session_dir", lambda sid: None, create=True)
+        self._br = mock.patch(
+            "bridge.backend.registry", lambda: FakeRegistry(), create=True)
+        self._native_finder.start()
+        self._br.start()
+
+    def tearDown(self):
+        self._br.stop()
+        self._native_finder.stop()
+        api_sessions.session_meta.SESSIONS_META_DIR = self._old_meta_dir
+        kimi_sdk_backend._sdk_sessions_root = self._old_sdk_root
+        kimi_sdk_config.native_sessions_root = self._old_native_root
+        kimi_sdk_config.sdk_share_dir = self._old_sdk_share
+        backend.BACKEND = self._old_backend
+        api_sessions._registry = self._old_registry
+        wire_canonical.SESSIONS_ROOT = self._old_root
+
+    def test_prefixed_twin_normalizes_to_bare_and_merges_title(self):
+        api_sessions.session_meta.update(
+            "abc-123", backend="kimi", origin="bridge_owned",
+            driver="kimi-sdk-legacy", cwd="")
+        api_sessions.session_meta.update(
+            "session_abc-123", backend="kimi", driver="kimi-native",
+            title="华硕笔记本检修", title_pinned=True)
+        self.assertEqual(api_sessions._canon_sid("session_abc-123"), "abc-123")
+        merged = api_sessions.session_meta.get("abc-123")
+        self.assertEqual(merged.get("title"), "华硕笔记本检修")
+        self.assertTrue(merged.get("title_pinned"))
+
+    def test_prefixed_twin_send_routes_to_sdk_not_409(self):
+        import asyncio
+        api_sessions.session_meta.update(
+            "abc-123", backend="kimi", origin="bridge_owned",
+            driver="kimi-sdk-legacy", cwd="")
+        api_sessions.session_meta.update("session_abc-123", title="任务")
+        sent = []
+
+        class FakeSdkSession:
+            async def send(self, content, model, plan_mode, permission_mode):
+                sent.append((content, model, plan_mode, permission_mode))
+                return "running"
+
+        api_sessions._registry = lambda: SimpleNamespace(
+            sessions={"abc-123": FakeSdkSession()},
+            get=lambda sid: FakeSdkSession(),
+            busy=lambda sid: False,
+            pending_interaction=lambda sid: "none")
+        with mock.patch("bridge.driver_router.get_driver", return_value=None, create=True):
+            # _send_registry_prompt 直接走 registry 路径，model_gate 桩为放行
+            with mock.patch.object(api_sessions, "_model_gate",
+                                   return_value=None, create=True):
+                res = asyncio.run(api_sessions._send_registry_prompt(
+                    "session_abc-123",
+                    {"content": [{"type": "text", "text": "hello"}],
+                     "model": "", "plan_mode": False,
+                     "permission_mode": "auto"}))
+        self.assertEqual(res.data.get("status") if hasattr(res, "data") else res.get("status"),
+                         "running")
+        self.assertTrue(sent, "归一后必须路由到 SDK send")
+
+    def test_list_sessions_dedups_sdk_twin(self):
+        import asyncio
+        api_sessions.session_meta.update(
+            "abc-123", backend="kimi", origin="bridge_owned",
+            driver="kimi-sdk-legacy", cwd="", title="")
+        api_sessions.session_meta.update(
+            "session_abc-123", backend="kimi", driver="kimi-native",
+            title="华硕笔记本检修", title_pinned=True)
+        with mock.patch("bridge.kimi_native_proxy.list_session_states",
+                        return_value={}, create=True), \
+             mock.patch.object(api_sessions, "_registry", lambda: FakeRegistry()):
+            res = asyncio.run(api_sessions.list_sessions(
+                page_size=50, include_archive=False, exclude_empty=False,
+                archived_only=False, deleted_only=False))
+        items = res.get("data", {}).get("items") or []
+        ids = [it["id"] for it in items]
+        self.assertEqual(ids.count("abc-123"), 1)
+        self.assertNotIn("session_abc-123", ids)
+        self.assertEqual(items[0]["title"], "华硕笔记本检修")
+
+    def test_strict_native_prefixed_never_normalizes_to_bare(self):
+        native_root = Path(tempfile.mkdtemp())
+        native_dir = native_root / "wd_xxx" / "session_abc-123"
+        native_dir.mkdir(parents=True)
+        (native_dir / "state.json").write_text("{}", encoding="utf-8")
+        (native_dir / "agents" / "main" / "wire.jsonl").parent.mkdir(parents=True)
+        (native_dir / "agents" / "main" / "wire.jsonl").write_text("", encoding="utf-8")
+        with mock.patch.object(
+                wire_canonical, "is_native_session_dir",
+                lambda sid: native_dir if sid == "session_abc-123" else None,
+                create=True):
+            self.assertEqual(
+                api_sessions._canon_sid("session_abc-123"), "session_abc-123")
 
 
 if __name__ == "__main__":

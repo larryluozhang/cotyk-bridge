@@ -75,7 +75,8 @@ class SubagentOpsTracker:
         self.states: dict[str, dict] = {}
 
     def ensure_started(self, agent_id: str, subagent_type: str = "",
-                       parent_tool_call_id: str = "") -> list[dict]:
+                       parent_tool_call_id: str = "",
+                       model: str = "") -> list[dict]:
         if not valid_agent_id(agent_id):
             return []
         st = self.states.setdefault(agent_id, {})
@@ -83,6 +84,8 @@ class SubagentOpsTracker:
             st["type"] = subagent_type
         if parent_tool_call_id:
             st["parent_tool_call_id"] = parent_tool_call_id
+        if model:
+            st["model"] = model
         if st.get("started"):
             return []
         st["started"] = True
@@ -92,12 +95,14 @@ class SubagentOpsTracker:
             "agent_id": agent_id,
             "subagent_type": st.get("type", ""),
             "parent_tool_call_id": st.get("parent_tool_call_id", ""),
+            "model": st.get("model", ""),
             "usage": subagent_usage(st),
         }]
 
     def event(self, agent_id: str, event_type: str, event: dict,
               subagent_type: str = "", parent_tool_call_id: str = "",
-              started_event: dict | None = None) -> list[dict]:
+              started_event: dict | None = None,
+              model: str = "") -> list[dict]:
         if not valid_agent_id(agent_id):
             return []
         st = self.states.setdefault(agent_id, {})
@@ -105,6 +110,8 @@ class SubagentOpsTracker:
             st["type"] = subagent_type
         if parent_tool_call_id:
             st["parent_tool_call_id"] = parent_tool_call_id
+        if model:
+            st["model"] = model
         payload = dict(event) if isinstance(event, dict) else {"value": event}
         if event_type and "type" not in payload:
             payload = {**payload, "type": event_type}
@@ -121,6 +128,7 @@ class SubagentOpsTracker:
             "agent_id": agent_id,
             "subagent_type": st.get("type", ""),
             "parent_tool_call_id": st.get("parent_tool_call_id", ""),
+            "model": st.get("model", ""),
             "event_type": event_type,
             "event": payload,
             "usage": subagent_usage(st),
@@ -128,10 +136,13 @@ class SubagentOpsTracker:
         return ops
 
     def finish(self, agent_id: str, subagent_type: str = "",
-               parent_tool_call_id: str = "", usage: dict | None = None) -> list[dict]:
+               parent_tool_call_id: str = "", usage: dict | None = None,
+               model: str = "") -> list[dict]:
         if not valid_agent_id(agent_id):
             return []
         st = self.states.setdefault(agent_id, {})
+        if model:
+            st["model"] = model
         if st.get("finished"):
             return []
         if subagent_type:
@@ -150,20 +161,23 @@ class SubagentOpsTracker:
             "agent_id": agent_id,
             "subagent_type": st.get("type", ""),
             "parent_tool_call_id": st.get("parent_tool_call_id", ""),
+            "model": st.get("model", ""),
             "usage": subagent_usage(st),
         })
         return ops
 
     def restart(self, agent_id: str, subagent_type: str = "",
-                parent_tool_call_id: str = "") -> list[dict]:
+                parent_tool_call_id: str = "", model: str = "") -> list[dict]:
         """同一 agent_id 多轮续跑（如 codex resumeAgent/sendInput/followupTask）：
         复位 finished 并重新发出 subagent.started。"""
         if not valid_agent_id(agent_id):
             return []
         st = self.states.setdefault(agent_id, {})
+        if model:
+            st["model"] = model
         st["finished"] = False
         st.pop("started", None)
-        return self.ensure_started(agent_id, subagent_type, parent_tool_call_id)
+        return self.ensure_started(agent_id, subagent_type, parent_tool_call_id, model=model)
 
     def flush(self) -> list[dict]:
         """主轮次收尾：为所有已启动但未结束的子代理补发 finished。"""
@@ -437,7 +451,9 @@ class ClaudeSubagentTracker:
     def on_tool_use(self, tool_use_id: str, name: str, inp: dict) -> str:
         summary = summarize_agent_input(inp)
         stype = str((inp or {}).get("subagent_type") or "general-purpose")
-        self.pending_tools[tool_use_id] = {"summary": summary, "subagent_type": stype}
+        model = str((inp or {}).get("model") or "")
+        self.pending_tools[tool_use_id] = {
+            "summary": summary, "subagent_type": stype, "model": model}
         return summary
 
     def on_tool_result(self, tool_use_id: str, tool_use_result) -> tuple[list[dict], bool, str]:
@@ -456,6 +472,9 @@ class ClaudeSubagentTracker:
         stype = (str(tool_use_result.get("agentType") or "")
                  or str(info.get("subagent_type") or "")
                  or str(meta.get("agentType") or "general-purpose"))
+        model = (str(tool_use_result.get("model") or "")
+                 or str(info.get("model") or "")
+                 or str(meta.get("model") or ""))
 
         st = self.agents.setdefault(aid, {
             "tool_use_id": tool_use_id, "subagent_type": stype,
@@ -464,7 +483,7 @@ class ClaudeSubagentTracker:
         self._tool_to_agent[tool_use_id] = aid
         st["subagent_type"] = stype
         parent = str(tool_use_id or "")
-        ops = self.ops_tracker.ensure_started(aid, stype, parent)
+        ops = self.ops_tracker.ensure_started(aid, stype, parent, model=model)
 
         if is_async:
             # 异步启动：工具帧保持 running，等子代理真正完成再收尾
@@ -480,7 +499,8 @@ class ClaudeSubagentTracker:
             ops.extend(self.ops_tracker.event(
                 aid, "AgentResult", {"text": content_text[:2000], "status": "completed"},
                 stype, parent))
-        ops.extend(self.ops_tracker.finish(aid, stype, parent, st.get("usage")))
+        ops.extend(self.ops_tracker.finish(
+            aid, stype, parent, st.get("usage"), model=model))
         st["finished"] = True
         return ops, False, ""
 
@@ -511,6 +531,7 @@ class ClaudeSubagentTracker:
             parent = str(st.get("tool_use_id") or "")
             stype = str(st.get("subagent_type") or "general-purpose")
             meta = _read_meta(sub_dir, aid)
+            model = str(meta.get("model") or meta.get("agentModel") or "")
             if meta.get("agentType") and stype == "general-purpose":
                 stype = str(meta["agentType"])
                 st["subagent_type"] = stype
@@ -531,17 +552,20 @@ class ClaudeSubagentTracker:
                 role = rec.get("role")
                 if role == "thinking":
                     txt = _text_of(rec.get("content"))
-                    ops.extend(self.ops_tracker.event(aid, "thinking", {"text": txt}, stype, parent))
+                    ops.extend(self.ops_tracker.event(
+                        aid, "thinking", {"text": txt}, stype, parent, model=model))
                 elif role == "assistant":
                     txt = _text_of(rec.get("content"))
-                    ops.extend(self.ops_tracker.event(aid, "text", {"text": txt}, stype, parent))
+                    ops.extend(self.ops_tracker.event(
+                        aid, "text", {"text": txt}, stype, parent, model=model))
                 elif role == "tool":
                     ops.extend(self.ops_tracker.event(
                         aid, "tool_use",
                         {"tool_name": rec.get("tool_name", ""), "text": _text_of(rec.get("content"))},
-                        stype, parent))
+                        stype, parent, model=model))
             if finished:
-                ops.extend(self.ops_tracker.finish(aid, stype, parent, st.get("usage")))
+                ops.extend(self.ops_tracker.finish(
+                    aid, stype, parent, st.get("usage"), model=model))
                 st["finished"] = True
         return ops
 

@@ -810,6 +810,15 @@ paths:
         "200":
           description: 成功 code=0（data 含 turns/has_more，可选 meta；turn 标 agent_id 与 readonly=true）；agent_id 非法 40001；子代理转录不存在 40404
           content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
+  /api/v1/sessions/{session_id}/subagents:
+    get:
+      tags: [interact]
+      summary: 会话子代理列表（Kimi SDK/原生、Claude、Codex 同构；depth=1 扫描当前会话目录）
+      parameters: [$ref: "#/components/parameters/SessionId"]
+      responses:
+        "200":
+          description: 成功 code=0（data.subagents 数组；元素含 agent_id/subagent_type/description/model/status/usage；无子代理为空数组）；会话不存在 40404
+          content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
   /api/v1/sessions/{session_id}/turns:
     get:
       tags: [interact]

@@ -100,6 +100,9 @@ def _read_agent_meta(session_dir: Path, aid: str, state_agents: dict) -> dict:
         labels = st.get("labels") if isinstance(st.get("labels"), dict) else {}
         meta.setdefault("subagent_type", st.get("agentType") or st.get("type")
                         or labels.get("agentType") or labels.get("subagent_type") or "")
+        model = st.get("model") or labels.get("model")
+        if isinstance(model, str) and model.strip():
+            meta.setdefault("model", model.strip())
         if st.get("parentAgentId") or labels.get("parentAgentId"):
             meta.setdefault("parent_agent_id", st.get("parentAgentId") or labels.get("parentAgentId"))
         if labels.get("swarmItem"):
@@ -191,8 +194,37 @@ class _AgentTail:
         self.inode: int | None = None
         self.subagent_type = ""
         self.parent_tool_call_id = ""
+        self.model = ""
         self.last_usage: dict = {}
         self.seen_lines = 0
+
+
+def _extract_model(lines: list[dict]) -> str:
+    """从 wire 早期行提取顶层 model（原生 wire 记录的是完整模型标识字符串，
+    原样透传，不剥前缀不写死映射）。"""
+    for line in lines:
+        if not isinstance(line, dict):
+            continue
+        for key in ("model",):
+            m = line.get(key)
+            if isinstance(m, str) and m.strip():
+                return m.strip()
+        msg = line.get("message")
+        if isinstance(msg, dict):
+            m = msg.get("model")
+            if isinstance(m, str) and m.strip():
+                return m.strip()
+            pl = msg.get("payload")
+            if isinstance(pl, dict):
+                m = pl.get("model")
+                if isinstance(m, str) and m.strip():
+                    return m.strip()
+        ev = line.get("event")
+        if isinstance(ev, dict):
+            m = ev.get("model")
+            if isinstance(m, str) and m.strip():
+                return m.strip()
+    return ""
 
 
 class NativeSubagentWatcher:
@@ -374,16 +406,20 @@ class NativeSubagentWatcher:
                     self._tails[key] = tail
                 meta = _read_agent_meta(sdir, aid, state_agents)
                 tail.subagent_type = str(meta.get("subagent_type") or tail.subagent_type or "subagent")
+                tail.model = str(meta.get("model") or "")
                 if meta.get("parent_tool_call_id"):
                     tail.parent_tool_call_id = str(meta["parent_tool_call_id"])
 
                 lines = self._read_new_lines(tail, wire)
+                if not tail.model:
+                    tail.model = _extract_model(lines)
                 if not lines:
                     # meta 可能后写 finished:true（如异常退出无 turn.ended）
                     if meta.get("finished") or meta.get("status") in ("idle", "completed", "finished"):
                         if tracker.states.get(aid, {}).get("started"):
                             sid_ops.extend(tracker.finish(aid, tail.subagent_type,
-                                                          tail.parent_tool_call_id, tail.last_usage))
+                                                          tail.parent_tool_call_id, tail.last_usage,
+                                                          model=tail.model))
                     continue
 
                 if is_new_tail and is_first_scan:
@@ -395,7 +431,8 @@ class NativeSubagentWatcher:
                         continue
                     if any(self._is_meaningful(l) for l in lines):
                         sid_ops.extend(tracker.ensure_started(
-                            aid, tail.subagent_type, tail.parent_tool_call_id))
+                            aid, tail.subagent_type, tail.parent_tool_call_id,
+                            model=tail.model))
 
                 for line in lines:
                     tail.seen_lines += 1
@@ -417,10 +454,12 @@ class NativeSubagentWatcher:
                             # subagent.event 自身即携带最新窗口快照
                             tracker.states.setdefault(aid, {}).update(tail.last_usage)
                         sid_ops.extend(tracker.event(
-                            aid, et, ev, tail.subagent_type, tail.parent_tool_call_id))
+                            aid, et, ev, tail.subagent_type, tail.parent_tool_call_id,
+                            model=tail.model))
                     if kind == "finished":
                         sid_ops.extend(tracker.finish(
-                            aid, tail.subagent_type, tail.parent_tool_call_id, tail.last_usage))
+                            aid, tail.subagent_type, tail.parent_tool_call_id,
+                            tail.last_usage, model=tail.model))
             self._baseline_done.add(sid)
             if sid_ops:
                 batches.append((sid, sid_ops))
