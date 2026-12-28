@@ -265,13 +265,14 @@ def bridge_pubkey_fingerprint() -> tuple[str, str]:
     return base64.b64encode(pub).decode(), fp
 
 
-def build_qr_payload(bridge_url: str, secret: str) -> str:
-    """qr_payload：桥 URL / bridge_id / 一次性 secret / 桥公钥指纹，JSON 字符串。"""
+def build_qr_payload(bridge_url: str, secret: str, pairing_id: str = "") -> str:
+    """qr_payload：桥 URL / bridge_id / pairing_id / 一次性 secret / 桥公钥指纹。"""
     _, fingerprint = bridge_pubkey_fingerprint()
     return json.dumps({
         "v": 1,
         "bridge_url": bridge_url,
         "bridge_id": load_bridge_id(),
+        "pairing_id": pairing_id,
         "secret": secret,
         "bridge_pubkey_fingerprint": fingerprint,
     }, ensure_ascii=False, separators=(",", ":"))

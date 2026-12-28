@@ -34,7 +34,8 @@ async def pairing_start(request: Request):
     except ValueError as exc:
         return envelope({}, code=40000, msg=str(exc))
     bridge_url = f"{request.url.scheme}://{request.url.netloc}"
-    qr_payload = devices.build_qr_payload(bridge_url, pairing["secret"])
+    qr_payload = devices.build_qr_payload(
+        bridge_url, pairing["secret"], pairing_id=pairing["pairing_id"])
     audit.log_event(event="pairing_start", actor=actor, role=role.value,
                     endpoint="POST /api/v1/pairing/start",
                     summary=(f"pairing_id={pairing['pairing_id'][:8]}… "

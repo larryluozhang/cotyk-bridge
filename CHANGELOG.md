@@ -1,3 +1,10 @@
+## [1.7.40] - 2026-12-28
+
+修复设备直连桥 WebSocket 的握手鉴权与配对二维码元数据：
+
+- WebSocket 握手现在兼容静态桥 token、`X-Device-Key` 设备 token 和 Bearer 设备 token；未知或已吊销 token 仍返回 `4401`。
+- 配对二维码 `qr_payload` 携带 `pairing_id`，使 `/pairing/complete` 可直接使用二维码中的完整凭据。
+
 ## [1.7.39] - 2026-12-28
 
 ### Fixed
