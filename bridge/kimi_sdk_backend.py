@@ -1447,6 +1447,33 @@ class _MessageAggregator:
                 return []
         return []
 
+    def _resolve_subagent_model_fallback(self, agent_id: str) -> tuple[str, str]:
+        """一次性磁盘/父会话模型兜底（Kimi legacy SDK 事件流不带 model）。"""
+        from .api_sessions import _resolve_kimi_subagent_model
+        sid = getattr(self._sess, "session_id", "")
+        meta: dict = {}
+        try:
+            sdir = find_sdk_session_dir(sid)
+        except Exception:
+            sdir = None
+        if sdir is not None:
+            for sub_name in ("subagents", "agents"):
+                mp = sdir / sub_name / agent_id / "meta.json"
+                if not mp.is_file():
+                    continue
+                try:
+                    loaded = json.loads(mp.read_text(
+                        encoding="utf-8", errors="replace"))
+                    if isinstance(loaded, dict):
+                        meta = loaded
+                except (OSError, json.JSONDecodeError):
+                    meta = {}
+                break
+        try:
+            return _resolve_kimi_subagent_model(meta, None, sid)
+        except Exception:
+            return "", ""
+
     def _subagent_ops(self, msg) -> list[dict]:
         """SubagentEvent → 结构化 subagent.* op（A5）。
 
@@ -1482,6 +1509,12 @@ class _MessageAggregator:
         st = self._subagent_state.setdefault(agent_id, {})
         if model:
             st["model"] = model
+        elif not st.get("model") and not st.get("model_resolved_tried"):
+            # 每个 agent_id 最多查一次磁盘/父会话（避免逐条 StatusUpdate 读盘）。
+            st["model_resolved_tried"] = True
+            resolved, _src = self._resolve_subagent_model_fallback(agent_id)
+            if resolved:
+                st["model"] = resolved
         if sub_type:
             st["type"] = sub_type
         raw_ev = getattr(msg, "event", None)

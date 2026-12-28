@@ -1435,6 +1435,72 @@ def _subagent_description(meta: dict, wire: Path | None, agent_id: str) -> str:
     return str(desc or "").strip()[:120]
 
 
+def _resolve_kimi_subagent_model(
+    meta: dict,
+    wire: Path | None = None,
+    session_id: str = "",
+) -> tuple[str, str]:
+    """统一子代理模型解析（REST/详情/WS 实时事件共用）。返回 (model, source)。
+
+    优先级（取到非空字符串即返回，模型名原样透传，不剥离前缀/不做映射）：
+    1. override：meta.launch_spec.effective_model → launch_spec.model_override
+    2. meta：meta.model（顶层非空）
+    3. wire：wire.jsonl 前若干行的 model 字段
+    4. parent：子代理未指定模型时继承父会话模型
+       （session_meta.model → last_model → 内存会话对象 _last_model/model）
+    全空返回 ("", "")，不编造默认模型名。
+    """
+    def _nonempty(v) -> bool:
+        return isinstance(v, str) and bool(v.strip())
+
+    ls = meta.get("launch_spec")
+    if isinstance(ls, dict):
+        for key in ("effective_model", "model_override"):
+            v = ls.get(key)
+            if _nonempty(v):
+                return v.strip(), "override"
+    v = meta.get("model")
+    if _nonempty(v):
+        return v.strip(), "meta"
+    if wire is not None:
+        try:
+            if wire.is_file():
+                v = _extract_model_from_lines(_subagent_wire_head(wire))
+                if _nonempty(v):
+                    return v.strip(), "wire"
+        except OSError:
+            pass
+    if session_id:
+        try:
+            pm = session_meta.get(session_id)
+            if isinstance(pm, dict):
+                v = pm.get("model") or pm.get("last_model")
+                if _nonempty(v):
+                    return v.strip(), "parent"
+        except Exception:
+            pass
+        try:
+            registry = backend.registry()
+            sessions = getattr(registry, "sessions", {}) or {}
+            sess = sessions.get(session_id)
+            if sess is None:
+                getter = getattr(registry, "get", None)
+                if callable(getter):
+                    sess = getter(session_id)
+            for attr in ("_last_model", "model"):
+                if sess is None:
+                    break
+                try:
+                    v = getattr(sess, attr, "")
+                except Exception:
+                    continue
+                if _nonempty(v):
+                    return v.strip(), "parent"
+        except Exception:
+            pass
+    return "", ""
+
+
 def _scan_kimi_subagents(session_id: str) -> list[dict]:
     """扫当前会话目录 depth=1 的 subagents/ 与 agents/（排除 main），构建统一子代理列表。"""
     from . import kimi_sdk_backend as _ksb
@@ -1494,7 +1560,8 @@ def _scan_kimi_subagents(session_id: str) -> list[dict]:
                         meta[key] = v
             wire = adir / "wire.jsonl"
             head = _subagent_wire_head(wire) if wire.is_file() else []
-            model = str(meta.get("model") or "") or _extract_model_from_lines(head)
+            model, model_source = _resolve_kimi_subagent_model(
+                meta, wire if wire.is_file() else None, session_id)
             sub_type = (str(meta.get("subagent_type")
                             or meta.get("agentType")
                             or meta.get("type") or "")
@@ -1509,7 +1576,8 @@ def _scan_kimi_subagents(session_id: str) -> list[dict]:
                 "agent_id": aid,
                 "subagent_type": sub_type,
                 "description": desc,
-                "model": model or "",
+                "model": model,
+                "model_source": model_source,
                 "status": status,
                 "usage": usage,
             })

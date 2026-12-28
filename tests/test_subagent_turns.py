@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bridge import api_interactions, api_sessions, backend, kimi_native_proxy
+from bridge import session_meta
 from bridge.claude_subagents import SubagentOpsTracker
 from bridge import kimi_sdk_backend as ksb
 from bridge import wire_canonical
@@ -191,7 +192,7 @@ def test_subagents_rest_list_with_model(tmp_path, monkeypatch):
         assert any(it["agent_id"] == "a1" and it["model"] == "test/model-x" for it in items)
         for it in items:
             assert set(it.keys()) == {"agent_id", "subagent_type", "description",
-                                      "model", "status", "usage"}
+                                      "model", "model_source", "status", "usage"}
     finally:
         session_meta.SESSIONS_META_DIR = old_meta_dir
 
@@ -218,6 +219,225 @@ def test_subagents_rest_empty_for_no_subagents(tmp_path, monkeypatch):
         assert resp.json()["data"]["subagents"] == []
     finally:
         session_meta.SESSIONS_META_DIR = old_meta_dir
+
+
+def _priority_model_sdir(tmp_path: Path, session_id: str) -> Path:
+    sdir = tmp_path / "sdk-sessions" / "wd_hash" / session_id
+    subs = sdir / "subagents"
+    subs.mkdir(parents=True)
+    specs = {
+        "a_override_eff": {"effective_model": "prov/model-eff",
+                           "model_override": "prov/model-ovr"},
+        "a_override_only": {"effective_model": None,
+                            "model_override": "prov/model-only-ovr"},
+        "a_parent": {"effective_model": None, "model_override": None},
+        "a_top": {"effective_model": "prov/from-spec", "model_override": None},
+        "a_unknown": {"effective_model": None, "model_override": None},
+    }
+    top_models = {"a_top": "prov/from-top"}
+    for aid, launch_spec in specs.items():
+        adir = subs / aid
+        adir.mkdir()
+        (adir / "wire.jsonl").write_text(
+            _wire_line(1796600000.0, "TurnBegin", {"user_input": aid}) + "\n"
+            + _wire_line(1796600001.0, "TurnEnd", {}), encoding="utf-8")
+        (adir / "meta.json").write_text(json.dumps({
+            "agent_id": aid, "subagent_type": "explore",
+            "status": "idle", "description": aid,
+            "model": top_models.get(aid, ""), "launch_spec": launch_spec,
+        }), encoding="utf-8")
+    return sdir
+
+
+def _priority_model_app(monkeypatch, sdir: Path, parent_model="parent/model-default",
+                        parent_last_model="parent/model-old"):
+    monkeypatch.setattr(
+        session_meta, "get",
+        lambda sid: {"model": parent_model,
+                     "last_model": parent_last_model,
+                     "origin": "bridge_owned", "backend": "kimi",
+                     "driver": "kimi-sdk-legacy"})
+    monkeypatch.setattr(session_meta, "exists", lambda sid: True)
+    registry = SimpleNamespace(sessions={}, get=lambda sid: None)
+    monkeypatch.setattr(backend, "registry", lambda: registry)
+    app = FastAPI()
+    app.include_router(api_sessions.router)
+    app.include_router(api_interactions.router)
+    return TestClient(app, base_url="http://127.0.0.1")
+
+
+def test_subagent_model_priority_launch_spec_and_parent(tmp_path, monkeypatch):
+    session_id = "session_s-priority"
+    sdir = _priority_model_sdir(tmp_path, session_id)
+    monkeypatch.setattr(ksb, "find_sdk_session_dir", lambda sid: sdir)
+    client = _priority_model_app(monkeypatch, sdir)
+
+    body = client.get(f"/api/v1/sessions/{session_id}/subagents").json()
+    assert body["code"] == 0, body
+    items = {it["agent_id"]: it for it in body["data"]["subagents"]}
+    assert items["a_override_eff"]["model"] == "prov/model-eff"
+    assert items["a_override_eff"]["model_source"] == "override"
+    assert items["a_override_only"]["model"] == "prov/model-only-ovr"
+    assert items["a_override_only"]["model_source"] == "override"
+    assert items["a_top"]["model"] == "prov/from-spec"
+    assert items["a_top"]["model_source"] == "override"
+    assert items["a_parent"]["model"] == "parent/model-default"
+    assert items["a_parent"]["model_source"] == "parent"
+
+    turns = client.get(
+        f"/api/v1/sessions/{session_id}/agents/a_parent/turns?page_size=1")
+    assert turns.status_code == 200, turns.text
+    data = turns.json()["data"]
+    assert data["meta"]["model"] == "parent/model-default"
+    assert data["meta"]["model_source"] == "parent"
+
+
+def test_subagent_model_unknown_parent_returns_empty(tmp_path, monkeypatch):
+    session_id = "session_s-unknown-parent"
+    sdir = _priority_model_sdir(tmp_path, session_id)
+    monkeypatch.setattr(ksb, "find_sdk_session_dir", lambda sid: sdir)
+    client = _priority_model_app(monkeypatch, sdir, parent_model="",
+                                 parent_last_model="")
+
+    body = client.get(f"/api/v1/sessions/{session_id}/subagents").json()
+    assert body["code"] == 0, body
+    items = {it["agent_id"]: it for it in body["data"]["subagents"]}
+    assert items["a_unknown"]["model"] == ""
+    assert items["a_unknown"]["model_source"] == ""
+    turns = client.get(
+        f"/api/v1/sessions/{session_id}/agents/a_unknown/turns?page_size=1")
+    assert turns.status_code == 200, turns.text
+    data = turns.json()["data"]
+    assert data["meta"]["model"] == ""
+    assert data["meta"]["model_source"] == ""
+
+
+def test_subagent_turns_meta_matches_subagents_list(tmp_path, monkeypatch):
+    session_id = "session_s-meta-match"
+    sdir = _priority_model_sdir(tmp_path, session_id)
+    monkeypatch.setattr(ksb, "find_sdk_session_dir", lambda sid: sdir)
+    client = _priority_model_app(monkeypatch, sdir)
+
+    items = {it["agent_id"]: it for it in client.get(
+        f"/api/v1/sessions/{session_id}/subagents").json()["data"]["subagents"]}
+    for aid in ("a_override_eff", "a_parent"):
+        resp = client.get(
+            f"/api/v1/sessions/{session_id}/agents/{aid}/turns?page_size=1")
+        assert resp.status_code == 200, resp.text
+        meta = resp.json()["data"]["meta"]
+        assert meta["model"] == items[aid]["model"]
+        assert meta["model_source"] == items[aid]["model_source"]
+
+
+def test_driver_get_agent_turns_meta_backfilled(tmp_path, monkeypatch):
+    session_id = "session_s-driver-meta"
+    sdir = _priority_model_sdir(tmp_path, session_id)
+    monkeypatch.setattr(ksb, "find_sdk_session_dir", lambda sid: sdir)
+    client = _priority_model_app(monkeypatch, sdir)
+
+    called = {}
+    class FakeDriver:
+        async def read_subagent_turns(self, sid, aid, params):
+            called["args"] = (sid, aid, params)
+            return SimpleNamespace(
+                http_status=200, code=0,
+                data={"turns": [], "has_more": False,
+                      "meta": {"model": "", "subagent_type": "explore"}})
+
+    from bridge import driver_router
+    monkeypatch.setattr(driver_router, "get_driver", lambda sid: FakeDriver())
+    resp = client.get(
+        f"/api/v1/sessions/{session_id}/agents/a_parent/turns?page_size=1")
+    assert resp.status_code == 200, resp.text
+    assert called["args"][0] == session_id
+    data = resp.json()["data"]
+    assert data["meta"]["model"] == "parent/model-default"
+    assert data["meta"]["model_source"] == "parent"
+
+
+def test_subagent_ws_lazy_model_fallback(tmp_path, monkeypatch):
+    session_id = "session_s-ws-model"
+    sdir = tmp_path / "sdk-sessions" / "wd_hash" / session_id
+    for aid, model in (("a_ws_first", "prov/ws-first"),
+                       ("a_ws_second", "prov/ws-second")):
+        adir = sdir / "subagents" / aid
+        adir.mkdir(parents=True)
+        (adir / "meta.json").write_text(json.dumps({
+            "agent_id": aid, "subagent_type": "explore",
+            "launch_spec": {"effective_model": model},
+        }), encoding="utf-8")
+    calls = []
+    def counting_find(sid):
+        calls.append(sid)
+        return sdir
+    monkeypatch.setattr(ksb, "find_sdk_session_dir", counting_find)
+    agg = ksb._MessageAggregator(SimpleNamespace(session_id=session_id))
+
+    def _feed(aid, model, expect_started=True):
+        ev = WT.SubagentEvent(
+            agent_id=aid, subagent_type="explore", parent_tool_call_id="tc",
+            event=WT.StatusUpdate())
+        ops = agg.feed(ev)
+        if expect_started:
+            started = [op for op in ops if op["op"] == "subagent.started"][0]
+            assert started["model"] == model
+        event = [op for op in ops if op["op"] == "subagent.event"][0]
+        assert event["model"] == model
+        return event
+
+    _feed("a_ws_first", "prov/ws-first")
+    first_call_count = len(calls)
+    assert first_call_count >= 1
+    _feed("a_ws_first", "prov/ws-first", expect_started=False)
+    _feed("a_ws_first", "prov/ws-first", expect_started=False)
+    assert len(calls) == first_call_count
+    st_first = agg._subagent_state["a_ws_first"]
+    assert st_first["model"] == "prov/ws-first"
+    assert st_first.get("model_resolved_tried") is True
+
+    _feed("a_ws_second", "prov/ws-second")
+    st_second = agg._subagent_state["a_ws_second"]
+    assert st_second["model"] == "prov/ws-second"
+    assert st_second.get("model_resolved_tried") is True
+
+
+def test_subagent_ws_fallback_empty_then_event_model_wins(tmp_path, monkeypatch):
+    session_id = "session_s-ws-event-model"
+    sdir = tmp_path / "sdk-sessions" / "wd_hash" / session_id
+    adir = sdir / "subagents" / "a_ws_empty"
+    adir.mkdir(parents=True)
+    (adir / "meta.json").write_text(json.dumps({
+        "agent_id": "a_ws_empty", "subagent_type": "explore",
+        "launch_spec": {"effective_model": None, "model_override": None},
+    }), encoding="utf-8")
+    calls = []
+    real_find = ksb.find_sdk_session_dir
+    def counting_find(sid):
+        calls.append(sid)
+        return real_find(sid)
+    monkeypatch.setattr(ksb, "find_sdk_session_dir", counting_find)
+    registry = SimpleNamespace(sessions={}, get=lambda sid: None)
+    monkeypatch.setattr(backend, "registry", lambda: registry)
+    monkeypatch.setattr(session_meta, "get",
+                        lambda sid: {"model": "", "last_model": ""})
+    agg = ksb._MessageAggregator(SimpleNamespace(session_id=session_id))
+    ev = WT.SubagentEvent(
+        agent_id="a_ws_empty", subagent_type="explore",
+        parent_tool_call_id="tc", event=WT.StatusUpdate())
+    ops1 = agg.feed(ev)
+    assert [op["model"] for op in ops1 if op["op"] == "subagent.event"] == [""]
+    first_call_count = len(calls)
+    assert first_call_count >= 1
+    assert agg._subagent_state["a_ws_empty"].get("model_resolved_tried") is True
+
+    ev2 = WT.SubagentEvent(
+        agent_id="a_ws_empty", subagent_type="explore",
+        parent_tool_call_id="tc", event=WT.StatusUpdate())
+    ev2.event.model = "prov/from-event"
+    ops2 = agg.feed(ev2)
+    assert [op["model"] for op in ops2 if op["op"] == "subagent.event"] == [
+        "prov/from-event"]
+    assert len(calls) == first_call_count
 
 
 # ---------- 路由夹具 ----------
