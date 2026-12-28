@@ -437,8 +437,7 @@ def _fill_subagent_meta(session_id: str, agent_id: str, meta: dict) -> None:
     """统一补齐子代理 meta 的 model/status（默认空串/completed，缺省不 500）。"""
     from . import kimi_sdk_backend as _ksb
     from .api_sessions import (
-        _subagent_wire_head, _subagent_status, _extract_model_from_lines)
-    model = str(meta.get("model") or "")
+        _subagent_status, _resolve_kimi_subagent_model)
     status = str(meta.get("status") or "")
     sdir = None
     try:
@@ -448,33 +447,38 @@ def _fill_subagent_meta(session_id: str, agent_id: str, meta: dict) -> None:
     except Exception:
         sdir = None
     wire = None
+    # 磁盘 meta.json（含 launch_spec 等嵌套键）也并入 lookup，防止调用方传入的
+    # meta 缺 launch_spec 时漏读；meta 自身已有的非空值优先，不被覆盖丢失。
+    lookup_meta: dict = dict(meta)
     if sdir is not None:
         for sub_name in ("subagents", "agents"):
             adir = sdir / sub_name / agent_id
-            if (adir / "wire.jsonl").is_file():
-                wire = adir / "wire.jsonl"
-                break
-            if (adir / "meta.json").is_file():
+            meta_path = adir / "meta.json"
+            if meta_path.is_file():
                 try:
                     loaded = json.loads(
-                        (adir / "meta.json").read_text(
+                        meta_path.read_text(
                             encoding="utf-8", errors="replace"))
-                    if isinstance(loaded, dict) and not model:
-                        model = str(loaded.get("model") or "")
-                    if isinstance(loaded, dict) and not status:
-                        status = str(loaded.get("status") or "")
+                    if isinstance(loaded, dict):
+                        for k, v in loaded.items():
+                            lookup_meta.setdefault(k, v)
+                        if not status:
+                            status = str(loaded.get("status") or "")
                 except (OSError, json.JSONDecodeError):
                     pass
+            wire_path = adir / "wire.jsonl"
+            if wire_path.is_file():
+                wire = wire_path
                 break
     if wire is not None:
-        head = _subagent_wire_head(wire)
-        if not model:
-            model = _extract_model_from_lines(head)
         if not status:
             status = _subagent_status({}, wire, None)
-    meta.setdefault("model", model or "")
-    if not meta.get("model"):
-        meta["model"] = model or ""
+    # 仅 kimi SDK 会话才做父会话模型兜底（非 kimi 驱动保持原行为）。
+    is_kimi = sdir is not None
+    model, source = _resolve_kimi_subagent_model(
+        lookup_meta, wire, session_id if is_kimi else "")
+    meta["model"] = model or ""
+    meta["model_source"] = source
     meta.setdefault("status", status or "completed")
 
 
