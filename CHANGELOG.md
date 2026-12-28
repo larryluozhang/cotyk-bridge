@@ -1,3 +1,9 @@
+## [1.7.42] - 2026-12-29
+
+### Fixed
+- 修复 Kimi SDK 会话子代理列表与详情 `model` 为空、客户端不显示子代理模型名的问题：统一按 `launch_spec.effective_model` → `launch_spec.model_override` → `meta.model` → `wire.jsonl` 头部 → 父会话模型（`session_meta.model`/`last_model` 及内存会话 `_last_model`/`model`）优先级解析，原样透传模型名并附带 `model_source`（`override`/`meta`/`wire`/`parent`）。
+- 覆盖 REST `/subagents`、`/agents/{agent_id}/turns` 的 `data.meta` 以及 WS `subagent.started`/`subagent.event`（每个子代理首次缺模型时最多做一次磁盘/父会话兜底，后续事件自带 `model` 优先）；非 Kimi 驱动保持原行为，全空时不编造默认模型名。
+
 ## [1.7.41] - 2026-12-28
 
 修复 Kimi SDK 孪生会话发消息 409（40913）、Codex 长会话历史只显示开头 100 条且顺序颠倒，以及子代理 `model` 字段与列表接口缺失：
