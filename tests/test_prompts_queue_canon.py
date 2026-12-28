@@ -448,7 +448,8 @@ class TwinIdNormalizeTest(unittest.TestCase):
 
     def test_codex_read_messages_cursor_pagination_and_newest_first(self):
         import asyncio
-        # Codex thread/items/list 时间正序、单页上限 100；250 条原始 item 分 3 页。
+        # Codex thread/items/list 单页上限 100；按真实 sortDirection=desc 语义，
+        # 返回页序为【最新在前】（m250→m1），nextCursor 指向更旧下一页。
         total = 250
         items_by_idx = {}
         for i in range(1, total + 1):
@@ -466,34 +467,33 @@ class TwinIdNormalizeTest(unittest.TestCase):
 
             async def call(self, method, params):
                 calls.append(params)
-                page = 0
-                start_i = 1
-                # 按 cursor 定位起始 item 序号
-                for j, c in enumerate(["cursor2", "cursor3"]):
-                    if params.get("cursor") == c:
-                        start_i = (j + 1) * 100 + 1
-                        page = j + 1
-                end_i = min(start_i + 99, total)
-                data = [items_by_idx[i] for i in range(start_i, end_i + 1)]
+                # 模拟真实 RPC：desc 时始终按序号倒序返回
+                start_at = total  # 第 1 页从最新的 m250 开始
+                cur = params.get("cursor") or ""
+                if cur:
+                    start_at = total - int(cur)
+                end_at = max(0, start_at - 99)
+                data = [items_by_idx[i]
+                        for i in range(start_at, end_at - 1, -1)]
                 next_cursor = ""
-                if end_i < total:
-                    next_cursor = f"cursor{page + 2}"
+                if end_at > 1:
+                    next_cursor = str(total - end_at + 1)
                 return {"data": data, "nextCursor": next_cursor}
 
         with mock.patch.object(_codex_backend, "rpc", FakeRpc()):
             msgs, total_ret = asyncio.run(_codex_backend.read_messages(
                 "thread-x", page_size=100))
-        self.assertTrue(len(calls) >= 3, f"应多次翻页拉取，实际 {len(calls)} 次")
-        cursored = [c for c in calls if c.get("cursor")]
-        self.assertTrue(cursored, "必须带 cursor 翻页")
+        self.assertTrue(len(calls) >= 1)
+        self.assertTrue(all(c.get("sortDirection") == "desc" for c in calls),
+                        "所有 RPC 请求必须带 sortDirection=desc")
         self.assertEqual(len(msgs), 100)
         self.assertEqual(msgs[0]["id"], f"m{total}", "最新（第 250 条）必须排在最前")
         self.assertEqual(msgs[0]["content"][0]["text"], "COTYK_DELIVERY_REPORT_V1 最终交付报告")
         ids = [m["id"] for m in msgs]
         self.assertEqual(len(set(ids)), len(ids), "不得有重复")
-        # 时间严格倒序（最新在前）
-        stamps = [m["created_at"] for m in msgs]
-        self.assertEqual(stamps, sorted(stamps, reverse=True), "必须严格时间倒序")
+        # 最新在前：id 序号必须严格递减
+        seq = [int(m["id"][1:]) for m in msgs]
+        self.assertEqual(seq, sorted(seq, reverse=True), "必须严格最新在前")
         # 经 aggregate_turns 组装：turn 内 items 时间正序且最后一项是交付报告
         from bridge.api_interactions import aggregate_turns
         turns = aggregate_turns(msgs)
@@ -501,6 +501,73 @@ class TwinIdNormalizeTest(unittest.TestCase):
         self.assertEqual(last_item["text"], "COTYK_DELIVERY_REPORT_V1 最终交付报告")
         self.assertEqual(total_ret, 100)
 
+    def test_codex_read_messages_long_session_reaches_latest(self):
+        import asyncio
+        # 3500 条原始 item（35 页 × 100），desc 排序；page_size=100 必须取到最新
+        total = 3500
+        items_by_idx = {}
+        for i in range(1, total + 1):
+            text = ("COTYK_DELIVERY_REPORT_V1 最终交付报告"
+                    if i == total else f"agent 消息 {i}")
+            items_by_idx[i] = {
+                "turnId": f"t{i}", "item": {
+                    "type": "agentMessage", "id": f"m{i}",
+                    "text": text, "createdAt": str(1600000000000 + i * 1000)}}
+        calls = []
+
+        class FakeRpc:
+            async def start(self):
+                pass
+
+            async def call(self, method, params):
+                calls.append(params)
+                start_at = total
+                cur = params.get("cursor") or ""
+                if cur:
+                    start_at = total - int(cur)
+                end_at = max(0, start_at - 99)
+                data = [items_by_idx[i]
+                        for i in range(start_at, end_at - 1, -1)]
+                next_cursor = ""
+                if end_at > 1:
+                    next_cursor = str(total - end_at + 1)
+                return {"data": data, "nextCursor": next_cursor}
+
+        with mock.patch.object(_codex_backend, "rpc", FakeRpc()):
+            msgs, _ = asyncio.run(_codex_backend.read_messages(
+                "thread-x", page_size=100))
+        self.assertEqual(len(msgs), 100)
+        self.assertEqual(msgs[0]["id"], f"m{total}",
+                         "3500 条长会话必须取到最新一条（含交付报告）")
+        self.assertIn("COTYK_DELIVERY_REPORT_V1",
+                      msgs[0]["content"][0]["text"])
+        self.assertTrue(len(calls) >= 1)
+
+    def test_codex_read_messages_before_id_returns_older(self):
+        import asyncio
+        # newest-first 序列 [a5,a4,a3,a2,a1]；before_id=a3 → 取更旧 ["a2","a1"]
+        items_by_idx = {}
+        for i in range(1, 6):
+            items_by_idx[i] = {
+                "turnId": f"t{i}", "item": {
+                    "type": "agentMessage", "id": f"a{i}",
+                    "text": f"text{i}", "createdAt": str(1600000000000 + i * 1000)}}
+        calls = []
+
+        class FakeRpc:
+            async def start(self):
+                pass
+
+            async def call(self, method, params):
+                calls.append(params)
+                data = [items_by_idx[i] for i in range(5, 0, -1)]
+                return {"data": data, "nextCursor": ""}
+
+        with mock.patch.object(_codex_backend, "rpc", FakeRpc()):
+            msgs, _ = asyncio.run(_codex_backend.read_messages(
+                "thread-x", page_size=2, before_id="a3"))
+        self.assertEqual([m["id"] for m in msgs], ["a2", "a1"],
+                         "before_id=a3, page_size=2 必须返回更旧的两条 a2,a1")
 
 if __name__ == "__main__":
     unittest.main()
