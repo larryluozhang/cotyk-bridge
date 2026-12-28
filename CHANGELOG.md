@@ -1,3 +1,15 @@
+## [1.7.41] - 2026-12-28
+
+修复 Kimi SDK 孪生会话发消息 409（40913）、Codex 长会话历史只显示开头 100 条且顺序颠倒，以及子代理 `model` 字段与列表接口缺失：
+
+- **修复 SDK 孪生 ID 归一与列表去重（治 HTTP 40913）**：旧 SDK 布局裸 `<uuid>`（`origin=bridge_owned`）与重命名产生的 `session_<uuid>` 壳 meta（`origin=""`）并存时，`_canon_sid` 现将非原生壳 ID 归一到桥属裸 ID，并把壳上的自定义标题（含 `title_pinned`）幂等合并回裸 ID meta；`/sessions` 在 meta 合并与 `native_by_id` 目录扫描并集之后双重去重（确凿原生 `session_<uuid>` 绝不归一，`deleted`/`archived` 过滤语义不变），根治「华硕笔记本检修」一类会话发消息报 HTTP 409/code=40913 及列表双胞胎。`GET /messages` 等读取端点同步接入 `_canon_sid`。
+- **修复 Codex 历史读取分页与排序**：`thread/items/list` 原生默认时间正序且单页上限 100 条，旧实现不翻页并误做 reverse 导致长会话只看到前 100 条倒序片段。现 `codex_backend.read_messages` 使用 `sortDirection="desc"` 直接按「最新在前」游标翻页（设安全页数上限防死循环），正确对齐 `aggregate_turns` 与客户端 `/turns` 顺序契约；`before_id` 正确切取锚点之后更旧的记录，长会话可完整看到测试、commit 与最终交付报告且「加载更早」正常。
+- **子代理透出 `model` 与 REST 列表接口**：
+  - `subagent.started/event/finished` 顶层统一携带 `model`（未知默认 `""`），覆盖 Kimi SDK/原生、Claude、Codex 各 tracker 与 watcher；各后端从 wire/meta/tool 事件提取真实模型标识原样透传，不剥前缀、不写死映射。
+  - `GET /api/v1/sessions/{session_id}/agents/{agent_id}/turns` 的 `data.meta` 补充 `model` 与归一化 `status`（`running`/`completed`/`failed`）。
+  - 新增 `GET /api/v1/sessions/{session_id}/subagents`：返回 `data.subagents[]`（`agent_id/subagent_type/description/model/status/usage`），支持 Kimi（SDK/原生）、Claude、Codex；无子代理返回 `200` + 空数组，会话不存在返回 `40404`；只读当前会话一层子代理目录与 wire 首尾片段，不全量递归读大文件。契约 `contracts/openapi.yaml` 同步声明。
+- **测试**：新增/扩充孪生 ID 归一、列表去重、`/subagents` 接口、子代理 `model` 透传、Codex 分页与 `before_id` 回归测试；全量 `pytest tests/` 909 passed, 1 skipped。
+
 ## [1.7.40] - 2026-12-28
 
 修复设备直连桥 WebSocket 的握手鉴权与配对二维码元数据：
