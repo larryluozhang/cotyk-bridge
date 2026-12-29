@@ -386,5 +386,108 @@ class TestClaudeListBranch(unittest.TestCase):
         self.assertEqual(items[self.SID]["model"], "")
 
 
+class TestRequestModelResolution(unittest.TestCase):
+    """6. request model resolution is shared and response echoes adopted model."""
+
+    def test_body_model_beats_metadata_model(self):
+        from bridge import request_model
+
+        body = {"model": "  top-model ", "metadata": {"model": "meta-model"}}
+        self.assertEqual(request_model.resolve_request_model(body), "top-model")
+
+    def test_metadata_model_used_when_body_model_empty(self):
+        from bridge import request_model
+
+        body = {"metadata": {"model": "meta-model"}}
+        self.assertEqual(request_model.resolve_request_model(body), "meta-model")
+
+    def test_stored_session_model_used_when_no_request_model(self):
+        from bridge import request_model
+
+        meta = {"model": "stored-model", "last_model": "last-model"}
+        self.assertEqual(
+            request_model.resolve_request_model({}, meta), "stored-model")
+
+    def test_last_model_used_when_no_top_level_model(self):
+        from bridge import request_model
+
+        meta = {"model": "", "last_model": "last-model"}
+        self.assertEqual(
+            request_model.resolve_request_model({}, meta), "last-model")
+
+    def test_default_model_as_last_resort(self):
+        from bridge import request_model
+
+        self.assertEqual(
+            request_model.resolve_request_model({}, None, "default-model"),
+            "default-model")
+
+    def test_whitespace_models_are_empty(self):
+        from bridge import request_model
+
+        self.assertEqual(request_model.resolve_request_model({"model": "  "}), "")
+
+    def test_echo_adds_model_fields_and_keeps_status(self):
+        from bridge import request_model
+
+        data = request_model.add_model_echo(
+            {"status": "running"}, "gw/ns-model-a")
+        self.assertEqual(data["status"], "running")
+        self.assertEqual(data["model"], "gw/ns-model-a")
+        self.assertEqual(data["effective_model"], "gw/ns-model-a")
+
+    def test_echo_none_when_no_model(self):
+        from bridge import request_model
+
+        data = request_model.add_model_echo({"status": "queued"}, "")
+        self.assertEqual(data["status"], "queued")
+        self.assertIsNone(data["model"])
+        self.assertIsNone(data["effective_model"])
+
+    def test_echo_keeps_caller_model(self):
+        from bridge import request_model
+
+        data = request_model.add_model_echo(
+            {"status": "running", "model": "existing"}, "gw/ns-model-a")
+        self.assertEqual(data["model"], "existing")
+        self.assertEqual(data["effective_model"], "gw/ns-model-a")
+
+
+class TestRegistryPromptModelResolution(RuntimeStateBase):
+    """7. send_prompt uses the shared resolver and echoes model fields."""
+
+    def _send(self, body: dict):
+        return self.send("sid-sdk", {"content": [{"type": "text", "text": "hi"}], **body})
+
+    def test_metadata_model_is_used_when_no_body_model(self):
+        resp = self._send({"metadata": {"model": "gw/ns-model-a"}})
+        self.assertEqual(resp["code"], 0)
+        sent = self.fake.sessions["sid-sdk"].sent[0]
+        self.assertEqual(sent["model"], "gw/ns-model-a")
+        self.assertEqual(resp["data"]["status"], "running")
+        self.assertEqual(resp["data"]["model"], "gw/ns-model-a")
+        self.assertEqual(resp["data"]["effective_model"], "gw/ns-model-a")
+        m = session_meta.get("sid-sdk")
+        self.assertEqual(m["last_model"], "gw/ns-model-a")
+
+    def test_body_model_beats_metadata_model(self):
+        resp = self._send({
+            "model": "top-model", "metadata": {"model": "meta-model"}})
+        self.assertEqual(resp["code"], 0)
+        sent = self.fake.sessions["sid-sdk"].sent[0]
+        self.assertEqual(sent["model"], "top-model")
+        self.assertEqual(resp["data"]["model"], "top-model")
+        self.assertEqual(resp["data"]["effective_model"], "top-model")
+
+    def test_no_model_stays_empty(self):
+        resp = self._send({})
+        self.assertEqual(resp["code"], 0)
+        sent = self.fake.sessions["sid-sdk"].sent[0]
+        self.assertEqual(sent["model"], "")
+        self.assertIsNone(resp["data"]["model"])
+        self.assertIsNone(resp["data"]["effective_model"])
+        self.assertEqual(session_meta.get("sid-sdk")["last_model"], "")
+
+
 if __name__ == "__main__":
     unittest.main()
