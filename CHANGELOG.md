@@ -1,3 +1,9 @@
+## [1.7.43] - 2026-12-29
+
+### Fixed
+- 修复 Kimi SDK 会话发送消息报 HTTP 500 的问题：当 native `config.toml` 中存在未填写 `api_key` 的手动预设 provider（例如 `Kimi For Coding` 及其引用模型）时，桥生成的 `sdk-share/config.toml` 会触发 SDK 1.45 `LLMProvider` 全表 `api_key` 必填校验失败（`ConfigError`），即使目标模型走其它正常网关也一并报错。现统一在 `filter_capabilities` / `build_sdk_config` 净化：无可用凭证（既无 `api_key` 又无 `oauth`）的 provider 连同引用它的 models 一并从桥 SDK 隔离配置剔除（不改用户原配置文件）；有 `oauth` 缺 `api_key` 的补 `api_key=""` 兼容并保留；`effective_sdk_model_keys()` 与默认模型选择只引用清洗后真实存在的有效模型。
+- SDK `Session.resume` / `Session.create` 配置或初始化异常不再裸抛 HTTP 500：包装为脱敏的 `SDKConfigInvalidError`（重置 `spawn_pending` 并关闭半初始化会话），`/prompts` 返回 HTTP 400（业务码 `40001`）并附带脱敏后的具体原因，避免密钥泄露且支持失败后重试。
+
 ## [1.7.42] - 2026-12-29
 
 ### Fixed
