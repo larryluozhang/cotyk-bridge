@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from . import backend, jsonl_store, session_meta
 from . import kimi_native_listing
+from . import request_model
 
 _WEEK = 7 * 86400
 
@@ -904,9 +905,7 @@ async def _try_create_native_kimi_session(
         # 原生要求 workspace_root 非空；桥未给 cwd 时无工作目录可归属，保持 SDK 原路径
         return None, True
     # 与 _model_gate 同口径的池校验前置（原生 40113 模型未解析不能误当 4xx 拒绝透传）
-    req_model = (body.get("model") or "").strip()
-    if not req_model:
-        req_model = ((body.get("metadata") or {}).get("model") or "").strip()
+    req_model = request_model.resolve_request_model(body)
     if req_model:
         allowed, msg = await asyncio.to_thread(
             model_pool_cache.check_model_allowed, req_model)
@@ -1040,15 +1039,15 @@ async def create_session(body: dict):
                 worktree_branch=m["worktree_branch"], worktree_base=m["worktree_base"],
                 worktree_state=m["worktree_state"], host_id=m["host_id"],
                 backend=os.environ.get("BRIDGE_BACKEND", "codex"),
-                dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
-                owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
+                dispatch_id=md.get("dispatch_id") or "",
+                owner_agent_id=md.get("owner_agent_id") or "",
                 # 展示标题随建会话带入：派工会话以任务标题命名，避免首条
                 # prompt 前缀（工作目录铁律）同质化无法辨认（2026-11-17）
-                title=(body.get("metadata") or {}).get("title") or "",
+                title=md.get("title") or "",
                 # 权限档必须随迁：claude 路径已带，此处缺失导致调度器放权
                 # （auto）被重置 manual → 接工对话每步人工批准（2026-11-16 事故）
-                permission_mode=(body.get("metadata") or {}).get("permission_mode")
-                or "manual",
+                permission_mode=md.get("permission_mode") or "manual",
+                model=request_model.resolve_request_model(body, m),
             )
             try:
                 driver_router.bind_new_session_driver(tid, create_driver_id)
@@ -1074,6 +1073,7 @@ async def create_session(body: dict):
                 owner_agent_id=md.get("owner_agent_id") or "",
                 title=md.get("title") or "",
                 permission_mode=md.get("permission_mode") or "manual",
+                model=request_model.resolve_request_model(body, md),
             )
             try:
                 driver_router.bind_new_session_driver(tid, create_driver_id)
@@ -1133,12 +1133,13 @@ async def create_session(body: dict):
         # native → 首发 prompt 被自动命名防御断言 500（beelink 实证；
         # 上一笔补丁误打在 codex 分支）
         origin="bridge_owned",
-        dispatch_id=(body.get("metadata") or {}).get("dispatch_id") or "",
-        owner_agent_id=(body.get("metadata") or {}).get("owner_agent_id") or "",
-        title=(body.get("metadata") or {}).get("title") or "",
+        dispatch_id=md.get("dispatch_id") or "",
+        owner_agent_id=md.get("owner_agent_id") or "",
+        title=md.get("title") or "",
         # 创建时带入权限档：app 侧后续任何发消息都沿用此档，
         # 防止调度器放权会话被 app 的 manual 默认重建（每步确认事故）
-        permission_mode=(body.get("metadata") or {}).get("permission_mode") or "manual",
+        permission_mode=md.get("permission_mode") or "manual",
+        model=request_model.resolve_request_model(body, md),
     )
     try:
         driver_router.bind_new_session_driver(sid, create_driver_id)
@@ -2063,7 +2064,7 @@ async def _send_registry_prompt(session_id: str, body: dict,
     _meta = session_meta.get(session_id)
     eff_mode = body.get("permission_mode") or (
         _meta["permission_mode"] if _meta.get("permission_mode_set") else "manual")
-    eff_model = body.get("model") or ""
+    eff_model = request_model.resolve_request_model(body, _meta)
     deny = await _model_gate(eff_model)
     if deny is not None:
         return _turn_result(deny)
@@ -2089,7 +2090,8 @@ async def _send_registry_prompt(session_id: str, body: dict,
     session_meta.update(session_id,
                         last_permission_mode=eff_mode,
                         last_model=eff_model)
-    return TurnResult(data={"status": status})
+    return TurnResult(data=request_model.add_model_echo(
+        {"status": status}, eff_model))
 
 
 def _turn_result(resp) -> "TurnResult":

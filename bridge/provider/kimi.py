@@ -177,7 +177,7 @@ class KimiProvider(Provider):
         # FIX-9102M：ACP 模式无视 config.toml/KIMI_MODEL，默认恒 k3（上游缺口）。
         # 官方自定义方法 session/set_model（实测 modelId 参数）显式选模型。
         if self.acp_session_id:
-            m = (model or "").strip() or "kimi-code/kimi-for-coding"
+            m = (model or "").strip()
             try:
                 await self._send_req("session/set_model", {
                     "sessionId": self.acp_session_id, "modelId": m})
