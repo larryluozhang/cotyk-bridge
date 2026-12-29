@@ -11,14 +11,16 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 import uuid
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import bridge.kimi_sdk_config
 import bridge.kimi_sdk_backend as ksb
 from bridge.toml_compat import tomllib
 
@@ -756,6 +758,182 @@ def test_kimi_overlay_merge_survives_ensure_sdk_share_dir(monkeypatch,
     cfg = tomllib.loads((share / "config.toml").read_text())
     assert cfg["providers"]["k1"]["type"] == "kimi"
     assert cfg["models"]["k1/m1"]["max_context_size"] == 262144
+
+
+# ---------- SDK 1.45 凭证必填与无凭证预设过滤（HTTP 500 根因） ----------
+
+def _invalid_credential_fixture() -> dict:
+    model = {
+        "model": "kimi-for-coding",
+        "max_context_size": 128000,
+        "capabilities": ["thinking", "tool_use"],
+    }
+    return {
+        "default_model": "Kimi For Coding/kimi-for-coding",
+        "providers": {
+            "Kimi For Coding": {
+                "display_name": "Kimi For Coding (kimi.com)",
+                "base_url": "https://api.kimi.com/coding/v1",
+                "type": "kimi",
+            },
+            "managed:kimi-code": {
+                "type": "kimi", "base_url": "https://api.kimi.com",
+                "api_key": "sk-managed",
+            },
+            "unwalled": {
+                "type": "openai_responses", "base_url": "https://u/v1",
+                "api_key": "{{SECRET_1kjm9f2e}}",
+            },
+        },
+        "models": {
+            **{f"Kimi For Coding/kimi-{i}": {**model, "provider": "Kimi For Coding"}
+               for i in range(7)},
+            "managed:kimi-code/kimi-for-coding": {
+                **model, "provider": "managed:kimi-code"},
+            "unwalled/auto:kimi": {**model, "provider": "unwalled",
+                                   "model": "auto:kimi"},
+        },
+    }
+
+
+def test_filter_credentials_removes_provider_and_models_without_input_mutation(
+        monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    original = _invalid_credential_fixture()
+    original_json = json.dumps(original, ensure_ascii=False, sort_keys=True)
+
+    filtered, _removed = ksc.filter_capabilities(original)
+
+    assert json.dumps(original, ensure_ascii=False, sort_keys=True) == \
+        original_json
+    assert "Kimi For Coding" not in filtered["providers"]
+    assert not [k for k in filtered["models"]
+                if k.startswith("Kimi For Coding/")]
+    assert set(filtered["providers"]) == {"managed:kimi-code", "unwalled"}
+    assert set(filtered["models"]) == {
+        "managed:kimi-code/kimi-for-coding", "unwalled/auto:kimi"}
+    assert filtered["default_model"] == ""
+
+    import bridge.config as bconfig
+    data_dir = tmp_path / "bridge-data-filter"
+    data_dir.mkdir(parents=True)
+    monkeypatch.setattr(bconfig, "DATA_DIR", data_dir)
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(tmp_path / "absent-filter.toml"))
+    monkeypatch.setattr(ksc, "load_native_config_filtered",
+                        lambda: (dict(original), []))
+    cfg, _source = ksc.build_sdk_config()
+    assert "Kimi For Coding" not in cfg["providers"]
+    assert "unwalled/auto:kimi" in cfg["models"]
+    assert cfg["providers"]["unwalled"]["base_url"] == "https://u/v1"
+
+
+def test_oauth_provider_without_api_key_is_backfilled_and_kept(monkeypatch,
+                                                              tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    import bridge.config as bconfig
+    data_dir = tmp_path / "bridge-data"
+    data_dir.mkdir(parents=True)
+    monkeypatch.setattr(bconfig, "DATA_DIR", data_dir)
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(tmp_path / "absent.toml"))
+    (data_dir / "kimi_cred_overlay.json").write_text(json.dumps({
+        "providers": {"oauth1": {"type": "kimi", "base_url": "https://o",
+                                 "oauth": {"storage": "file", "key": "oauth"}}},
+        "models": {"oauth1/m1": {"provider": "oauth1", "model": "m1"}},
+    }, ensure_ascii=False), encoding="utf-8")
+    cfg, _source = ksc.build_sdk_config()
+    assert cfg["providers"]["oauth1"]["api_key"] == ""
+    assert cfg["models"]["oauth1/m1"]["provider"] == "oauth1"
+
+
+def test_effective_sdk_model_keys_excludes_removed_providers(monkeypatch,
+                                                             tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        '[providers."Kimi For Coding"]\ntype = "kimi"\n'
+        '[providers.unwalled]\ntype = "kimi"\napi_key = "{{SECRET_4kjm9f2e}}"\n'
+        '[models."Kimi For Coding/x"]\nprovider = "Kimi For Coding"\n'
+        '[models."unwalled/auto:kimi"]\nprovider = "unwalled"\n',
+        encoding="utf-8")
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
+    assert ksc.effective_sdk_model_keys() == ["unwalled/auto:kimi"]
+    import bridge.config as bconfig
+    data_dir = tmp_path / "bridge-data-default"
+    data_dir.mkdir(parents=True)
+    monkeypatch.setattr(bconfig, "DATA_DIR", data_dir)
+    assert ksc.default_sdk_model() == "unwalled/auto:kimi"
+
+
+def test_share_config_loads_with_real_sdk_and_preserves_unwalled(
+        monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    kimi_cli_config = pytest.importorskip("kimi_cli.config")
+    load_config = kimi_cli_config.load_config
+    original = _invalid_credential_fixture()
+    cfg, _source = ksc.build_sdk_config()
+    assert all((p.get("api_key") is not None) or p.get("oauth")
+               for p in cfg["providers"].values()
+               if isinstance(p, dict))
+    path = tmp_path / "config.toml"
+    path.write_text(ksc.dumps_toml(cfg), encoding="utf-8")
+    loaded = load_config(path)
+    assert loaded.providers["unwalled"].base_url == "https://u/v1"
+
+
+async def test_ensure_wraps_config_error_and_resets_pending(
+        monkeypatch, tmp_path, anyio_backend):
+    handle = ksb._SdkHandle()
+    monkeypatch.setattr(ksb, "_KaosPath", lambda path: path)
+    monkeypatch.setattr(bridge.kimi_sdk_config, "effective_sdk_model_keys",
+                        lambda: [])
+    monkeypatch.setattr(bridge.kimi_sdk_config, "default_sdk_model",
+                        lambda: "")
+
+    async def resume(*args, **kwargs):
+        raise RuntimeError("api_key Field required")
+
+    monkeypatch.setattr(ksb, "_sdk", SimpleNamespace(Session=SimpleNamespace(
+        resume=resume)))
+    with pytest.raises(ksb.SDKConfigInvalidError) as exc_info:
+        await handle.ensure("sid", "/tmp/cwd", "", "manual")
+    assert "api_key Field required" in str(exc_info.value)
+    assert handle.spawn_pending is False
+    assert handle.session is None
+
+
+async def test_send_registry_prompt_returns_400_on_invalid_config(
+        monkeypatch, tmp_path, anyio_backend):
+    session_id = "sdk-config-invalid"
+
+    class FailingSession:
+        def __init__(self):
+            self.session_id = session_id
+
+        async def send(self, **kwargs):
+            raise ksb.SDKConfigInvalidError("api_key Field required")
+
+    import bridge.api_sessions as api_sessions
+    async def prepared_content(_body):
+        return [{"type": "text", "text": "hi"}]
+
+    monkeypatch.setattr(api_sessions, "_prepare_prompt_content",
+                        prepared_content)
+    async def no_gate(_model: str):
+        return None
+
+    monkeypatch.setattr(api_sessions, "_model_gate", no_gate)
+    from bridge.toml_compat import tomllib
+    monkeypatch.setattr("bridge.driver_router.resolve_driver_id",
+                        lambda sid: "kimi_sdk_legacy")
+    monkeypatch.setattr(api_sessions.backend, "registry",
+                        lambda: SimpleNamespace(
+                            get=lambda sid: FailingSession(),
+                            sessions={}))
+    result = await api_sessions._send_registry_prompt(session_id, {})
+    assert result.http_status == 400
+    assert result.code == 40001
+    assert "模型/凭证配置无效" in result.msg
+    assert "api_key Field required" in result.msg
 
 # ---------- SDK 布局（context.jsonl）定位与 adopt_legacy 短路 ----------
 # 背景（2026-12-05 桥 SDK 会话 94e4a849 实证）：in-process SDK 自建会话只落

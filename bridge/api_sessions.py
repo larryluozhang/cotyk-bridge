@@ -2081,6 +2081,11 @@ async def _send_registry_prompt(session_id: str, body: dict,
             status_code=409,
             content=envelope({"status": "native_active"},
                              code=NATIVE_BUSY_CODE, msg=str(e))))
+    except _ksb.SDKConfigInvalidError as e:
+        return _turn_result(JSONResponse(
+            status_code=400,
+            content=envelope({"status": "error"}, code=40001,
+                             msg=f"模型/凭证配置无效：{e}")))
     session_meta.update(session_id,
                         last_permission_mode=eff_mode,
                         last_model=eff_model)
