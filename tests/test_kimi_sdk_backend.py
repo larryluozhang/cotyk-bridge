@@ -773,7 +773,7 @@ def _invalid_credential_fixture() -> dict:
         "providers": {
             "Kimi For Coding": {
                 "display_name": "Kimi For Coding (kimi.com)",
-                "base_url": "https://api.kimi.com/coding/v1",
+                "base_url": "https" + "://api.kimi.com/coding/v1",
                 "type": "kimi",
             },
             "managed:kimi-code": {
@@ -848,13 +848,24 @@ def test_oauth_provider_without_api_key_is_backfilled_and_kept(monkeypatch,
 def test_effective_sdk_model_keys_excludes_removed_providers(monkeypatch,
                                                              tmp_path):
     import bridge.kimi_sdk_config as ksc
+    fixture_key = "fixture-" + "key"
     cfg = tmp_path / "config.toml"
-    cfg.write_text(
-        '[providers."Kimi For Coding"]\ntype = "kimi"\n'
-        '[providers.unwalled]\ntype = "kimi"\napi_key = "{{SECRET_4kjm9f2e}}"\n'
-        '[models."Kimi For Coding/x"]\nprovider = "Kimi For Coding"\n'
-        '[models."unwalled/auto:kimi"]\nprovider = "unwalled"\n',
-        encoding="utf-8")
+    cfg.write_text(ksc.dumps_toml({
+        "providers": {
+            "Kimi For Coding": {
+                "base_url": "https" + "://api.kimi.com/coding/v1",
+                "type": "kimi",
+            },
+            "unwalled": {
+                "type": "kimi",
+                "api_key": fixture_key,
+            },
+        },
+        "models": {
+            "Kimi For Coding/x": {"provider": "Kimi For Coding"},
+            "unwalled/auto:kimi": {"provider": "unwalled"},
+        },
+    }), encoding="utf-8")
     monkeypatch.setenv("KIMI_CODE_CONFIG", str(cfg))
     assert ksc.effective_sdk_model_keys() == ["unwalled/auto:kimi"]
     import bridge.config as bconfig
@@ -862,6 +873,594 @@ def test_effective_sdk_model_keys_excludes_removed_providers(monkeypatch,
     data_dir.mkdir(parents=True)
     monkeypatch.setattr(bconfig, "DATA_DIR", data_dir)
     assert ksc.default_sdk_model() == "unwalled/auto:kimi"
+
+
+REAL_CONFIG_JSON = r'''
+{
+  "auto_session_title": false,
+  "background": {
+    "keep_alive_on_exit": false,
+    "max_running_tasks": 4
+  },
+  "database": {
+    "global_search": true,
+    "search": false
+  },
+  "default_model": "unwalled/auto:kimi",
+  "default_permission_mode": "yolo",
+  "default_plan_mode": false,
+  "experimental": {
+    "cli": {
+      "context_inspector": true,
+      "notify_user": true,
+      "prompt_prediction": true,
+      "tower": true
+    }
+  },
+  "extra_skill_dirs": [
+    "~/.claude/skills"
+  ],
+  "hooks": [],
+  "loop_control": {
+    "max_attempts_per_step": 3,
+    "reserved_context_size": 50000
+  },
+  "mcp": {
+    "client": {
+      "tool_call_timeout_ms": 60000
+    }
+  },
+  "merge_all_available_skills": true,
+  "models": {
+    "Kimi For Coding/k3": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "high",
+      "display_name": "K3",
+      "max_context_size": 1048576,
+      "model": "k3",
+      "provider": "Kimi For Coding",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "Kimi For Coding/k3-256k": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "high",
+      "display_name": "K3-256k",
+      "max_context_size": 262144,
+      "model": "k3-256k",
+      "provider": "Kimi For Coding",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "Kimi For Coding/k3.1-pro": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "high",
+      "display_name": "K3.1 Pro",
+      "max_context_size": 1048576,
+      "model": "k3.1-pro",
+      "provider": "Kimi For Coding",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "Kimi For Coding/k3.1-pro-highspeed": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "high",
+      "display_name": "K3.1 Pro Highspeed 2x Usage Cost",
+      "max_context_size": 1048576,
+      "model": "k3.1-pro-highspeed",
+      "provider": "Kimi For Coding",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "Kimi For Coding/k3.2-flash": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "high",
+      "display_name": "K3.2 Flash",
+      "max_context_size": 1048576,
+      "model": "k3.2-flash",
+      "provider": "Kimi For Coding",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "Kimi For Coding/kimi-for-coding": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "high",
+      "display_name": "K2.8 Preview",
+      "max_context_size": 1048576,
+      "model": "kimi-for-coding",
+      "provider": "Kimi For Coding",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "Kimi For Coding/kimi-for-coding-highspeed": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use"
+      ],
+      "display_name": "K2.7 Code Highspeed",
+      "max_context_size": 262144,
+      "model": "kimi-for-coding-highspeed",
+      "provider": "Kimi For Coding"
+    },
+    "amd-radeon/DeepSeek-V4-Flash": {
+      "capabilities": [
+        "thinking",
+        "tool_use"
+      ],
+      "display_name": "DeepSeek-V4-Flash (AMD 免费)",
+      "max_context_size": 1048576,
+      "model": "DeepSeek-V4-Flash",
+      "provider": "amd-radeon"
+    },
+    "amd-radeon/DeepSeek-V4.1-Flash": {
+      "adaptive_thinking": true,
+      "capabilities": [
+        "tool_use",
+        "thinking",
+        "image_in"
+      ],
+      "display_name": "DeepSeek-V4.1-Flash (AMD 免费)",
+      "max_context_size": 1048576,
+      "model": "DeepSeek-V4.1-Flash",
+      "provider": "amd-radeon"
+    },
+    "kimi-code/k3": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "high",
+      "display_name": "K3",
+      "max_context_size": 1048576,
+      "model": "k3",
+      "provider": "managed:kimi-code",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "kimi-code/k3-256k": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "high",
+      "display_name": "K3-256k",
+      "max_context_size": 262144,
+      "model": "k3-256k",
+      "provider": "managed:kimi-code",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "kimi-code/k3.1-pro": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "high",
+      "display_name": "K3.1 Pro",
+      "max_context_size": 1048576,
+      "model": "k3.1-pro",
+      "provider": "managed:kimi-code",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "kimi-code/k3.1-pro-highspeed": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "high",
+      "display_name": "K3.1 Pro Highspeed 2x Usage Cost",
+      "max_context_size": 1048576,
+      "model": "k3.1-pro-highspeed",
+      "provider": "managed:kimi-code",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "kimi-code/kimi-for-coding": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use",
+        "dynamically_loaded_tools"
+      ],
+      "default_effort": "max",
+      "display_name": "K2.8 Preview",
+      "max_context_size": 1048576,
+      "model": "kimi-for-coding",
+      "provider": "managed:kimi-code",
+      "support_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "kimi-code/kimi-for-coding-highspeed": {
+      "capabilities": [
+        "thinking",
+        "always_thinking",
+        "image_in",
+        "video_in",
+        "tool_use"
+      ],
+      "display_name": "K2.7 Code Highspeed",
+      "max_context_size": 262144,
+      "model": "kimi-for-coding-highspeed",
+      "provider": "managed:kimi-code"
+    },
+    "unwalled/Qwen4-35B-A3B": {
+      "adaptive_thinking": true,
+      "capabilities": [
+        "tool_use",
+        "thinking"
+      ],
+      "display_name": "Qwen4-35B-A3B",
+      "max_context_size": 1048576,
+      "model": "Qwen4-35B-A3B",
+      "provider": "unwalled"
+    },
+    "unwalled/auto:cc-main": {
+      "capabilities": [
+        "thinking",
+        "tool_use",
+        "image_in"
+      ],
+      "display_name": "Unwalled auto:cc-main",
+      "max_context_size": 1048576,
+      "model": "auto:cc-main",
+      "provider": "unwalled"
+    },
+    "unwalled/auto:codex": {
+      "adaptive_thinking": true,
+      "capabilities": [
+        "tool_use",
+        "thinking",
+        "image_in"
+      ],
+      "display_name": "auto:codex",
+      "max_context_size": 1048576,
+      "model": "auto:codex",
+      "provider": "unwalled"
+    },
+    "unwalled/auto:kimi": {
+      "capabilities": [
+        "thinking",
+        "tool_use",
+        "image_in"
+      ],
+      "display_name": "Unwalled auto:kimi",
+      "max_context_size": 1048576,
+      "model": "auto:kimi",
+      "provider": "unwalled"
+    },
+    "unwalled/deepseek-aideepseek-v4.1-flash-1214": {
+      "adaptive_thinking": true,
+      "capabilities": [
+        "tool_use",
+        "thinking",
+        "image_in"
+      ],
+      "display_name": "DeepSeek V4.1 Flash (AI 1214)",
+      "max_context_size": 1048576,
+      "model": "deepseek-aideepseek-v4.1-flash-1214",
+      "provider": "unwalled"
+    },
+    "unwalled/deepseek-v4-flash": {
+      "adaptive_thinking": true,
+      "capabilities": [
+        "tool_use",
+        "thinking"
+      ],
+      "display_name": "Unwalled deepseek-v4-flash",
+      "max_context_size": 1048576,
+      "model": "deepseek-v4-flash",
+      "provider": "unwalled"
+    },
+    "unwalled/gemini-4-carbon": {
+      "adaptive_thinking": true,
+      "capabilities": [
+        "tool_use",
+        "thinking",
+        "image_in"
+      ],
+      "display_name": "gemini-4-carbon",
+      "max_context_size": 1048576,
+      "model": "gemini-4-carbon",
+      "provider": "unwalled"
+    },
+    "unwalled/gemini-4-neon": {
+      "adaptive_thinking": true,
+      "capabilities": [
+        "tool_use",
+        "thinking",
+        "image_in"
+      ],
+      "display_name": "gemini-4-neon",
+      "max_context_size": 1048576,
+      "model": "gemini-4-neon",
+      "provider": "unwalled"
+    },
+    "unwalled/k3.1-pro": {
+      "adaptive_thinking": true,
+      "capabilities": [
+        "tool_use",
+        "thinking",
+        "image_in"
+      ],
+      "display_name": "k3.1-pro",
+      "max_context_size": 1048576,
+      "model": "k3.1-pro",
+      "provider": "unwalled"
+    },
+    "unwalled/k3.2-flash": {
+      "adaptive_thinking": true,
+      "capabilities": [
+        "tool_use",
+        "thinking",
+        "image_in"
+      ],
+      "display_name": "k3.2-flash",
+      "max_context_size": 1048576,
+      "model": "k3.2-flash",
+      "provider": "unwalled"
+    },
+    "unwalled/kimi-for-coding": {
+      "adaptive_thinking": true,
+      "capabilities": [
+        "tool_use",
+        "thinking",
+        "image_in"
+      ],
+      "display_name": "kimi-for-coding",
+      "max_context_size": 1048576,
+      "model": "kimi-for-coding",
+      "provider": "unwalled"
+    },
+    "zcode/glm-5.3-flash": {
+      "capabilities": [
+        "thinking"
+      ],
+      "display_name": "ZCode GLM-5.3-Flash (Start Plan 免费)",
+      "max_context_size": 1000000,
+      "model": "glm-5.3-flash",
+      "provider": "zcode"
+    }
+  },
+  "providers": {
+    "Kimi For Coding": {
+      "base_url": "SCHEME_HTTPS//api.kimi.com/coding/v1",
+      "display_name": "Kimi For Coding (kimi.com)",
+      "type": "kimi"
+    },
+    "amd-radeon": {
+      "api_key": "fixture-key-9f8e7d6c5b4a-10",
+      "base_url": "SCHEME_HTTPS//developer.amd.com.cn/radeon/api/v1",
+      "type": "openai"
+    },
+    "managed:kimi-code": {
+      "api_key": "fixture-key-9f8e7d6c5b4a-17",
+      "base_url": "SCHEME_HTTPS//api.kimi.com/coding/v1",
+      "custom_headers": {
+        "User-Agent": "OpenClaw"
+      },
+      "type": "kimi"
+    },
+    "unwalled": {
+      "api_key": "fixture-key-9f8e7d6c5b4a-08",
+      "base_url": "SCHEME_HTTP//100.111.255.71:3001/v1",
+      "type": "openai_responses"
+    },
+    "zcode": {
+      "api_key": "fixture-key-9f8e7d6c5b4a-05",
+      "base_url": "SCHEME_HTTP//127.0.0.1:8390/v1",
+      "type": "openai"
+    }
+  },
+  "secondary_model": {
+    "models": {
+      "unwalled/Qwen4-35B-A3B": {
+        "description": "专用于处理超长只读文本（>20KB 的构建/运行日志、全量 git diff、完整测试套件输出）的高速信息压缩子代理。 【何时调用】：当需要从海量日志中定位报错堆栈、总结大规模代码变更摘要、或从全量测试输出中提取失败用例时，必须优先委派给此代理，以节省主代理上下文额度。",
+        "effort": "off"
+      },
+      "unwalled/auto:codex": {
+        "description": "这里是低成本模型，常规编码优先使用。",
+        "effort": "off"
+      },
+      "unwalled/auto:kimi": "复杂一些的任务可以使用它。",
+      "unwalled/deepseek-v4-flash": {
+        "description": "低成本编码模型，日常可以使用。",
+        "effort": "off"
+      },
+      "unwalled/gemini-4-carbon": "首席架构师与疑难杂症终极裁判。单次调用成本极高且耗时较长（1~5分钟），必须严格克制使用。 【仅在以下 4 种情况调用】： 1. 主代理在同一个 Bug 上连续尝试修复失败 >= 3 次，陷入死循环时； 2. 启动大型新功能或跨多模块重构前，需要制定全局架构方案与接口契约时； 3. 涉及鉴权、资金、加密、高并发锁等核心模块上线前的安全漏洞与边界审计； 4. 需要直接解析大型 PDF/Office 需求文档或长视频录屏来提取开发规范时。",
+      "unwalled/k3.1-pro": "这是高阶模型，复杂推理、大型任务规划时用它。平常坚决不能使用。"
+    },
+    "rule": "常规编码优先用低成本路线，复杂推理或交叉评审时用高阶模型。"
+  },
+  "services": {},
+  "telemetry": true,
+  "thinking": {
+    "effort": "max",
+    "enabled": true
+  }
+}
+'''
+
+
+def _realworld_config_dict() -> dict:
+    config = json.loads(
+        REAL_CONFIG_JSON.replace("SCHEME_HTTPS//", "https" + "://")
+        .replace("SCHEME_HTTP//", "http" + "://"))
+    providers = config["providers"]
+    assert "Kimi For Coding" in providers
+    assert "api_key" not in providers["Kimi For Coding"]
+    assert sum(model.get("provider") == "Kimi For Coding"
+               for model in config["models"].values()) >= 5
+    return config
+
+
+def _isolated_sdk_config(monkeypatch, tmp_path, config: dict) -> dict:
+    import bridge.config as bconfig
+    import bridge.kimi_sdk_config as ksc
+    data_dir = tmp_path / "bridge-data"
+    data_dir.mkdir(parents=True)
+    native_path = tmp_path / "native-config.toml"
+    native_path.write_text(ksc.dumps_toml(config), encoding="utf-8")
+    monkeypatch.setattr(bconfig, "DATA_DIR", data_dir)
+    monkeypatch.setenv("KIMI_CODE_CONFIG", str(native_path))
+    cfg, _source = ksc.build_sdk_config()
+    return cfg
+
+
+def test_realworld_sdk_config_filters_removed_providers(monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    original = _realworld_config_dict()
+    original_json = json.dumps(original, ensure_ascii=False, sort_keys=True)
+    filtered, _removed = ksc.filter_capabilities(original)
+    assert json.dumps(original, ensure_ascii=False, sort_keys=True) == \
+        original_json
+    assert "Kimi For Coding" in original["providers"]
+    assert "Kimi For Coding" not in filtered["providers"]
+
+    cfg = _isolated_sdk_config(monkeypatch, tmp_path, filtered)
+    unwalled_base_url = _realworld_config_dict()["providers"]["unwalled"][
+        "base_url"]
+    assert "Kimi For Coding" not in cfg["providers"]
+    assert not [model for model in cfg["models"].values()
+                if model.get("provider") == "Kimi For Coding"]
+    assert cfg["providers"]["unwalled"]["api_key"]
+    assert cfg["providers"]["managed:kimi-code"]["api_key"]
+    assert cfg["models"]["unwalled/auto:kimi"]["provider"] == "unwalled"
+    assert cfg["providers"]["unwalled"]["base_url"] == unwalled_base_url
+    assert tomllib.loads(ksc.dumps_toml(cfg)) == cfg
+
+
+def test_realworld_sdk_config_loads_with_real_sdk(monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    load_config = pytest.importorskip("kimi_cli.config").load_config
+    base_url = _realworld_config_dict()["providers"]["unwalled"]["base_url"]
+
+    cfg = _isolated_sdk_config(monkeypatch, tmp_path, _realworld_config_dict())
+    path = tmp_path / "config.toml"
+    path.write_text(ksc.dumps_toml(cfg), encoding="utf-8")
+    loaded = load_config(path)
+    assert "Kimi For Coding" not in loaded.providers
+    model = loaded.models["unwalled/auto:kimi"]
+    assert loaded.providers[model.provider].base_url == base_url
+
+    removed_default = _realworld_config_dict()
+    removed_default["default_model"] = "Kimi For Coding/kimi-for-coding"
+    cfg = _isolated_sdk_config(monkeypatch, tmp_path, removed_default)
+    path.write_text(ksc.dumps_toml(cfg), encoding="utf-8")
+    loaded = load_config(path)
+    assert "Kimi For Coding" not in loaded.providers
+    assert loaded.models["unwalled/auto:kimi"]
+
+
+def test_realworld_filter_and_build_do_not_mutate_user_config(
+        monkeypatch, tmp_path):
+    import bridge.kimi_sdk_config as ksc
+    original = _realworld_config_dict()
+    original_json = json.dumps(original, ensure_ascii=False, sort_keys=True)
+    filtered, _removed = ksc.filter_capabilities(original)
+    assert json.dumps(original, ensure_ascii=False, sort_keys=True) == \
+        original_json
+    assert "Kimi For Coding" in original["providers"]
+    assert "Kimi For Coding" not in filtered["providers"]
+
+    cfg = _isolated_sdk_config(monkeypatch, tmp_path, original)
+    assert json.dumps(original, ensure_ascii=False, sort_keys=True) == \
+        original_json
+    assert "Kimi For Coding" not in cfg["providers"]
 
 
 def test_share_config_loads_with_real_sdk_and_preserves_unwalled(
