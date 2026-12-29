@@ -46,6 +46,7 @@ try:
     _SDK_IMPORT_ERROR = None
 except ImportError as e:                       # pragma: no cover - 环境相关
     _sdk = None
+    _KaosPath = None
     _SDK_IMPORT_ERROR = e
 
 SDK_AVAILABLE = _sdk is not None
@@ -708,6 +709,20 @@ class NativeSessionBusyError(RuntimeError):
             f"会话在 Native 活跃中{pid_txt}，请关闭原生服务后再试")
 
 
+class SDKConfigInvalidError(RuntimeError):
+    """SDK 配置/会话初始化失败（脱敏消息），API 层回 HTTP 400 而非 500。"""
+
+
+_SECRET_MASK_RE = re.compile(
+    r"(?i)\b((?:sk|kimi|key|token|bearer)[-_a-z0-9]{12,}|"
+    r"[a-f0-9]{32,})\b")
+
+
+def _mask_secrets(text: object) -> str:
+    """日志/异常文本脱敏：疑似 api_key/token/bearer 串以 *** 替换。"""
+    return _SECRET_MASK_RE.sub("***", str(text or ""))
+
+
 class _SdkHandle:
     """SDK 会话句柄：lazy 创建/恢复 + spawn 配置记账。
 
@@ -793,13 +808,22 @@ class _SdkHandle:
             # 非 config.models 声明键 → SDK 无可用 LLM → turn 报「LLM not set」
             # 零产出（ac9ff16 兜底只覆盖非空且正典可命中的路径）。空/未知别名
             # 统一回落桥注册默认（声明过、SDK 可解析的键），保住首轮与续聊。
-            if not m or m not in (_ksc.kimi_declared_model_keys() or []):
+            if not m or m not in _ksc.effective_sdk_model_keys():
                 m = _ksc.default_sdk_model() or None
-            resumed = await _sdk.Session.resume(
-                _KaosPath(cwd), session_id=session_id, model=m, yolo=yolo)
-            if resumed is None:
-                resumed = await _sdk.Session.create(
+            try:
+                resumed = await _sdk.Session.resume(
                     _KaosPath(cwd), session_id=session_id, model=m, yolo=yolo)
+                if resumed is None:
+                    resumed = await _sdk.Session.create(
+                        _KaosPath(cwd), session_id=session_id, model=m,
+                        yolo=yolo)
+            except (asyncio.CancelledError, NativeSessionBusyError):
+                raise
+            except Exception as e:
+                await self.close()
+                reason = _mask_secrets(str(e) or type(e).__name__)
+                raise SDKConfigInvalidError(
+                    f"SDK 配置/会话初始化失败：{reason}") from e
             self.session = resumed
             self.cfg = cfg
         finally:

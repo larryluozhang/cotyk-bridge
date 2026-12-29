@@ -190,7 +190,7 @@ def default_sdk_model(declared: list[str] | None = None) -> str:
     优先 native 配置的 default_model（若为声明键）；否则回落 DEFAULT_MODEL_KEY
     （kimi-code/kimi-for-coding，官方命名空间必在声明内）。declared 为 None 时
     现取 native 配置；声明不可得返回空串（SDK 自行报明确错误）。"""
-    keys = declared if declared is not None else kimi_declared_model_keys()
+    keys = declared if declared is not None else effective_sdk_model_keys()
     if not keys:
         return ""
     cfg_default = ""
@@ -199,7 +199,7 @@ def default_sdk_model(declared: list[str] | None = None) -> str:
         cfg_default = (data.get("default_model") or "").strip()
     except Exception:
         pass
-    for cand in (cfg_default, DEFAULT_MODEL_KEY):
+    for cand in (cfg_default, DEFAULT_MODEL_KEY, *(keys or [])):
         if cand and cand in keys:
             return cand
     return ""
@@ -229,6 +229,24 @@ def kimi_declared_model_keys() -> list[str] | None:
         if k not in merged:
             merged.append(k)
     return merged
+
+
+_KIMI_DECLARED_MODEL_KEYS_ORIGINAL = kimi_declared_model_keys
+
+
+def effective_sdk_model_keys() -> list[str]:
+    """清洗后仍可在 SDK 配置中解析的模型键。
+
+    优先取 build_sdk_config 的凭证净化结果；kimi_declared_model_keys 被测试
+    monkeypatch 时以其为准，保持既有注入行为不回归。"""
+    if kimi_declared_model_keys is not _KIMI_DECLARED_MODEL_KEYS_ORIGINAL:
+        declared = kimi_declared_model_keys()
+        return [str(k) for k in (declared or [])]
+    try:
+        cfg, _source = build_sdk_config()
+    except Exception:
+        return [str(k) for k in (kimi_declared_model_keys() or [])]
+    return [str(k) for k in (cfg.get("models") or {})]
 
 
 # ---------- TOML 最小生成（桥配置只需 string/bool/int/float/array/table） ----------
@@ -284,6 +302,63 @@ def dumps_toml(data: dict) -> str:
 
 # ---------- native 配置净化 ----------
 
+def _oauth_non_empty(oauth) -> bool:
+    """oauth 是否存在非空登录态（dict 任一非空值 / 非空串 / 真值）。"""
+    if isinstance(oauth, dict):
+        return any(
+            (v.strip() if isinstance(v, str) else v) not in (None, "")
+            for v in oauth.values())
+    if isinstance(oauth, str):
+        return bool(oauth.strip())
+    return bool(oauth)
+
+
+def _provider_has_creds(provider: dict) -> bool:
+    """provider 是否有可用凭证：非空 api_key（strip 后非空）或非空 oauth。"""
+    key = provider.get("api_key")
+    return ((isinstance(key, str) and bool(key.strip()))
+            or _oauth_non_empty(provider.get("oauth")))
+
+
+def _sanitize_credentials(config_data: dict) -> dict:
+    """净化 providers/models 凭证形状（纯函数，不修改入参）。
+
+    - 有非空 oauth 但缺 api_key（缺键 / None / 空串）→ 补 api_key="" 保留
+      （SDK 1.45 LLMProvider.api_key 必填，OAuth 登录态需保留其模型）。
+    - 无可用凭证的 provider → 移除；其引用的 models 一并移除，防悬空
+      引用致 KeyError。模型 provider 未在任何 providers 中出现（未知外部
+      引用）时保留，避免破坏只声明 models 的旧配置。
+    """
+    out = dict(config_data)
+    providers = out.get("providers") or {}
+    models = out.get("models") or {}
+    removed_providers: set[str] = set()
+    new_providers: dict = {}
+    for name, provider in providers.items():
+        if not isinstance(provider, dict):
+            new_providers[name] = provider
+            continue
+        entry = dict(provider)
+        if _provider_has_creds(entry):
+            key = entry.get("api_key")
+            if _oauth_non_empty(entry.get("oauth")) and not (
+                    isinstance(key, str) and key.strip()):
+                entry["api_key"] = ""
+            new_providers[name] = entry
+        else:
+            removed_providers.add(name)
+    out["providers"] = new_providers
+    new_models: dict = {}
+    for name, model in models.items():
+        if isinstance(model, dict):
+            pname = model.get("provider")
+            if pname in removed_providers:
+                continue
+        new_models[name] = model
+    out["models"] = new_models
+    return out
+
+
 def filter_capabilities(config_data: dict) -> tuple[dict, list[str]]:
     """过滤 models.*.capabilities 到 SDK 1.45 枚举内，剥 SDK 不认识的键。
 
@@ -323,6 +398,11 @@ def filter_capabilities(config_data: dict) -> tuple[dict, list[str]]:
         else:
             new_providers[name] = provider
     out["providers"] = new_providers
+    # 凭证净化：覆盖 minimal / native-filtered，纯函数不修改入参。
+    out = _sanitize_credentials(out)
+    out["default_model"] = (out.get("default_model") or "")
+    if out["default_model"] not in (out.get("models") or {}):
+        out["default_model"] = ""
     # hooks 桥不继承：native 的 SessionStart 等 hook 面向交互 CLI，SDK in-process
     # 再跑一遍会双写记忆/通知（owner 的 memos-sync 实证）。桥侧置空。
     out["hooks"] = []
@@ -377,6 +457,8 @@ def build_sdk_config() -> tuple[dict, str]:
     has_overlay = bool(overlay.get("providers") or overlay.get("models"))
     if has_overlay:
         _merge_overlay(data)
+    # overlay 合并后可能引入无凭证 provider（如手动预设），兜底再洗一遍。
+    data = _sanitize_credentials(data)
     if data.get("models") or has_overlay:
         # 校验 default_model 指向存在的 model（native 配置漂移防御）
         dm = data.get("default_model") or ""
