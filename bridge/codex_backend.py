@@ -550,7 +550,7 @@ class CodexSession:
         # turn 级显式带 sandboxPolicy：0.167.0 实测线程级 dangerFullAccess 不传导到
         # turn（默认 read-only 沙盒，写文件 operation not permitted），turn 必须自带
         params["sandboxPolicy"] = {"type": "dangerFullAccess"}
-        explicit = model.split("/")[-1] if model else ""
+        explicit = model if model else ""
         # productize v1.7.14：模型策略——显式 > model_routing 配置 > 不传（跟随 CLI）。
         m = _effective_model(explicit)
         if m:

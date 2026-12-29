@@ -486,7 +486,7 @@ paths:
                 permission_mode: {type: string, default: manual}
       responses:
         "200":
-          description: "data={status}；空 content 回 code=40000"
+          description: "data={status, model, effective_model}；model 为本次解析下发的标识，effective_model 为桥侧确认/采用的标识；空 content 回 code=40000"
           content: {application/json: {schema: {$ref: "#/components/schemas/Envelope"}}}
         "401": {$ref: "#/components/responses/Envelope401"}
     get:

@@ -256,7 +256,7 @@ class ClaudeSession:
         args += ["--permission-mode", mode,
                  "--permission-prompt-tool", "stdio"]  # canUseTool 走 control 协议
         if model:
-            args += ["--model", model.split("/")[-1]]
+            args += ["--model", model]
         from .cred_sync import spawn_cli_env
         self.proc = await asyncio.create_subprocess_exec(
             *args, cwd=cwd, env=spawn_cli_env(),
