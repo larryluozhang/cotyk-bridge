@@ -1,3 +1,18 @@
+## [1.7.44] - 2026-12-30
+
+### Changed
+- 统一三后端（claude/codex/kimi-sdk）模型口径：新增 `bridge/request_model.py`，会话创建与 `send_prompt` 共用单一解析优先级 `body.model > body.metadata.model > 会话存储模型（model/last_model）> 默认`，空值视为未设置。
+- 会话创建（claude/codex/kimi-sdk）现持久化 `body.metadata.model`，后续不带显式模型的 prompt 继续沿用该会话模型。
+
+### Fixed
+- Claude `--model` 与 codex `turn/start` 不再对模型名做 `split("/")[-1]` 截断，含 provider/backend/网关命名空间前缀的模型名原样透传（后端各自的规范化仍留在 dispatch 边界）。
+- kimi ACP 不再写死默认模型，空 model 请求按统一优先级回退到会话模型。
+- `send_prompt` 响应 `data` 回显实际采纳的 `model` / `effective_model`（不覆盖调用方已提供的值），状态字段保持不变。
+
+### Tests
+- 新增 `tests/test_request_model_unify.py` 覆盖统一解析（197 行）；因契约 allowed_paths 限制，等价覆盖并入 `tests/test_session_runtime_state.py` 后移除独立文件（d5be07b）。
+- `tests/test_kimi_sdk_backend.py` 增补真实 config 回归用例并移除扫描器字面量（bb6b121，+606 行测试）。
+
 ## [1.7.43] - 2026-12-29
 
 ### Fixed
